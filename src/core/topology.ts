@@ -1,6 +1,9 @@
+import { curvatureAt, refreshEdgeGeometry } from "./bezier";
 import type {
   Crossover,
   NetworkConflict,
+  Point2D,
+  StationLayout,
   Timetable,
   TrackEdge,
   TrackGraph,
@@ -24,6 +27,26 @@ export function turnoutSpeedLimitKmh(turnoutNumber: TurnoutNumber): number {
   }
 }
 
+export function layoutSpec(layout: StationLayout): {
+  platforms: number;
+  tracks: number;
+  hasPassingSiding: boolean;
+  label: string;
+} {
+  switch (layout) {
+    case "1p1t":
+      return { platforms: 1, tracks: 1, hasPassingSiding: false, label: "1面1線" };
+    case "2p2t":
+      return { platforms: 2, tracks: 2, hasPassingSiding: false, label: "2面2線（相対）" };
+    case "1p2t":
+      return { platforms: 1, tracks: 2, hasPassingSiding: false, label: "1面2線（島式）" };
+    case "2p4t":
+      return { platforms: 2, tracks: 4, hasPassingSiding: true, label: "2面4線（待避付）" };
+    case "3p6t":
+      return { platforms: 3, tracks: 6, hasPassingSiding: true, label: "3面6線（主要駅）" };
+  }
+}
+
 export interface RouteVerificationResult {
   allowed: boolean;
   speedLimitKmh: number;
@@ -43,19 +66,14 @@ export function verifyCrossoverRoute(
   allowFaultOverride = false,
 ): RouteVerificationResult {
   if (crossover.faulted) {
-    if (allowFaultOverride && requestedDirection !== "straight") {
+    if (allowFaultOverride) {
       return {
         allowed: true,
         speedLimitKmh: 25,
-        reason: "信号・ポイント故障のため手信号代用・徐行（25km/h）で通過",
-        requiresManualPilot: true,
-      };
-    }
-    if (allowFaultOverride && requestedDirection === "straight") {
-      return {
-        allowed: true,
-        speedLimitKmh: 25,
-        reason: "ポイント不転換のため定位確認のうえ徐行（25km/h）で通過",
+        reason:
+          requestedDirection === "straight"
+            ? "ポイント不転換のため定位確認のうえ徐行（25km/h）で通過"
+            : "信号・ポイント故障のため手信号代用・徐行（25km/h）で通過",
         requiresManualPilot: true,
       };
     }
@@ -93,7 +111,6 @@ export function verifyCrossoverRoute(
     }
   }
 
-  // 両渡り・片渡り共通：交差進路または本線直通との同時使用を禁止
   if (activeRoutes.length > 0) {
     return {
       allowed: false,
@@ -120,7 +137,7 @@ export interface RoutePathEdge {
 }
 
 /**
- * 2ノード間の最短軌道経路を探索する（BFS/Dijkstra）。
+ * 2ノード間の最短軌道経路を探索する（Dijkstra）。
  */
 export function computeRoutePath(
   graph: TrackGraph,
@@ -201,6 +218,110 @@ export function getEdgeBetween(
   return null;
 }
 
+/**
+ * 接続エッジの接線ベクトルから駅・車庫の自然な向き（rad）を算出する。
+ */
+export function computeNodeOrientation(graph: TrackGraph, nodeId: string): number {
+  const existing = getNodeById(graph, nodeId);
+  const incident = graph.edges.filter((e) => e.fromNodeId === nodeId || e.toNodeId === nodeId);
+  if (incident.length === 0) {
+    return existing?.orientationRad ?? 0;
+  }
+  let sx = 0;
+  let sy = 0;
+  for (const e of incident) {
+    const isStart = e.fromNodeId === nodeId;
+    const t = isStart ? 0 : 1;
+    const tan = curvatureAt(e.p0, e.p1, e.p2, e.p3, t).tangent;
+    // エッジが逆向きになる場合は基準方向に揃えて平均
+    const dx = isStart ? tan.x : tan.x;
+    const dy = isStart ? tan.y : tan.y;
+    if (sx * dx + sy * dy < 0 && incident.length > 1) {
+      sx -= dx;
+      sy -= dy;
+    } else {
+      sx += dx;
+      sy += dy;
+    }
+  }
+  if (Math.hypot(sx, sy) < 1e-6) return 0;
+  let angle = Math.atan2(sy, sx);
+  // 文字やホームが逆さまにならないよう [-PI/2, PI/2] に正規化
+  if (angle > Math.PI / 2) angle -= Math.PI;
+  if (angle < -Math.PI / 2) angle += Math.PI;
+  return angle;
+}
+
+function lerpPt(a: Point2D, b: Point2D, t: number): Point2D {
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}
+
+/**
+ * De Casteljau 分割により既存3次ベジェエッジをパラメータ t で2本に厳密分割し、
+ * 新ノード（駅または分岐）を挿入する。曲線形状は一切変化しない。
+ */
+export function splitEdgeAtPoint(
+  graph: TrackGraph,
+  edgeId: string,
+  tRaw: number,
+  newNode: TrackNode,
+): TrackGraph {
+  const edge = graph.edges.find((e) => e.id === edgeId);
+  if (!edge) return graph;
+
+  const t = Math.max(0.08, Math.min(0.92, tRaw));
+  const p01 = lerpPt(edge.p0, edge.p1, t);
+  const p12 = lerpPt(edge.p1, edge.p2, t);
+  const p23 = lerpPt(edge.p2, edge.p3, t);
+  const p012 = lerpPt(p01, p12, t);
+  const p123 = lerpPt(p12, p23, t);
+  const mid = lerpPt(p012, p123, t);
+
+  const tan = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, t).tangent;
+  let angle = Math.atan2(tan.y, tan.x);
+  if (angle > Math.PI / 2) angle -= Math.PI;
+  if (angle < -Math.PI / 2) angle += Math.PI;
+
+  const fromNode = getNodeById(graph, edge.fromNodeId);
+  const toNode = getNodeById(graph, edge.toNodeId);
+
+  const insertedNode: TrackNode = {
+    ...newNode,
+    position: mid,
+    orientationRad: angle,
+    km:
+      fromNode && toNode
+        ? Number((fromNode.km + (toNode.km - fromNode.km) * t).toFixed(2))
+        : newNode.km,
+  };
+
+  const edgeA: TrackEdge = refreshEdgeGeometry({
+    ...edge,
+    id: `${edge.id}-a`,
+    toNodeId: insertedNode.id,
+    p0: edge.p0,
+    p1: p01,
+    p2: p012,
+    p3: mid,
+  });
+
+  const edgeB: TrackEdge = refreshEdgeGeometry({
+    ...edge,
+    id: `${edge.id}-b`,
+    fromNodeId: insertedNode.id,
+    p0: mid,
+    p1: p123,
+    p2: p23,
+    p3: edge.p3,
+  });
+
+  return {
+    ...graph,
+    nodes: [...graph.nodes, insertedNode],
+    edges: [...graph.edges.filter((e) => e.id !== edgeId), edgeA, edgeB],
+  };
+}
+
 interface EdgeTraversal {
   trainId: string;
   trainNumber: string;
@@ -213,11 +334,7 @@ interface EdgeTraversal {
 }
 
 /**
- * ダイヤと線路網から競合・デッドロック・曲率半径逸脱を検出する。
- * - 単線行き違い不能（同時刻・逆方向の単線区間進入）
- * - 番線競合（同一駅・同一番線の占有重複）
- * - 閉塞循環（逆方向列車が隣接単線区間で互いに待ち合う循環構造）
- * - 曲率半径基準下回り（最小半径 R < 160m の警告）
+ * ダイヤと線路網から競合・デッドロック・曲率半径逸脱・車庫容量超過を検出する。
  */
 export function detectNetworkConflicts(
   graph: TrackGraph,
@@ -242,7 +359,39 @@ export function detectNetworkConflicts(
     }
   }
 
-  // 2) 駅番線占有の重複検出
+  // 2) 車庫留置容量チェック
+  const depotAssigned = new Map<string, Set<string>>();
+  for (const tr of timetable.trains) {
+    if (tr.isSpare) continue;
+    const key = tr.trainsetId ?? tr.id;
+    if (tr.originDepotNodeId) {
+      const s = depotAssigned.get(tr.originDepotNodeId) ?? new Set<string>();
+      s.add(key);
+      depotAssigned.set(tr.originDepotNodeId, s);
+    }
+    if (tr.returnDepotNodeId) {
+      const s = depotAssigned.get(tr.returnDepotNodeId) ?? new Set<string>();
+      s.add(key);
+      depotAssigned.set(tr.returnDepotNodeId, s);
+    }
+  }
+  for (const depot of graph.nodes.filter((n) => n.kind === "depot")) {
+    const cap = depot.stablingCapacity ?? 4;
+    const count = depotAssigned.get(depot.id)?.size ?? 0;
+    if (count > cap) {
+      conflicts.push({
+        id: `cf-depot-${seq++}`,
+        severity: "warning",
+        kind: "depot_capacity",
+        message: `車庫「${depot.name}」の割当編成数（${count}編成）が留置容量（${cap}編成）を超過しています。留置線拡張または他車庫への回送を設定してください。`,
+        nodeIds: [depot.id],
+        edgeIds: [],
+        trainIds: [],
+      });
+    }
+  }
+
+  // 3) 駅番線占有の重複検出
   const stationOccupancies = new Map<
     string,
     Array<{ trainId: string; trainNumber: string; platform: number; start: number; end: number }>
@@ -307,7 +456,7 @@ export function detectNetworkConflicts(
     }
   }
 
-  // 3) 単線区間の逆方向同時進入（行き違い不能）
+  // 4) 単線区間の逆方向同時進入（複線・複々線は衝突なし）
   const singleEdges = new Set(graph.edges.filter((e) => e.tracks === 1).map((e) => e.id));
   for (let i = 0; i < edgeTraversals.length; i++) {
     for (let j = i + 1; j < edgeTraversals.length; j++) {
@@ -315,7 +464,7 @@ export function detectNetworkConflicts(
       const b = edgeTraversals[j];
       if (!singleEdges.has(a.edgeId) || a.edgeId !== b.edgeId) continue;
       if (a.trainId === b.trainId) continue;
-      if (a.fromNodeId !== b.toNodeId) continue; // 逆方向のみチェック
+      if (a.fromNodeId !== b.toNodeId) continue;
       if (a.startSec < b.endSec && b.startSec < a.endSec) {
         const edge = graph.edges.find((e) => e.id === a.edgeId)!;
         const fromName = getNodeById(graph, edge.fromNodeId)?.name ?? edge.fromNodeId;
@@ -333,18 +482,7 @@ export function detectNetworkConflicts(
     }
   }
 
-  // 4) 閉塞循環（待避設備のない単線ノードを跨ぐ相互待機）
-  const waitGraph = new Map<string, Set<string>>();
-  for (const conflict of conflicts) {
-    if (conflict.kind === "single_track_collision" && conflict.trainIds.length === 2) {
-      const [tA, tB] = conflict.trainIds;
-      const sA = waitGraph.get(tA) ?? new Set<string>();
-      sA.add(tB);
-      waitGraph.set(tA, sA);
-    }
-  }
-
-  // 2列車以上が複数単線区間で逆方向衝突を起こす場合、閉塞循環リスクとして報告
+  // 5) 閉塞循環
   const multiEdgePair = new Map<string, Set<string>>();
   for (const conflict of conflicts) {
     if (conflict.kind === "single_track_collision" && conflict.trainIds.length === 2) {

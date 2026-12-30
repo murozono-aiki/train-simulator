@@ -1,3 +1,4 @@
+import { synthesizeDemandFieldFromZones } from "./demand";
 import type { TnetDocument, TnetSummary } from "./types";
 
 export const TNET_MAGIC = new Uint8Array([0x54, 0x4e, 0x45, 0x54]); // "TNET"
@@ -100,6 +101,13 @@ export function validateTnetDocument(raw: unknown): TnetParseResult {
         error: `エッジ ${String(er.id)} の参照ノードまたはベジェ制御点が不正です。`,
       };
     }
+    if (er.tracks !== undefined && er.tracks !== 1 && er.tracks !== 2 && er.tracks !== 4) {
+      return {
+        ok: false,
+        code: "INVALID_TRACK_COUNT",
+        error: `エッジ ${er.id} の線路数が不正です（1 / 2 / 4 のみ対応）。`,
+      };
+    }
   }
 
   for (const tr of tt.trains) {
@@ -122,16 +130,25 @@ export function validateTnetDocument(raw: unknown): TnetParseResult {
     }
   }
 
+  // 旧 v1 互換: demandField が無ければ zones から滑らかな連続場を補完
+  const doc = raw as TnetDocument;
+  if (!doc.demandMap.demandField) {
+    doc.demandMap = {
+      ...doc.demandMap,
+      demandField: synthesizeDemandFieldFromZones(doc.demandMap),
+    };
+  }
+
   return {
     ok: true,
-    document: raw as TnetDocument,
+    document: doc,
     formatDetected: "json",
   };
 }
 
 export function serializeTnetJson(doc: TnetDocument): string {
   return JSON.stringify(doc, (_key, value) => {
-    // JSON で表現できない Infinity（直線区間の曲率半径）を null 化しないよう安全に正規化
+    // JSON で表現できない Infinity（直線区間の曲率半径）を安全に正規化
     if (typeof value === "number" && !Number.isFinite(value)) {
       return 999999;
     }

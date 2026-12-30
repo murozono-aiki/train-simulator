@@ -2,6 +2,7 @@ import { buildArcLengthTable, sampleByDistance } from "./bezier";
 import {
   buildBlockOccupancies,
   computeEffectiveSpeedLimitKmh,
+  computeSafeTargetSpeedKmh,
   EMERGENCY_DECEL_MPS2,
   evaluateControlAuthority,
   kmhToMps,
@@ -13,6 +14,7 @@ import { evaluateTimetableKpis } from "./timetable";
 import { getEdgeBetween, getNodeById } from "./topology";
 import type {
   DemandMap,
+  DepotRuntimeState,
   DispatchAction,
   Incident,
   IncidentType,
@@ -22,7 +24,7 @@ import type {
   TrainRuntimeState,
 } from "./types";
 
-const ON_TIME_THRESHOLD_SEC = 120; // 2分以内を定時運行扱い
+const ON_TIME_THRESHOLD_SEC = 120;
 const RECOVERY_ON_TIME_TARGET = 0.85;
 const RECOVERY_AVG_DELAY_MAX_SEC = 90;
 const RECOVERY_HOLD_REQUIRED_SEC = 120;
@@ -45,6 +47,29 @@ function appendLog(
 ): SimulationState["logs"] {
   const next = [...logs, { timeSec: Math.round(timeSec), level, message }];
   return next.length > 60 ? next.slice(next.length - 60) : next;
+}
+
+function computeDepotsState(graph: TrackGraph, trains: TrainRuntimeState[]): DepotRuntimeState[] {
+  const depots = graph.nodes.filter((n) => n.kind === "depot");
+  return depots.map((d) => {
+    const cap = d.stablingCapacity ?? 4;
+    const parked = new Set<string>();
+    for (const tr of trains) {
+      const setId = tr.trainsetId ?? tr.trainId;
+      if (tr.status === "scheduled" && tr.originDepotNodeId === d.id) {
+        parked.add(setId);
+      } else if (tr.status === "returned" && tr.returnDepotNodeId === d.id) {
+        parked.add(setId);
+      }
+    }
+    const list = [...parked];
+    return {
+      depotNodeId: d.id,
+      capacity: cap,
+      stabledTrainsetIds: list,
+      overflow: list.length > cap,
+    };
+  });
 }
 
 function computeKpis(
@@ -101,8 +126,14 @@ export function createInitialSimulationState(
         number: t.number,
         trainClass: t.trainClass,
         direction: t.direction,
+        cars: t.cars,
+        trainsetId: t.trainsetId,
+        isDeadhead: t.isDeadhead,
+        originDepotNodeId: t.originDepotNodeId,
+        returnDepotNodeId: t.returnDepotNodeId,
         status: "scheduled",
         edgeId: null,
+        edgeReversed: false,
         edgeT: 0,
         distanceOnEdgeM: 0,
         km: firstNode?.km ?? 0,
@@ -111,6 +142,7 @@ export function createInitialSimulationState(
         delaySec: 0,
         currentStopIndex: 0,
         dwellRemainingSec: 0,
+        pacingActive: false,
         heldByUser: false,
         faulted: false,
         cancelled: false,
@@ -119,8 +151,8 @@ export function createInitialSimulationState(
         signalLimitKmh: 0,
         limitReason: "発車待機",
         position: firstNode ? { ...firstNode.position } : { x: 0, y: 0 },
-        headingRad: t.direction === "outbound" ? 0 : Math.PI,
-        passengers: Math.round(t.capacity * 0.65),
+        headingRad: firstNode?.orientationRad ?? (t.direction === "outbound" ? 0 : Math.PI),
+        passengers: t.isDeadhead ? 0 : Math.round(t.capacity * 0.65),
       };
     });
 
@@ -129,6 +161,7 @@ export function createInitialSimulationState(
     demandMap,
     timetable,
     trains,
+    depots: computeDepotsState(graph, trains),
     blocks: buildBlockOccupancies(graph.edges, trains),
     incidents: [],
     kpi: {
@@ -156,7 +189,7 @@ export function createInitialSimulationState(
 }
 
 /**
- * 1サブステップ（<= 1.0s）ずつ列車動態・閉塞・インシデント・KPIを進める純粋関数。
+ * 1サブステップ（<= 1.0s）ずつ列車動態・定時速度調整・早発防止・閉塞・車庫留置・KPIを進める純粋関数。
  */
 export function stepSimulation(
   prev: SimulationState,
@@ -165,25 +198,22 @@ export function stepSimulation(
 ): SimulationState {
   if (dtSec <= 0) return prev;
 
-  let state: SimulationState = {
+  const state: SimulationState = {
     ...prev,
     trains: prev.trains.map((t) => ({ ...t, actualTrail: t.actualTrail })),
     incidents: prev.incidents.map((i) => ({ ...i })),
     logs: prev.logs,
   };
 
-  // 大きな dtSec を安全な物理サブステップへ分割
   let remaining = Math.min(dtSec, 600);
   while (remaining > 1e-6) {
     const step = Math.min(remaining, 1.0);
     remaining -= step;
     state.timeSec += step;
 
-    // 1) 時限インシデントの自動解除判定（非常停止ボタンは手動確認または長時間経過後）
-    for (let i = 0; i < state.incidents.length; i++) {
-      const inc = state.incidents[i];
-      if (inc.resolved) continue;
-      if (inc.requiresManualConfirm) continue;
+    // 1) 時限インシデント自動復旧
+    for (const inc of state.incidents) {
+      if (inc.resolved || inc.requiresManualConfirm) continue;
       if (state.timeSec >= inc.estimatedClearAtSec) {
         inc.resolved = true;
         if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId) {
@@ -193,16 +223,10 @@ export function stepSimulation(
             if (ft.status === "faulted") ft.status = ft.heldByUser ? "held" : "running";
           }
         }
-        state.logs = appendLog(
-          state.logs,
-          state.timeSec,
-          "ok",
-          `支障「${inc.title}」は復旧しました。`,
-        );
+        state.logs = appendLog(state.logs, state.timeSec, "ok", `支障「${inc.title}」は復旧しました。`);
       }
     }
 
-    // 2) 各列車の状態更新
     const lutCache = new Map<string, ReturnType<typeof buildArcLengthTable>>();
     const getLut = (edgeId: string) => {
       let cached = lutCache.get(edgeId);
@@ -215,6 +239,7 @@ export function stepSimulation(
       return cached;
     };
 
+    // 2) 各列車の状態更新
     for (const train of state.trains) {
       if (train.cancelled || train.status === "returned") continue;
 
@@ -224,7 +249,7 @@ export function stepSimulation(
         continue;
       }
 
-      // 始発待機
+      // 始発待機（早発防止：発車時刻前は絶対に出発しない）
       if (train.status === "scheduled") {
         const firstStop = stops[0];
         if (state.timeSec >= firstStop.departureSec) {
@@ -232,6 +257,7 @@ export function stepSimulation(
           const link = getEdgeBetween(graph, firstStop.nodeId, nextStop.nodeId);
           if (link) {
             train.edgeId = link.edge.id;
+            train.edgeReversed = link.reversed;
             train.distanceOnEdgeM = link.reversed ? link.edge.lengthM : 0;
             train.edgeT = link.reversed ? 1 : 0;
             train.status = train.heldByUser ? "held" : "running";
@@ -250,6 +276,7 @@ export function stepSimulation(
       // ユーザー抑止 or 車両故障
       if (train.heldByUser || train.faulted) {
         train.status = train.faulted ? "faulted" : "held";
+        train.pacingActive = false;
         train.speedKmh = Math.max(0, train.speedKmh - mpsToKmh(EMERGENCY_DECEL_MPS2 * step));
         train.targetSpeedKmh = 0;
         train.limitReason = train.faulted ? "車両故障抑止" : "指令抑止中";
@@ -258,23 +285,34 @@ export function stepSimulation(
         continue;
       }
 
-      // 駅停車中
+      // 駅停車中（早着しても必ず発車時刻 stop.departureSec まで待機する）
       if (train.status === "stopped") {
         train.speedKmh = 0;
+        train.pacingActive = false;
         const stop = stops[train.currentStopIndex];
-        const surgeInc = state.incidents.find(
+        const surgeInc = state.incidents.some(
           (inc) => !inc.resolved && inc.type === "PASSENGER_SURGE" && inc.targetNodeId === stop.nodeId,
         );
-        const dwellRate = surgeInc ? 0.45 : 1;
-        train.dwellRemainingSec -= step * dwellRate;
+        const minDwellSec = surgeInc ? 45 : 20;
+        const arrivedAt = train.arrivedAtSec ?? state.timeSec;
+        const earliestDepartSec = Math.max(arrivedAt + minDwellSec, stop.departureSec);
+
+        train.dwellRemainingSec = Math.max(0, earliestDepartSec - state.timeSec);
         train.delaySec = Math.max(0, state.timeSec - stop.departureSec);
 
-        // 非常停止ボタンが有効な場合は発車抑止
         const emgActive = state.incidents.some(
           (inc) => !inc.resolved && inc.type === "EMERGENCY_STOP",
         );
 
-        if (train.dwellRemainingSec <= 0 && !emgActive) {
+        if (state.timeSec < stop.departureSec && !emgActive) {
+          train.limitReason = "発車時刻待ち";
+        } else if (emgActive) {
+          train.limitReason = "防護無線抑止";
+        } else {
+          train.limitReason = surgeInc ? "乗降遅延" : "停車取扱中";
+        }
+
+        if (state.timeSec >= earliestDepartSec && !emgActive) {
           if (train.currentStopIndex >= stops.length - 1) {
             train.status = "returned";
             train.edgeId = null;
@@ -289,6 +327,7 @@ export function stepSimulation(
           const link = getEdgeBetween(graph, stop.nodeId, nextStop.nodeId);
           if (link) {
             train.edgeId = link.edge.id;
+            train.edgeReversed = link.reversed;
             train.distanceOnEdgeM = link.reversed ? link.edge.lengthM : 0;
             train.edgeT = link.reversed ? 1 : 0;
             train.status = "running";
@@ -311,6 +350,7 @@ export function stepSimulation(
       const curStop = stops[train.currentStopIndex];
       const nextStop = stops[Math.min(train.currentStopIndex + 1, stops.length - 1)];
       const reversed = edge.toNodeId === curStop.nodeId && edge.fromNodeId === nextStop.nodeId;
+      train.edgeReversed = reversed;
 
       const lut = getLut(edge.id);
       if (!lut) continue;
@@ -326,9 +366,37 @@ export function stepSimulation(
         passingStation: nextStop.pass,
       });
 
+      const remDistM = reversed ? train.distanceOnEdgeM : Math.max(0, edge.lengthM - train.distanceOnEdgeM);
+      const remSchedSec = nextStop.arrivalSec - state.timeSec;
+
+      let targetSpeedKmh = eff.limitKmh;
+      let limitReason = eff.reason;
+      let pacingActive = false;
+
+      // 停車駅への滑らかな減速アプローチ
+      if (!nextStop.pass && remDistM < 900) {
+        const approachCap = Math.max(12, computeSafeTargetSpeedKmh(remDistM, SERVICE_DECEL_MPS2 * 0.85));
+        if (approachCap < targetSpeedKmh) {
+          targetSpeedKmh = approachCap;
+          limitReason = "停車減速";
+        }
+      }
+
+      // 定時運転ペース調整（余裕時分を使って速度を抑制し早着を避ける。遅延時は全開回復運転！）
+      if (!authority.blockedByIncident && remSchedSec > 8 && train.delaySec <= 15 && remDistM > 60) {
+        const reqMps = remDistM / Math.max(6, remSchedSec - 4);
+        const pacingKmh = Math.max(28, Math.round(mpsToKmh(reqMps) * 1.12));
+        if (pacingKmh < targetSpeedKmh) {
+          targetSpeedKmh = pacingKmh;
+          limitReason = "定時調整（余裕時分）";
+          pacingActive = true;
+        }
+      }
+
       train.signalLimitKmh = authority.signalLimitKmh;
-      train.targetSpeedKmh = eff.limitKmh;
-      train.limitReason = eff.reason;
+      train.targetSpeedKmh = targetSpeedKmh;
+      train.limitReason = limitReason;
+      train.pacingActive = pacingActive;
 
       // 加減速
       const decel = authority.blockedByIncident ? EMERGENCY_DECEL_MPS2 : SERVICE_DECEL_MPS2;
@@ -364,7 +432,7 @@ export function stepSimulation(
         train.km = Number((fromNode.km + (toNode.km - fromNode.km) * frac).toFixed(2));
       }
 
-      // 終端駅到達判定
+      // 駅/終端到達判定
       const arrived = reversed
         ? train.distanceOnEdgeM <= 1
         : train.distanceOnEdgeM >= edge.lengthM - 1;
@@ -377,6 +445,7 @@ export function stepSimulation(
           train.position = { ...arrivedNode.position };
           train.km = arrivedNode.km;
         }
+        train.arrivedAtSec = state.timeSec;
         train.delaySec = Math.max(0, state.timeSec - arrivedStop.arrivalSec);
 
         if (
@@ -404,30 +473,25 @@ export function stepSimulation(
           const nextLink = getEdgeBetween(graph, arrivedStop.nodeId, following.nodeId);
           if (nextLink) {
             train.edgeId = nextLink.edge.id;
+            train.edgeReversed = nextLink.reversed;
             train.distanceOnEdgeM = nextLink.reversed ? nextLink.edge.lengthM : 0;
             train.edgeT = nextLink.reversed ? 1 : 0;
           }
         } else {
           train.status = "stopped";
           train.speedKmh = 0;
-          const scheduledDwell = Math.max(20, arrivedStop.departureSec - arrivedStop.arrivalSec);
-          // 遅延時は停車時分の余裕で一部回復（最小15秒）
-          train.dwellRemainingSec = train.delaySec > 30 ? Math.max(15, scheduledDwell - 15) : scheduledDwell;
+          train.dwellRemainingSec = Math.max(20, arrivedStop.departureSec - state.timeSec);
         }
       }
     }
 
-    // 3) 閉塞占有再計算
     state.blocks = buildBlockOccupancies(graph.edges, state.trains);
-
-    // 4) KPI & フェーズ2完了判定
+    state.depots = computeDepotsState(graph, state.trains);
     const kpi = computeKpis(state, graph);
     state.kpi = kpi;
 
     if (state.incidents.length > 0 && !state.phase2Complete) {
-      const allSettled = state.trains.every(
-        (t) => t.cancelled || t.status === "returned",
-      );
+      const allSettled = state.trains.every((t) => t.cancelled || t.status === "returned");
       if (allSettled) {
         state.phase2Complete = true;
         state.phase2Reason = "all_returned";
@@ -478,7 +542,7 @@ export function triggerRandomIncident(
   graph: TrackGraph,
   forcedType?: IncidentType,
 ): SimulationState {
-  let state: SimulationState = {
+  const state: SimulationState = {
     ...prev,
     incidents: [...prev.incidents],
     trains: prev.trains.map((t) => ({ ...t })),
@@ -519,7 +583,7 @@ export function triggerRandomIncident(
         id,
         type: pick,
         title: `旅客集中（${targetStation?.name ?? "主要駅"}）`,
-        description: `${targetStation?.name ?? "主要駅"}で乗降遅延が発生。停車時間が通常の約2倍に延長中。`,
+        description: `${targetStation?.name ?? "主要駅"}で乗降遅延が発生。最低停車時分を45秒へ延長中。`,
         startedAtSec: state.timeSec,
         estimatedClearAtSec: state.timeSec + 420,
         resolved: false,
@@ -573,8 +637,8 @@ export function triggerRandomIncident(
       incident = {
         id,
         type: pick,
-        title: `線区不通・強風規制（${targetEdge?.id ?? "湖岸区間"}）`,
-        description: `強風規制により区間 ${targetEdge?.id ?? "湖岸区間"} が不通。山切り（途中折返し）または運休で整理してください。`,
+        title: `線区不通・強風規制（${targetEdge?.id ?? "本線区間"}）`,
+        description: `強風規制により区間 ${targetEdge?.id ?? "本線区間"} が不通。山切り（途中折返し）または運休で整理してください。`,
         startedAtSec: state.timeSec,
         estimatedClearAtSec: state.timeSec + 600,
         resolved: false,
@@ -594,7 +658,7 @@ export function triggerRandomIncident(
 }
 
 /**
- * 運行整理コマンド（抑止/解除/待避変更/順序変更/山切り/運休/車両差替/安全確認解除）を純粋関数で適用する。
+ * 運行整理コマンドを純粋関数で適用する。
  */
 export function applyDispatchAction(
   prev: SimulationState,
@@ -717,7 +781,6 @@ export function applyDispatchAction(
         tr.speedKmh = 0;
         tr.edgeId = null;
         tr.faulted = false;
-        // 当該列車のみを対象とする車両故障支障も解消
         for (const inc of state.incidents) {
           if (inc.targetTrainId === tr.trainId && !inc.resolved) {
             inc.resolved = true;
@@ -775,6 +838,7 @@ export function applyDispatchAction(
   }
 
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
+  state.depots = computeDepotsState(graph, state.trains);
   state.kpi = computeKpis(state, graph);
 
   if (state.incidents.length > 0 && !state.phase2Complete) {

@@ -1,63 +1,90 @@
 import { curveSpeedLimitKmh, refreshEdgeGeometry, solveCubicConnection } from "./bezier";
-import { computeRoutePath, getNodeById } from "./topology";
+import { computeRoutePath, layoutSpec } from "./topology";
 import type {
   Crossover,
   DemandMap,
+  StationLayout,
   Timetable,
+  TrackCount,
   TrackEdge,
   TrackGraph,
   TrackNode,
+  TrainClass,
   TrainSchedule,
   TrainStop,
 } from "./types";
 
 /**
- * 需要マップから路線網（駅・車庫・3次ベジェ軌道・待避設備・片渡り/両渡り）を独立自動生成する。
+ * 連続需要マップ（demandField / towns）から、単線・複線・複々線、
+ * 駅ホーム構造（2面2線 / 2面4線待避 / 3面6線主要）、および留置線容量付き車庫を自動生成する。
  */
 export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
-  const sortedZones = [...demandMap.zones].sort((a, b) => a.position.x - b.position.x);
+  const sourcePoints = demandMap.demandField?.towns?.length
+    ? demandMap.demandField.towns.map((t) => ({
+        name: t.name,
+        position: t.position,
+        isMajor: t.kind === "cbd" || t.kind === "city",
+        isCbd: t.kind === "cbd",
+      }))
+    : demandMap.zones.map((z) => ({
+        name: z.name,
+        position: z.position,
+        isMajor: z.category === "hub" || z.category === "office",
+        isCbd: z.category === "office",
+      }));
+
+  const sorted = [...sourcePoints].sort((a, b) => a.position.x - b.position.x).slice(0, 6);
   const nodes: TrackNode[] = [];
   const edges: TrackEdge[] = [];
   const crossovers: Crossover[] = [];
 
-  const isMountain = demandMap.id.includes("mountain");
-  let cumKm = 0;
-
-  // 左端に車庫ノードを配置
-  const firstZone = sortedZones[0];
+  // 左端車庫（留置6編成）
+  const first = sorted[0];
   const depotPos = {
-    x: Math.max(250, firstZone.position.x - 750),
-    y: firstZone.position.y + 380,
+    x: Math.max(420, first.position.x - 900),
+    y: Math.min(demandMap.heightMeters - 520, first.position.y + 420),
   };
   const depotNode: TrackNode = {
     id: "n-depot-1",
-    name: `${firstZone.name}車庫`,
+    name: `${first.name}車両基地`,
     kind: "depot",
     position: depotPos,
-    tracks: 2,
+    tracks: 6,
+    stablingCapacity: 6,
     hasPassingSiding: false,
     canTurnback: true,
     km: 0,
+    orientationRad: 0,
   };
   nodes.push(depotNode);
 
-  for (let i = 0; i < sortedZones.length; i++) {
-    const z = sortedZones[i];
-    const isTerminal = i === 0 || i === sortedZones.length - 1;
-    const isMidHub = i === Math.floor(sortedZones.length / 2);
-    const prevNode = nodes[nodes.length - 1];
-    const stepM = Math.hypot(z.position.x - prevNode.position.x, z.position.y - prevNode.position.y);
-    cumKm += stepM / 1000;
+  for (let i = 0; i < sorted.length; i++) {
+    const pt = sorted[i];
+    const isTerminal = i === 0 || i === sorted.length - 1;
+    const isMidHub = i === Math.floor(sorted.length / 2);
 
+    let layout: StationLayout = "2p2t";
+    if (pt.isCbd || (isTerminal && i === sorted.length - 1)) {
+      layout = "3p6t";
+    } else if (isMidHub || pt.isMajor) {
+      layout = "2p4t";
+    } else if (i === 0) {
+      layout = "1p2t";
+    }
+
+    const spec = layoutSpec(layout);
     const station: TrackNode = {
       id: `n-st-${i + 1}`,
-      name: z.name,
+      name: pt.name,
       kind: "station",
-      position: { ...z.position },
-      tracks: isMidHub ? 4 : isTerminal ? 3 : 2,
-      hasPassingSiding: isMidHub,
-      canTurnback: isTerminal || isMidHub,
-      km: Number(cumKm.toFixed(2)),
+      position: { ...pt.position },
+      tracks: spec.tracks,
+      platformLayout: layout,
+      platformCount: spec.platforms,
+      hasPassingSiding: spec.hasPassingSiding,
+      canTurnback: isTerminal || spec.hasPassingSiding,
+      km: 0,
+      orientationRad: 0,
     };
     nodes.push(station);
 
@@ -68,7 +95,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
         kind: "scissors",
         turnoutNumber: 12,
       });
-    } else if (isMidHub) {
+    } else if (spec.hasPassingSiding) {
       crossovers.push({
         id: `xo-${i + 1}`,
         nodeId: station.id,
@@ -79,9 +106,30 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     }
   }
 
-  // 各ノード間を滑らかな3次ベジェ曲線で接続
+  // 右端にも補助車庫（留置3編成・回送/運用差替対応）
+  const last = sorted[sorted.length - 1];
+  const eastDepotNode: TrackNode = {
+    id: "n-depot-2",
+    name: `${last.name}電留線`,
+    kind: "depot",
+    position: {
+      x: Math.min(demandMap.widthMeters - 420, last.position.x + 820),
+      y: Math.min(demandMap.heightMeters - 520, last.position.y + 420),
+    },
+    tracks: 3,
+    stablingCapacity: 3,
+    hasPassingSiding: false,
+    canTurnback: true,
+    km: 0,
+    orientationRad: 0,
+  };
+  nodes.push(eastDepotNode);
+
+  // 各ノード間を滑らかな3次ベジェ曲線で接続（中枢コア区間を複々線に設定）
   let exactKm = 0;
   nodes[0].km = 0;
+  const midCoreIndex = Math.max(2, Math.floor(nodes.length / 2));
+
   for (let i = 0; i < nodes.length - 1; i++) {
     const a = nodes[i];
     const b = nodes[i + 1];
@@ -95,23 +143,25 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
       ? { x: next.position.x - a.position.x, y: next.position.y - a.position.y }
       : { x: b.position.x - a.position.x, y: b.position.y - a.position.y };
 
-    const isDepotLead = a.kind === "depot";
+    const isDepotLead = a.kind === "depot" || b.kind === "depot";
     const solved = solveCubicConnection({
       start: a.position,
       startTangent,
       end: b.position,
       endTangent,
-      targetRadiusM: isMountain ? 380 : 650,
+      targetRadiusM: 650,
       minAllowedRadiusM: 160,
     });
 
-    const controlSystem = isDepotLead
-      ? "ATS"
-      : demandMap.id.includes("commuter")
-        ? "CBTC"
-        : i % 2 === 1
-          ? "ATC"
-          : "ATS";
+    // 本線中枢は複々線（4線）、その他本線は複線（2線）、車庫引込線は単線（1線）
+    let tracks: TrackCount = 2;
+    if (isDepotLead) {
+      tracks = 1;
+    } else if (i === midCoreIndex || i === midCoreIndex - 1) {
+      tracks = 4;
+    }
+
+    const controlSystem = isDepotLead ? "ATS" : tracks === 4 ? "CBTC" : i % 2 === 1 ? "ATC" : "ATS";
 
     const edge: TrackEdge = refreshEdgeGeometry({
       id: `e-${i + 1}`,
@@ -121,10 +171,10 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
       p1: solved.p1,
       p2: solved.p2,
       p3: solved.p3,
-      tracks: isMountain && i === 2 ? 1 : 2,
-      gradePermille: isMountain && i >= 2 ? 22 : i === 0 ? 5 : 4,
+      tracks,
+      gradePermille: isDepotLead ? 2 : 5,
       controlSystem,
-      maxSpeedKmh: isDepotLead ? 45 : isMountain ? 95 : 120,
+      maxSpeedKmh: isDepotLead ? 45 : tracks === 4 ? 120 : 105,
       minCurveRadiusM: solved.minRadiusM,
       lengthM: solved.lengthM,
       blockCount: 3,
@@ -134,32 +184,49 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     b.km = Number(exactKm.toFixed(2));
   }
 
+  // 各駅・車庫の向きを接続接線に整列
+  for (const n of nodes) {
+    const incident = edges.filter((e) => e.fromNodeId === n.id || e.toNodeId === n.id);
+    if (incident.length === 0) continue;
+    const refEdge = incident[0];
+    const pA = refEdge.fromNodeId === n.id ? refEdge.p0 : refEdge.p2;
+    const pB = refEdge.fromNodeId === n.id ? refEdge.p1 : refEdge.p3;
+    let angle = Math.atan2(pB.y - pA.y, pB.x - pA.x);
+    if (angle > Math.PI / 2) angle -= Math.PI;
+    if (angle < -Math.PI / 2) angle += Math.PI;
+    n.orientationRad = angle;
+  }
+
   return { nodes, edges, crossovers };
 }
 
 function estimateSegmentRunSec(
   edge: TrackEdge,
-  trainClass: TrainSchedule["trainClass"],
+  trainClass: TrainClass,
   isStopStart: boolean,
   isStopEnd: boolean,
 ): number {
   const curveCap = curveSpeedLimitKmh(edge.minCurveRadiusM, edge.maxSpeedKmh);
-  const classFactor = trainClass === "express" ? 0.92 : trainClass === "rapid" ? 0.88 : 0.82;
+  const classFactor =
+    trainClass === "express" ? 0.84 : trainClass === "rapid" ? 0.79 : trainClass === "deadhead" ? 0.76 : 0.72;
   const cruiseKmh = Math.max(30, Math.min(edge.maxSpeedKmh, curveCap) * classFactor);
   const cruiseMps = cruiseKmh / 3.6;
   const baseSec = edge.lengthM / cruiseMps;
-  const accelPenalty = (isStopStart ? 18 : 0) + (isStopEnd ? 18 : 0);
-  return Math.max(45, Math.round(baseSec + accelPenalty));
+  const accelPenalty = (isStopStart ? 20 : 0) + (isStopEnd ? 20 : 0);
+  // 13% の余裕時分を組み込んで早着防止・回復運転余力を確保
+  return Math.max(50, Math.round(baseSec * 1.13 + accelPenalty));
 }
 
 /**
- * 既存路線網に対して、需要達成・競合回避（単線行き違い・番線分離）を考慮したダイヤを独立自動生成する。
+ * 既存路線網に対して、車庫留置・途中駅始発/終着・回送・余裕時分を考慮したダイヤを自動生成する。
  */
-export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): Timetable {
+export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph): Timetable {
   const stations = graph.nodes
     .filter((n) => n.kind === "station")
     .sort((a, b) => a.km - b.km);
-  const depot = graph.nodes.find((n) => n.kind === "depot");
+  const depots = graph.nodes.filter((n) => n.kind === "depot").sort((a, b) => a.km - b.km);
+  const westDepot = depots[0];
+  const eastDepot = depots[depots.length - 1] ?? depots[0];
 
   const startSec = 7 * 3600; // 07:00
   const endSec = 9 * 3600 + 30 * 60; // 09:30
@@ -168,24 +235,32 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
     return { startSec, endSec, trains: [] };
   }
 
-  const firstStation = stations[0];
-  const lastStation = stations[stations.length - 1];
-  const hasSingleTrack = graph.edges.some((e) => e.tracks === 1);
   const passingStation = stations.find((s) => s.hasPassingSiding);
-
+  const mainlineSingle = graph.edges.some(
+    (e) =>
+      e.tracks === 1 &&
+      graph.nodes.find((n) => n.id === e.fromNodeId)?.kind === "station" &&
+      graph.nodes.find((n) => n.id === e.toNodeId)?.kind === "station",
+  );
   const trains: TrainSchedule[] = [];
 
   function buildTrain(params: {
     id: string;
     number: string;
     name: string;
-    trainClass: TrainSchedule["trainClass"];
+    trainClass: TrainClass;
     direction: "outbound" | "inbound";
+    seqNodes: TrackNode[];
     departSec: number;
     cars: number;
+    trainsetId: string;
+    originDepotNodeId?: string;
+    returnDepotNodeId?: string;
+    isDeadhead?: boolean;
     isSpare?: boolean;
   }): TrainSchedule | null {
-    const seq = params.direction === "outbound" ? stations : [...stations].reverse();
+    const seq = params.seqNodes;
+    if (seq.length < 2) return null;
     const stops: TrainStop[] = [];
     let t = params.departSec;
 
@@ -193,8 +268,10 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
       const node = seq[i];
       const isEnd = i === 0 || i === seq.length - 1;
       const isMidMajor = passingStation?.id === node.id;
-      const pass = params.trainClass === "express" && !isEnd && !isMidMajor;
-      const dwell = pass ? 0 : isEnd ? 40 : 30;
+      const pass = params.isDeadhead
+        ? !isEnd
+        : params.trainClass === "express" && !isEnd && !isMidMajor;
+      const dwell = pass ? 0 : isEnd ? 40 : 35;
       const platform =
         params.direction === "outbound"
           ? node.hasPassingSiding && params.trainClass === "local"
@@ -217,8 +294,7 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
             !pass,
           );
         }
-        // 単線区間でのすれ違い余裕と緩急余裕を含める
-        t += segSec + (hasSingleTrack ? 20 : 12);
+        t += segSec + (mainlineSingle ? 25 : 15);
       }
 
       stops.push({
@@ -227,7 +303,7 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
         departureSec: t + dwell,
         pass,
         platform,
-        overtakeWait: !pass && isMidMajor && params.trainClass === "local" && !hasSingleTrack,
+        overtakeWait: !pass && isMidMajor && params.trainClass === "local" && !mainlineSingle,
         turnback: i === seq.length - 1,
       });
       t += dwell;
@@ -240,49 +316,97 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
       trainClass: params.trainClass,
       direction: params.direction,
       cars: params.cars,
-      capacity: params.cars * 145,
-      originDepotNodeId: depot?.id,
-      returnDepotNodeId: depot?.id,
+      capacity: params.isDeadhead ? 0 : params.cars * 145,
+      originDepotNodeId: params.originDepotNodeId,
+      returnDepotNodeId: params.returnDepotNodeId,
+      trainsetId: params.trainsetId,
+      isDeadhead: params.isDeadhead,
       stops,
       isSpare: params.isSpare,
     };
   }
 
-  // 単線路線では行き違い衝突を防ぐため広いヘッドウェイで交互運行
-  const headwaySec = hasSingleTrack ? 1200 : 600;
-  const maxPairs = hasSingleTrack ? 3 : 6;
+  const headwaySec = mainlineSingle ? 1200 : 600;
+  const maxPairs = mainlineSingle ? 3 : 5;
+  const outSeqFull = [...stations];
+  const inSeqFull = [...stations].reverse();
 
   for (let i = 0; i < maxPairs; i++) {
     const depOut = startSec + i * headwaySec;
-    const isRapid = !hasSingleTrack && i % 2 === 1;
+    const isRapid = !mainlineSingle && i % 2 === 1;
     const outTrain = buildTrain({
       id: `tr-out-${i + 1}`,
       number: `${isRapid ? "30" : "10"}${i + 1}M`,
       name: isRapid ? `快速 下り${i + 1}` : `普通 下り${i + 1}`,
       trainClass: isRapid ? "rapid" : "local",
       direction: "outbound",
+      seqNodes: outSeqFull,
       departSec: depOut,
       cars: isRapid ? 6 : 4,
+      trainsetId: `F0${(i % 4) + 1}`,
+      originDepotNodeId: westDepot?.id,
+      returnDepotNodeId: eastDepot?.id,
     });
     if (outTrain) trains.push(outTrain);
 
-    // 折返し・行き違いを考慮した上り出発時刻
-    const depIn = hasSingleTrack
-      ? depOut + 600
-      : depOut + 210;
+    const depIn = mainlineSingle ? depOut + 600 : depOut + 240;
     const inTrain = buildTrain({
       id: `tr-in-${i + 1}`,
       number: `${isRapid ? "31" : "11"}${i + 1}M`,
       name: isRapid ? `快速 上り${i + 1}` : `普通 上り${i + 1}`,
       trainClass: isRapid ? "rapid" : "local",
       direction: "inbound",
+      seqNodes: inSeqFull,
       departSec: depIn,
       cars: isRapid ? 6 : 4,
+      trainsetId: `F1${(i % 3) + 1}`,
+      originDepotNodeId: eastDepot?.id,
+      returnDepotNodeId: westDepot?.id,
     });
     if (inTrain) trains.push(inTrain);
   }
 
-  // 番線衝突を機械的に解消（同一駅・同一番線重複時に後続時刻を調整）
+  // 途中駅始発（区間急行的な運用）を1本追加
+  if (stations.length >= 3 && passingStation) {
+    const midIdx = stations.findIndex((s) => s.id === passingStation.id);
+    if (midIdx >= 1 && midIdx < stations.length - 1) {
+      const midTrain = buildTrain({
+        id: "tr-mid-origin-1",
+        number: "201M",
+        name: `区間普通（${passingStation.name}始発）`,
+        trainClass: "local",
+        direction: "outbound",
+        seqNodes: stations.slice(midIdx),
+        departSec: startSec + 900,
+        cars: 4,
+        trainsetId: "F05",
+        originDepotNodeId: westDepot?.id,
+        returnDepotNodeId: eastDepot?.id,
+      });
+      if (midTrain) trains.push(midTrain);
+    }
+  }
+
+  // 車庫〜始発駅の回送運用を1本追加
+  if (westDepot && stations[0]) {
+    const dh = buildTrain({
+      id: "tr-dh-1",
+      number: "回801M",
+      name: `${westDepot.name}→${stations[0].name} 出庫回送`,
+      trainClass: "deadhead",
+      direction: "outbound",
+      seqNodes: [westDepot, stations[0]],
+      departSec: startSec - 300,
+      cars: 4,
+      trainsetId: "F06",
+      originDepotNodeId: westDepot.id,
+      returnDepotNodeId: westDepot.id,
+      isDeadhead: true,
+    });
+    if (dh) trains.push(dh);
+  }
+
+  // 番線衝突を機械的に解消
   const used = new Map<string, Array<{ start: number; end: number }>>();
   for (const tr of trains) {
     let shift = 0;
@@ -311,26 +435,6 @@ export function autoGenerateTimetable(demandMap: DemandMap, graph: TrackGraph): 
       used.set(key, list);
     }
   }
-
-  // 予備車（車両差替用）を1本登録
-  const spare = buildTrain({
-    id: "tr-spare-1",
-    number: "回901M",
-    name: "予備回送編成",
-    trainClass: "local",
-    direction: "outbound",
-    departSec: endSec,
-    cars: 4,
-    isSpare: true,
-  });
-  if (spare) trains.push(spare);
-
-  // 単線以外かつ駅3つ以上のとき、特急を1本試みずに確実に高達成率のダイヤとする
-  // (需要ノードが未接続でもノード順序が保たれていることを保証)
-  void firstStation;
-  void lastStation;
-  void getNodeById;
-  void demandMap;
 
   return { startSec, endSec, trains };
 }

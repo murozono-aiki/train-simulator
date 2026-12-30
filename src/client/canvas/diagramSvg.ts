@@ -10,34 +10,35 @@ export interface DiagramRenderParams {
 }
 
 /**
- * クラシック台帳調の SVG スジ図（横軸: 時刻、縦軸: 駅キロ程）を生成する。
+ * 簡潔な OuDia 風 SVG スジ図（横軸: 時刻、縦軸: 駅・車庫キロ程）。
+ * 回送（破線）、途中駅始発/終着、山切り、競合ハイライト、実績線を描画する。
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
   const { graph, timetable, sim, conflicts, selectedTrainId } = params;
-  const stations = graph.nodes
-    .filter((n) => n.kind === "station")
+  const rows = graph.nodes
+    .filter((n) => n.kind === "station" || n.kind === "depot")
     .sort((a, b) => a.km - b.km);
 
-  if (stations.length < 2) {
-    return `<svg id="diagram-svg" viewBox="0 0 800 180" xmlns="http://www.w3.org/2000/svg"><text x="20" y="90" fill="#4B5056" font-size="14">駅を2駅以上配置するとスジ図（ダイヤグラム）が表示されます。</text></svg>`;
+  if (rows.length < 2) {
+    return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
   }
 
-  const width = 920;
-  const height = 270;
-  const margin = { left: 108, right: 24, top: 24, bottom: 28 };
+  const width = 960;
+  const height = 250;
+  const margin = { left: 120, right: 20, top: 22, bottom: 24 };
   const plotW = width - margin.left - margin.right;
   const plotH = height - margin.top - margin.bottom;
 
-  const minT = timetable.startSec;
+  const minT = Math.min(timetable.startSec - 600, timetable.startSec);
   const maxT = Math.max(minT + 1800, timetable.endSec);
-  const minKm = stations[0].km;
-  const maxKm = Math.max(minKm + 0.5, stations[stations.length - 1].km);
+  const minKm = rows[0].km;
+  const maxKm = Math.max(minKm + 0.5, rows[rows.length - 1].km);
 
   const tx = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
   const ky = (km: number) => margin.top + ((km - minKm) / (maxKm - minKm)) * plotH;
 
   const kmById = new Map<string, number>();
-  for (const s of stations) kmById.set(s.id, s.km);
+  for (const r of rows) kmById.set(r.id, r.km);
 
   const conflictTrainIds = new Set<string>();
   const conflictEdgeIds = new Set<string>();
@@ -49,37 +50,42 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   }
 
   const parts: string[] = [];
-  parts.push(`<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`);
-  parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#FFFDF8"/>`);
+  parts.push(
+    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
+  );
+  parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
 
-  // 縦罫線（10分刻み / 30分太線）
+  // 縦罫線（10分細線 / 30分太線）
   for (let t = Math.ceil(minT / 600) * 600; t <= maxT; t += 600) {
     const x = tx(t);
     const isMajor = t % 1800 === 0;
     parts.push(
-      `<line x1="${x.toFixed(1)}" y1="${margin.top}" x2="${x.toFixed(1)}" y2="${height - margin.bottom}" stroke="${isMajor ? "#B2A88E" : "#E6E0D0"}" stroke-width="${isMajor ? 1.2 : 0.8}"/>`,
+      `<line x1="${x.toFixed(1)}" y1="${margin.top}" x2="${x.toFixed(1)}" y2="${height - margin.bottom}" stroke="${isMajor ? "#bdbdb6" : "#e5e5e0"}" stroke-width="${isMajor ? 1.1 : 0.7}"/>`,
     );
     if (isMajor) {
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${margin.top - 7}" text-anchor="middle" font-size="10.5" fill="#4B5056" font-family="monospace">${formatHm(t)}</text>`,
+        `<text x="${x.toFixed(1)}" y="${margin.top - 6}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
       );
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="10.5" fill="#4B5056" font-family="monospace">${formatHm(t)}</text>`,
+        `<text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
       );
     }
   }
 
-  // 横罫線（駅ライン）
-  for (const s of stations) {
-    const y = ky(s.km);
+  // 横罫線（駅・車庫）
+  for (const r of rows) {
+    const y = ky(r.km);
+    const isDepot = r.kind === "depot";
+    const stroke = isDepot ? "#b0b0a8" : r.hasPassingSiding ? "#5a5a54" : "#c8c8c2";
+    const dash = isDepot ? `stroke-dasharray="3,2"` : "";
     parts.push(
-      `<line x1="${margin.left}" y1="${y.toFixed(1)}" x2="${width - margin.right}" y2="${y.toFixed(1)}" stroke="${s.hasPassingSiding ? "#8A692B" : "#C7BFA9"}" stroke-width="${s.hasPassingSiding ? 1.4 : 1}"/>`,
+      `<line x1="${margin.left}" y1="${y.toFixed(1)}" x2="${width - margin.right}" y2="${y.toFixed(1)}" stroke="${stroke}" stroke-width="${r.hasPassingSiding ? 1.2 : 0.8}" ${dash}/>`,
     );
     parts.push(
-      `<text x="${margin.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#1C232B" font-family="serif">${escapeHtml(s.name)}</text>`,
+      `<text x="${margin.left - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${isDepot ? "#555" : "#1a1a1a"}">${escapeHtml(r.name)}${isDepot ? " [庫]" : ""}</text>`,
     );
     parts.push(
-      `<text x="6" y="${(y + 4).toFixed(1)}" font-size="9.5" fill="#6D6A62" font-family="monospace">${s.km.toFixed(1)}k</text>`,
+      `<text x="6" y="${(y + 3.5).toFixed(1)}" font-size="9" fill="#666" font-family="monospace">${r.km.toFixed(1)}k</text>`,
     );
   }
 
@@ -90,10 +96,11 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     const isCancelled = rt?.cancelled ?? false;
     const isSelected = selectedTrainId === train.id;
     const isConflict = conflictTrainIds.has(train.id);
+    const isDeadhead = Boolean(train.isDeadhead || train.trainClass === "deadhead");
     const baseColor = isConflict
-      ? "#C0241A"
+      ? "#b91c1c"
       : isCancelled
-        ? "#9E9B95"
+        ? "#999999"
         : trainClassColor(train.trainClass);
 
     const effectiveStops = rt?.effectiveStops ?? train.stops;
@@ -108,32 +115,37 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     }
 
     if (pts.length >= 2) {
+      const dash = isCancelled
+        ? "3,3"
+        : isDeadhead
+          ? "6,3"
+          : rt && rt.delaySec > 30
+            ? "4,2"
+            : "none";
       parts.push(
-        `<polyline points="${pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 3.2 : isConflict ? 2.6 : 1.7}" stroke-dasharray="${isCancelled ? "4,4" : rt && rt.delaySec > 30 ? "5,3" : "none"}" opacity="${isCancelled ? 0.55 : 0.92}" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer"/>`,
+        `<polyline points="${pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 2.8 : isConflict ? 2.4 : isDeadhead ? 1.3 : 1.6}" stroke-dasharray="${dash}" opacity="${isCancelled ? 0.45 : 0.92}" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer"/>`,
       );
       const [sx, sy] = pts[0].split(",");
       parts.push(
-        `<text x="${Number(sx) + 2}" y="${Number(sy) - 3}" font-size="8.5" fill="${baseColor}" font-family="monospace" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer">${escapeHtml(train.number)}</text>`,
+        `<text x="${Number(sx) + 2}" y="${Number(sy) - 2}" font-size="8.5" fill="${baseColor}" font-family="monospace" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer">${escapeHtml(train.number)}</text>`,
       );
     }
 
-    // 山切りマーカー
     if (rt?.shortTurnNodeId) {
       const stKm = kmById.get(rt.shortTurnNodeId);
       const lastStop = effectiveStops[effectiveStops.length - 1];
       if (stKm !== undefined && lastStop) {
         parts.push(
-          `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${ky(stKm).toFixed(1)}" r="4.5" fill="#8C5316" stroke="#FFFDF8" stroke-width="1.2"/>`,
+          `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${ky(stKm).toFixed(1)}" r="4" fill="#9c5f10" stroke="#fff" stroke-width="1"/>`,
         );
       }
     }
 
-    // 実績トレイル
     if (rt && rt.actualTrail.length >= 2) {
       const trailPts = rt.actualTrail.map((p) => `${tx(p.timeSec).toFixed(1)},${ky(p.km).toFixed(1)}`);
       trailPts.push(`${tx(sim!.timeSec).toFixed(1)},${ky(rt.km).toFixed(1)}`);
       parts.push(
-        `<polyline points="${trailPts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.6" opacity="0.95"/>`,
+        `<polyline points="${trailPts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.4" opacity="0.95"/>`,
       );
     }
   }
@@ -143,15 +155,14 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     const cx = tx(sim.timeSec);
     if (cx >= margin.left && cx <= width - margin.right) {
       parts.push(
-        `<line x1="${cx.toFixed(1)}" y1="${margin.top}" x2="${cx.toFixed(1)}" y2="${height - margin.bottom}" stroke="#8F2D27" stroke-width="1.6" stroke-dasharray="3,2"/>`,
+        `<line x1="${cx.toFixed(1)}" y1="${margin.top}" x2="${cx.toFixed(1)}" y2="${height - margin.bottom}" stroke="#9b2c2c" stroke-width="1.4" stroke-dasharray="3,2"/>`,
       );
     }
   }
 
-  // 競合警告ラベル
   if (conflictEdgeIds.size > 0) {
     parts.push(
-      `<text x="${margin.left + 8}" y="${margin.top + 14}" font-size="11" font-weight="bold" fill="#8F2D27">⚠ 競合・行き違い不能箇所が検出されています（赤色スジ）</text>`,
+      `<text x="${margin.left + 8}" y="${margin.top + 13}" font-size="10.5" font-weight="bold" fill="#9b2c2c">競合・行き違い不能箇所あり（赤線）</text>`,
     );
   }
 

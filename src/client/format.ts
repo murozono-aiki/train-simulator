@@ -1,4 +1,11 @@
-import type { ControlSystem, IncidentType, TrainClass, TrainRuntimeStatus } from "../core/types";
+import type {
+  ControlSystem,
+  IncidentType,
+  StationLayout,
+  TrackCount,
+  TrainClass,
+  TrainRuntimeStatus,
+} from "../core/types";
 
 export function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -15,13 +22,34 @@ export function formatHm(sec: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+export function formatHmsInput(sec: number): string {
+  return formatClock(sec);
+}
+
+export function parseTimeToSec(val: string, fallbackSec: number): number {
+  const trimmed = val.trim();
+  const full = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(trimmed);
+  if (full) {
+    const h = Number(full[1]);
+    const m = Number(full[2]);
+    const s = Number(full[3]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
+      return h * 3600 + m * 60 + s;
+    }
+  }
+  const hm = /^(\d{1,2}):(\d{2})$/.exec(trimmed);
+  if (hm) {
+    const h = Number(hm[1]);
+    const m = Number(hm[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return h * 3600 + m * 60;
+    }
+  }
+  return fallbackSec;
+}
+
 export function parseHmToSec(hm: string, fallbackSec: number): number {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hm.trim());
-  if (!m) return fallbackSec;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h < 0 || h > 23 || min < 0 || min > 59) return fallbackSec;
-  return h * 3600 + min * 60;
+  return parseTimeToSec(hm, fallbackSec);
 }
 
 export function escapeHtml(str: string): string {
@@ -41,50 +69,73 @@ export function trainClassLabel(tc: TrainClass): string {
       return "快速";
     case "express":
       return "特急";
+    case "deadhead":
+      return "回送";
   }
 }
 
 export function trainClassColor(tc: TrainClass): string {
   switch (tc) {
     case "local":
-      return "#2E4A62";
+      return "#2b5278";
     case "rapid":
-      return "#9C6E21";
+      return "#9c5f10";
     case "express":
-      return "#8F2D27";
+      return "#9b2c2c";
+    case "deadhead":
+      return "#5a6068";
+  }
+}
+
+export function trackCountLabel(tracks: TrackCount): string {
+  switch (tracks) {
+    case 1:
+      return "単線";
+    case 2:
+      return "複線";
+    case 4:
+      return "複々線";
+  }
+}
+
+export function stationLayoutLabel(layout: StationLayout): string {
+  switch (layout) {
+    case "1p1t":
+      return "1面1線";
+    case "2p2t":
+      return "2面2線";
+    case "1p2t":
+      return "1面2線";
+    case "2p4t":
+      return "2面4線";
+    case "3p6t":
+      return "3面6線";
   }
 }
 
 export function statusLabel(status: TrainRuntimeStatus): string {
   switch (status) {
     case "scheduled":
-      return "発車前";
+      return "待機";
     case "running":
-      return "走行中";
+      return "走行";
     case "stopped":
-      return "停車中";
+      return "停車";
     case "held":
-      return "抑止中";
+      return "抑止";
     case "faulted":
       return "故障";
     case "turning":
-      return "折返し";
+      return "折返";
     case "cancelled":
       return "運休";
     case "returned":
-      return "入庫済";
+      return "入庫";
   }
 }
 
 export function controlLabel(cs: ControlSystem): string {
-  switch (cs) {
-    case "ATS":
-      return "ATS";
-    case "ATC":
-      return "ATC";
-    case "CBTC":
-      return "CBTC";
-  }
+  return cs;
 }
 
 export function incidentTypeLabel(type: IncidentType): string {

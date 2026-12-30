@@ -28,7 +28,7 @@
 |---|---|---|
 | **言語・ランタイム** | TypeScript 5.8 / Node.js 24+ | コア演算・UI・Workers API を単一言語で型安全に統一 |
 | **コア演算エンジン** | 純粋 TypeScript (`src/core/*`) | 幾何計算・閉塞判定・ダイヤ検証・`.tnet`・ライフサイクル判定を副作用なしで UI から完全分離 |
-| **フロントエンド** | Vite + HTML5 Canvas 2D / SVG | 軽量バンドル・60fps/30fps制御・アイドル時描画ループ停止・高DPI曲率描画 |
+| **フロントエンド** | Vite + HTML5 Canvas 2D / SVG | フラット CAD/OuDia 調 UI・連続需要描画・1/2/4本平行軌道・駅/車庫/全車両描画・DeckEleven風自由敷設・60/30fps制御 |
 | **バックエンド / 実行基盤** | Cloudflare Workers (`cf` CLI + `cloudflare.config.ts`) | 静的アセット配信と API・定期 Cron ジョブを単一 Worker で統合運用 |
 | **データ永続化** | Cloudflare D1（SQLite） | 認証情報・セッション・保存路線メタデータおよび `.tnet` ペイロードの低コスト管理 |
 | **認証** | Web Crypto PBKDF2-SHA256 / マジックリンク / `@simplewebauthn/server` | OAuth 不使用でパスワード・メール・パスキーの複数方式紐づけを実現 |
@@ -53,11 +53,11 @@ graph TD
 
     subgraph Core["純粋コアエンジン (src/core/*)"]
       Bezier["bezier.ts (3次ベジェ・曲率R・接円)"]
-      Topology["topology.ts (渡り線・進路照査・競合検出)"]
-      Demand["demand.ts / autogen.ts (需要・自動生成)"]
-      Control["control.ts (ATS/ATC/CBTC・速度制限)"]
-      Sim["timetable.ts / simulation.ts (ダイヤ・運行・整理)"]
-      Tnet["tnet.ts (.tnet gzip/JSON 入出力)"]
+      Topology["topology.ts (De Casteljau分割・渡り線・車庫容量・競合検出)"]
+      Demand["demand.ts / autogen.ts (連続需要フィールド・自動生成)"]
+      Control["control.ts (ATS/ATC/CBTC・複々線レーン・速度制限)"]
+      Sim["timetable.ts / simulation.ts (ダイヤ・ペーシング・回送・整理)"]
+      Tnet["tnet.ts (.tnet gzip/JSON 入出力・旧互換)"]
       Lifecycle["lifecycle.ts (10件・1年・90日判定)"]
     end
 

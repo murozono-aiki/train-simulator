@@ -23,6 +23,29 @@ export interface OdPair {
   targetTravelTimeSec: number;
 }
 
+export interface TownLabel {
+  id: string;
+  name: string;
+  position: Point2D;
+  kind: "cbd" | "city" | "suburb" | "port" | "resort";
+  population: number;
+}
+
+/**
+ * マップ全体にわたって連続的に変化する 2D 需要・地形グリッド（Simutrans 的な面的分布）
+ * originGrid / destGrid / elevationGrid は 0〜100 の整数配列（row-major: y * gridCols + x）
+ */
+export interface DemandField {
+  seed: number;
+  gridCols: number;
+  gridRows: number;
+  cellSizeM: number;
+  originGrid: number[];
+  destGrid: number[];
+  elevationGrid: number[];
+  towns: TownLabel[];
+}
+
 export interface DemandMap {
   id: string;
   name: string;
@@ -33,12 +56,16 @@ export interface DemandMap {
   odPairs: OdPair[];
   targetTransportRate: number;
   targetTravelTimeRate: number;
+  seed?: number;
+  demandField?: DemandField;
 }
 
 export type ControlSystem = "ATS" | "ATC" | "CBTC";
 export type TurnoutNumber = 8 | 10 | 12 | 16;
 export type CrossoverKind = "single" | "scissors";
 export type TrackNodeKind = "station" | "junction" | "depot" | "crossover";
+export type TrackCount = 1 | 2 | 4;
+export type StationLayout = "1p1t" | "2p2t" | "1p2t" | "2p4t" | "3p6t";
 
 export interface TrackNode {
   id: string;
@@ -49,6 +76,11 @@ export interface TrackNode {
   hasPassingSiding: boolean;
   canTurnback: boolean;
   km: number;
+  platformLayout?: StationLayout;
+  platformCount?: number;
+  orientationRad?: number;
+  /** 車庫の最大留置編成数 */
+  stablingCapacity?: number;
 }
 
 export interface TrackEdge {
@@ -59,7 +91,7 @@ export interface TrackEdge {
   p1: Point2D;
   p2: Point2D;
   p3: Point2D;
-  tracks: 1 | 2;
+  tracks: TrackCount;
   gradePermille: number;
   controlSystem: ControlSystem;
   maxSpeedKmh: number;
@@ -87,7 +119,7 @@ export interface TrackGraph {
   crossovers: Crossover[];
 }
 
-export type TrainClass = "local" | "rapid" | "express";
+export type TrainClass = "local" | "rapid" | "express" | "deadhead";
 
 export interface TrainStop {
   nodeId: string;
@@ -109,8 +141,12 @@ export interface TrainSchedule {
   capacity: number;
   originDepotNodeId?: string;
   returnDepotNodeId?: string;
+  /** 車両編成ID（車庫留置・回送管理用） */
+  trainsetId?: string;
+  /** 回送列車フラグ（需要輸送のカウント対象外） */
+  isDeadhead?: boolean;
   stops: TrainStop[];
-  /** ダイヤ作成時に明示する回送/予備運用 */
+  /** ダイヤ作成時に明示する予備編成 */
   isSpare?: boolean;
 }
 
@@ -174,8 +210,14 @@ export interface TrainRuntimeState {
   number: string;
   trainClass: TrainClass;
   direction: "outbound" | "inbound";
+  cars: number;
+  trainsetId?: string;
+  isDeadhead?: boolean;
+  originDepotNodeId?: string;
+  returnDepotNodeId?: string;
   status: TrainRuntimeStatus;
   edgeId: string | null;
+  edgeReversed: boolean;
   edgeT: number;
   distanceOnEdgeM: number;
   km: number;
@@ -183,7 +225,9 @@ export interface TrainRuntimeState {
   targetSpeedKmh: number;
   delaySec: number;
   currentStopIndex: number;
+  arrivedAtSec?: number;
   dwellRemainingSec: number;
+  pacingActive: boolean;
   heldByUser: boolean;
   faulted: boolean;
   cancelled: boolean;
@@ -201,11 +245,25 @@ export interface TrainRuntimeState {
   passengers: number;
 }
 
+export interface DepotRuntimeState {
+  depotNodeId: string;
+  capacity: number;
+  stabledTrainsetIds: string[];
+  overflow: boolean;
+}
+
 export interface BlockOccupancy {
   blockId: string;
   edgeId: string;
   blockIndex: number;
-  direction: "outbound" | "inbound" | "both";
+  direction:
+    | "outbound"
+    | "inbound"
+    | "both"
+    | "express-outbound"
+    | "express-inbound"
+    | "local-outbound"
+    | "local-inbound";
   occupiedByTrainId: string | null;
   aspectKmh: number;
 }
@@ -213,7 +271,12 @@ export interface BlockOccupancy {
 export interface NetworkConflict {
   id: string;
   severity: "warning" | "fatal";
-  kind: "single_track_collision" | "platform_conflict" | "circular_deadlock" | "curve_radius";
+  kind:
+    | "single_track_collision"
+    | "platform_conflict"
+    | "circular_deadlock"
+    | "curve_radius"
+    | "depot_capacity";
   message: string;
   nodeIds: string[];
   edgeIds: string[];
@@ -264,6 +327,7 @@ export interface SimulationState {
   demandMap: DemandMap;
   timetable: Timetable;
   trains: TrainRuntimeState[];
+  depots: DepotRuntimeState[];
   blocks: BlockOccupancy[];
   incidents: Incident[];
   kpi: SimulationKpi;

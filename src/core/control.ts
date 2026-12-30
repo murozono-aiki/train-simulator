@@ -5,6 +5,7 @@ import type {
   ControlSystem,
   Incident,
   TrackEdge,
+  TrainClass,
   TrainRuntimeState,
   TurnoutNumber,
 } from "./types";
@@ -35,7 +36,7 @@ export function computeBrakingDistanceM(
 }
 
 /**
- * 障害物までの距離 distanceToObstacleM から減速曲線上の許容上限速度 [km/h] を算出する。
+ * 障害物または停止目標までの距離から減速曲線上の許容上限速度 [km/h] を算出する。
  */
 export function computeSafeTargetSpeedKmh(
   distanceToObstacleM: number,
@@ -44,6 +45,13 @@ export function computeSafeTargetSpeedKmh(
   if (distanceToObstacleM <= 8) return 0;
   const v = Math.sqrt(2 * Math.max(0.2, decelMps2) * (distanceToObstacleM - 6));
   return Math.max(0, Math.floor(mpsToKmh(v)));
+}
+
+/**
+ * 複々線区間での走行線種別（急行線 vs 緩行線）を返す。
+ */
+export function laneKindForTrainClass(tc: TrainClass): "express" | "local" {
+  return tc === "express" || tc === "rapid" ? "express" : "local";
 }
 
 /**
@@ -56,13 +64,11 @@ export function signalAspectSpeedKmh(
   edgeMaxSpeedKmh: number,
 ): number {
   if (controlSystem === "CBTC") {
-    // 移動閉塞: 先行列車末尾からの実距離 - 安全余裕距離
     const effectiveDist = Math.max(0, distanceToObstacleM - CBTC_SAFETY_BUFFER_M);
     return Math.min(edgeMaxSpeedKmh, computeSafeTargetSpeedKmh(effectiveDist, SERVICE_DECEL_MPS2));
   }
 
   if (controlSystem === "ATC") {
-    // 連続段差式車内信号（0 / 30 / 55 / 75 / 95 / max）
     if (clearBlocksAhead <= 0) return 0;
     const curve = computeSafeTargetSpeedKmh(distanceToObstacleM, SERVICE_DECEL_MPS2 * 0.92);
     const steps = [0, 30, 55, 75, 95, edgeMaxSpeedKmh];
@@ -75,7 +81,7 @@ export function signalAspectSpeedKmh(
     return allowed;
   }
 
-  // ATS: 固定閉塞 4 現示（停止 0 / 注意 45 / 減速 75 / 進行 max）
+  // ATS: 固定閉塞 4 現示
   if (clearBlocksAhead <= 0) return 0;
   if (clearBlocksAhead === 1) return Math.min(edgeMaxSpeedKmh, 45);
   if (clearBlocksAhead === 2) return Math.min(edgeMaxSpeedKmh, 75);
@@ -119,7 +125,6 @@ export function computeEffectiveSpeedLimitKmh(
       ? turnoutSpeedLimitKmh(input.turnoutNumber)
       : edgeMaxKmh;
 
-  // 勾配・駅通過制限（急勾配 >= 25‰ で抑速、駅通過時は 110km/h 上限）
   let gradeOrStationLimit = edgeMaxKmh;
   if (Math.abs(edge.gradePermille) >= 25) {
     gradeOrStationLimit = Math.min(gradeOrStationLimit, 75);
@@ -172,8 +177,29 @@ export function computeEffectiveSpeedLimitKmh(
   };
 }
 
+function blockDirsForEdge(edge: TrackEdge): Array<BlockOccupancy["direction"]> {
+  if (edge.tracks === 4) {
+    return ["express-outbound", "express-inbound", "local-outbound", "local-inbound"];
+  }
+  if (edge.tracks === 2) {
+    return ["outbound", "inbound"];
+  }
+  return ["both"];
+}
+
+function trainLaneDirection(edge: TrackEdge, train: TrainRuntimeState): BlockOccupancy["direction"] {
+  if (edge.tracks === 4) {
+    const lane = laneKindForTrainClass(train.trainClass);
+    return `${lane}-${train.direction}` as BlockOccupancy["direction"];
+  }
+  if (edge.tracks === 2) {
+    return train.direction;
+  }
+  return "both";
+}
+
 /**
- * 閉塞区間の占有状態を全列車位置から再計算する（追突・正面衝突防止）。
+ * 閉塞区間の占有状態を全列車位置から再計算する（単線・複線・複々線対応）。
  */
 export function buildBlockOccupancies(
   edges: TrackEdge[],
@@ -183,8 +209,7 @@ export function buildBlockOccupancies(
 
   for (const edge of edges) {
     const count = Math.max(1, edge.blockCount);
-    const dirs: Array<"outbound" | "inbound" | "both"> =
-      edge.tracks === 2 ? ["outbound", "inbound"] : ["both"];
+    const dirs = blockDirsForEdge(edge);
 
     for (const dir of dirs) {
       for (let i = 0; i < count; i++) {
@@ -196,7 +221,7 @@ export function buildBlockOccupancies(
         for (const t of trains) {
           if (t.cancelled || t.status === "scheduled" || t.status === "returned") continue;
           if (t.edgeId !== edge.id) continue;
-          if (dir !== "both" && t.direction !== dir) continue;
+          if (dir !== "both" && trainLaneDirection(edge, t) !== dir) continue;
           if (t.distanceOnEdgeM >= minD && t.distanceOnEdgeM <= maxD + 5) {
             occupant = t.trainId;
             break;
@@ -215,21 +240,20 @@ export function buildBlockOccupancies(
     }
   }
 
-  // 現示速度を前方閉塞占有から更新
   for (const edge of edges) {
     const count = Math.max(1, edge.blockCount);
-    const dirs: Array<"outbound" | "inbound" | "both"> =
-      edge.tracks === 2 ? ["outbound", "inbound"] : ["both"];
+    const dirs = blockDirsForEdge(edge);
 
     for (const dir of dirs) {
       const slice = blocks.filter((b) => b.edgeId === edge.id && b.direction === dir);
+      const isInbound = dir === "inbound" || dir === "express-inbound" || dir === "local-inbound";
       for (let i = 0; i < slice.length; i++) {
         if (slice[i].occupiedByTrainId) {
           slice[i].aspectKmh = 0;
           continue;
         }
         let clear = 0;
-        if (dir === "inbound") {
+        if (isInbound) {
           for (let j = i - 1; j >= 0; j--) {
             if (slice[j].occupiedByTrainId) break;
             clear++;
@@ -291,6 +315,7 @@ export function evaluateControlAuthority(
   }
 
   const blockLenM = edge.lengthM / Math.max(1, edge.blockCount);
+  const myLane = trainLaneDirection(edge, train);
   let nearestAheadM = Number.POSITIVE_INFINITY;
 
   for (const other of allTrains) {
@@ -298,8 +323,8 @@ export function evaluateControlAuthority(
     if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
     if (other.edgeId !== edge.id) continue;
 
-    // 複線の場合は同方向のみ、単線の場合は双方を障害物とみなす（正面衝突防止）
-    if (edge.tracks === 2 && other.direction !== train.direction) continue;
+    // 複線・複々線では同一線路（方向＋急行/緩行レーン）のみ障害物とする
+    if (edge.tracks >= 2 && trainLaneDirection(edge, other) !== myLane) continue;
 
     const delta =
       train.direction === "outbound"
