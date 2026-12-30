@@ -37,6 +37,10 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
 
     const evalRes = evaluateTimetableKpis(demand, graph, timetable);
     expect(evalRes.conflicts.filter((c) => c.severity === "fatal")).toHaveLength(0);
+    // 重複出庫・途中ワープ・始終配置不一致がすべて 0 件であること
+    expect(evalRes.conflicts.filter((c) => c.kind === "depot_slot_overlap")).toHaveLength(0);
+    expect(evalRes.conflicts.filter((c) => c.kind === "trainset_warp")).toHaveLength(0);
+    expect(evalRes.conflicts.filter((c) => c.kind === "fleet_balance_mismatch")).toHaveLength(0);
     // 初期構成は本線＋支線1本のみのため未接続の南北都市が残る（支線・環状線増設で輸送率向上の余地）
     expect(evalRes.transportAchievementRate).toBeGreaterThan(0.05);
     expect(evalRes.transportAchievementRate).toBeLessThan(0.95);

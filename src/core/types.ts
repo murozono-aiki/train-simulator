@@ -322,6 +322,9 @@ export interface TrainRuntimeState {
   traveledEdges?: Array<{ edgeId: string; reversed: boolean; lengthM: number }>;
   /** 現在の制御対象信号現示 */
   activeSignalAspect?: SignalAspectCode;
+  /** 同一編成チェーンの前列車・次列車ID（ワープ防止・折返し連続性管理） */
+  previousTrainId?: string;
+  nextTrainId?: string;
 }
 
 export interface DepotRuntimeState {
@@ -329,6 +332,15 @@ export interface DepotRuntimeState {
   capacity: number;
   stabledTrainsetIds: string[];
   overflow: boolean;
+}
+
+export interface ParkedTrainset {
+  trainsetId: string;
+  nodeId: string;
+  cars: number;
+  trainClass: TrainClass;
+  depotGroupId?: string;
+  stablingSlot?: number;
 }
 
 export interface BlockOccupancy {
@@ -357,7 +369,10 @@ export interface NetworkConflict {
     | "curve_radius"
     | "depot_capacity"
     | "route_unreachable"
-    | "route_ambiguous";
+    | "route_ambiguous"
+    | "depot_slot_overlap"
+    | "trainset_warp"
+    | "fleet_balance_mismatch";
   message: string;
   nodeIds: string[];
   edgeIds: string[];
@@ -409,6 +424,7 @@ export interface SimulationState {
   timetable: Timetable;
   trains: TrainRuntimeState[];
   depots: DepotRuntimeState[];
+  parkedTrainsets?: ParkedTrainset[];
   blocks: BlockOccupancy[];
   signalAspects?: Record<string, { aspect: SignalAspectCode; speedLimitKmh: number; clearBlocks: number }>;
   incidents: Incident[];

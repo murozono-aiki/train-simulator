@@ -4,7 +4,9 @@ import {
   curvatureAt,
   curveSpeedLimitKmh,
   evaluateEdgeCurvatureCorrection,
+  getCachedArcLengthTable,
   offsetCubicBezier,
+  orientTangentTowardChord,
   solveCubicConnection,
 } from "../../src/core/bezier";
 
@@ -114,5 +116,34 @@ describe("3次ベジェ曲線・曲率半径計算", () => {
       expect(d).toBeGreaterThan(56);
       expect(d).toBeLessThan(72);
     }
+  });
+
+  it("orientTangentTowardChord が逆向き接線を自動反転し、getCachedArcLengthTable が同一インスタンスを返す", () => {
+    const flipped = orientTangentTowardChord({ x: 1, y: 0 }, { x: -1200, y: 100 });
+    expect(flipped.x).toBeLessThan(0);
+    const same = orientTangentTowardChord({ x: 1, y: 0 }, { x: 1200, y: 100 });
+    expect(same.x).toBeGreaterThan(0);
+
+    const edge = {
+      id: "e-cache",
+      fromNodeId: "a",
+      toNodeId: "b",
+      p0: { x: 0, y: 0 },
+      p1: { x: 300, y: 100 },
+      p2: { x: 700, y: -100 },
+      p3: { x: 1000, y: 0 },
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATS" as const,
+      maxSpeedKmh: 100,
+      minCurveRadiusM: 600,
+      lengthM: 1020,
+      blockCount: 2,
+    };
+    const l1 = getCachedArcLengthTable(edge);
+    const l2 = getCachedArcLengthTable(edge);
+    expect(l1).toBe(l2);
+    expect(l1.bounds.minX).toBeCloseTo(0, 1);
+    expect(l1.bounds.maxX).toBeCloseTo(1000, 1);
   });
 });

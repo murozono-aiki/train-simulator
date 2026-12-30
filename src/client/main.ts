@@ -115,6 +115,12 @@ class SujimiaApp {
   private fpsCap: 60 | 30 = 60;
   private rafId: number | null = null;
   private lastFrameTs = 0;
+  private lastDiagramRedrawTs = 0;
+  private lastDispatchRedrawTs = 0;
+
+  // 解析・ハイライトキャッシュ（再生中に毎フレーム Dijkstra や全セクタ集計を実行しない）
+  private cachedHighlight: { edgeIds: string[]; waypoints: RouteWaypoint[] } = { edgeIds: [], waypoints: [] };
+  private cachedEval: ReturnType<typeof evaluateTimetableKpis> | null = null;
 
   private bannerMsg = "";
   private bannerKind: "ok" | "warn" | "danger" | "info" = "info";
@@ -135,6 +141,7 @@ class SujimiaApp {
     this.selectDefaults();
 
     this.restoreLocalDraft();
+    this.invalidateAnalysisCache();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
 
     this.mountShell();
@@ -225,8 +232,21 @@ class SujimiaApp {
     this.renderBanners();
   }
 
+  private invalidateAnalysisCache() {
+    this.cachedEval = null;
+    this.cachedHighlight = this.computeSelectedTrainHighlight();
+  }
+
+  private getEval(): ReturnType<typeof evaluateTimetableKpis> {
+    if (!this.cachedEval) {
+      this.cachedEval = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
+    }
+    return this.cachedEval;
+  }
+
   private resetSimulation() {
     this.stopLoop();
+    this.invalidateAnalysisCache();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
     this.saveLocalDraft();
     this.renderAll();
@@ -262,9 +282,17 @@ class SujimiaApp {
       this.renderCanvas();
       if (!this.bottomCollapsed) {
         if (this.bottomTab === "diagram" || this.mobileTab === "diagram") {
-          this.renderDiagramPane();
+          // 毎フレームは現在時刻カーソル線のみ直接移動し、SVG 全体の再構築は 500ms 間隔にスロットル
+          this.updateDiagramCursorLine();
+          if (now - this.lastDiagramRedrawTs >= 500) {
+            this.lastDiagramRedrawTs = now;
+            this.renderDiagramPane();
+          }
         } else if (this.bottomTab === "dispatch" || this.mobileTab === "dispatch") {
-          this.renderDispatchPane();
+          if (now - this.lastDispatchRedrawTs >= 350) {
+            this.lastDispatchRedrawTs = now;
+            this.renderDispatchPane();
+          }
         }
       }
       if (
@@ -286,6 +314,22 @@ class SujimiaApp {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+  }
+
+  private updateDiagramCursorLine() {
+    const sim = this.simState;
+    if (!sim) return;
+    const svg = this.root.querySelector("#diagram-svg") as SVGSVGElement | null;
+    const line = this.root.querySelector("#diagram-now-line") as SVGLineElement | null;
+    if (!svg || !line) return;
+    const minT = Number(svg.dataset.minT);
+    const maxT = Number(svg.dataset.maxT);
+    const left = Number(svg.dataset.plotLeft);
+    const plotW = Number(svg.dataset.plotW);
+    if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return;
+    const x = left + ((sim.timeSec - minT) / (maxT - minT)) * plotW;
+    line.setAttribute("x1", x.toFixed(1));
+    line.setAttribute("x2", x.toFixed(1));
   }
 
   private computeSelectedTrainHighlight(): { edgeIds: string[]; waypoints: RouteWaypoint[] } {
@@ -672,6 +716,7 @@ class SujimiaApp {
       },
       onSelectTrain: (trainId) => {
         this.selectedTrainId = trainId;
+        this.invalidateAnalysisCache();
         this.renderCanvas();
         this.renderBottomPane();
       },
@@ -748,6 +793,7 @@ class SujimiaApp {
 
     this.trackGraph = bundle.graph;
     this.selectedEdgeId = bundle.createdEdgeIds[0] ?? null;
+    this.invalidateAnalysisCache();
     this.saveLocalDraft();
     this.renderAll();
 
@@ -955,6 +1001,7 @@ class SujimiaApp {
         e.id === edgeId ? refreshEdgeGeometry({ ...e, [which]: worldPos }) : e,
       ),
     };
+    this.invalidateAnalysisCache();
     this.saveLocalDraft();
     this.renderCanvas();
     if (this.bottomTab === "track") this.renderTrackEditorPane();
@@ -987,6 +1034,7 @@ class SujimiaApp {
       ),
     };
     this.trackGraph = graph;
+    this.invalidateAnalysisCache();
     this.saveLocalDraft();
     this.renderCanvas();
   }
@@ -997,6 +1045,7 @@ class SujimiaApp {
     this.trackGraph = doc.trackGraph;
     this.timetable = doc.timetable;
     this.selectDefaults();
+    this.invalidateAnalysisCache();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
     this.canvasRenderer?.fitToDemand(this.demandMap);
     this.saveLocalDraft();
@@ -1025,7 +1074,7 @@ class SujimiaApp {
 
   private renderTopbar() {
     const el = this.root.querySelector("#topbar")!;
-    const evalRes = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
+    const evalRes = this.getEval();
     const sim = this.simState;
 
     const phase1Tag = evalRes.isPhase1Complete
@@ -1143,7 +1192,7 @@ class SujimiaApp {
 
   private renderBanners() {
     const el = this.root.querySelector("#banner-area")!;
-    const evalRes = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
+    const evalRes = this.getEval();
     const items: string[] = [];
 
     if (this.bannerMsg) {
@@ -1181,7 +1230,7 @@ class SujimiaApp {
   }
 
   private renderCanvas() {
-    const hl = this.computeSelectedTrainHighlight();
+    const hl = this.cachedHighlight;
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       buildTrackCount: this.buildTrackCount,
@@ -1218,7 +1267,7 @@ class SujimiaApp {
 
   private renderDiagramPane() {
     const el = this.root.querySelector("#bottom-body")!;
-    const evalRes = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
+    const evalRes = this.getEval();
     el.innerHTML = `<div class="diagram-wrap">${renderDiagramSvg({
       graph: this.trackGraph,
       timetable: this.timetable,
@@ -1230,6 +1279,7 @@ class SujimiaApp {
     el.querySelectorAll<SVGElement>("[data-train-id]").forEach((node) => {
       node.addEventListener("click", () => {
         this.selectedTrainId = node.dataset.trainId ?? null;
+        this.invalidateAnalysisCache();
         this.renderCanvas();
         this.renderDiagramPane();
       });
@@ -1401,6 +1451,7 @@ class SujimiaApp {
     el.querySelectorAll<HTMLElement>("[data-pick-train]").forEach((row) => {
       row.addEventListener("click", () => {
         this.selectedTrainId = row.dataset.pickTrain ?? null;
+        this.invalidateAnalysisCache();
         this.renderTimetablePane();
         this.renderCanvas();
       });
@@ -1668,7 +1719,7 @@ class SujimiaApp {
     const signals = this.trackGraph.signals ?? [];
     const selectedSignal =
       signals.find((s) => s.id === this.selectedSignalId) ?? signals[0];
-    const evalRes = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
+    const evalRes = this.getEval();
 
     const curveCheck = selectedEdge
       ? evaluateEdgeCurvatureCorrection(selectedEdge, DEFAULT_MIN_ALLOWED_RADIUS_M)
@@ -1926,6 +1977,7 @@ class SujimiaApp {
             : e,
         ),
       };
+      this.invalidateAnalysisCache();
       this.saveLocalDraft();
       this.renderAll();
       this.setBanner(`区間 ${selectedEdge.id} を更新しました（${trackCountLabel(tracks)}）。`, "ok");
@@ -1948,6 +2000,7 @@ class SujimiaApp {
           e.id === selectedEdge.id ? refreshEdgeGeometry({ ...e, p1, p2 }) : e,
         ),
       };
+      this.invalidateAnalysisCache();
       this.saveLocalDraft();
       this.renderAll();
       this.setBanner("急曲線（基準下回り）を適用しました。警告と破線補正案を確認できます。", "warn");
@@ -1963,6 +2016,7 @@ class SujimiaApp {
             : e,
         ),
       };
+      this.invalidateAnalysisCache();
       this.saveLocalDraft();
       this.renderAll();
       this.setBanner("曲率補正案を適用しました。", "ok");

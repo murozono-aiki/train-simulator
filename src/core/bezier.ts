@@ -20,6 +20,7 @@ export interface ArcLengthTable {
   minRadiusM: number;
   minRadiusT: number;
   minRadiusPoint: Point2D;
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
 }
 
 export interface ConnectionWarning {
@@ -198,6 +199,10 @@ export function buildArcLengthTable(
   let minRadiusPoint: Point2D = evaluateCubic(p0, p1, p2, p3, 0.5);
 
   let prev = evaluateCubic(p0, p1, p2, p3, 0);
+  let minX = prev.x;
+  let minY = prev.y;
+  let maxX = prev.x;
+  let maxY = prev.y;
 
   for (let i = 0; i <= n; i++) {
     const t = i / n;
@@ -206,6 +211,10 @@ export function buildArcLengthTable(
       totalLengthM += vecDist(prev, c.point);
     }
     prev = c.point;
+    if (c.point.x < minX) minX = c.point.x;
+    if (c.point.y < minY) minY = c.point.y;
+    if (c.point.x > maxX) maxX = c.point.x;
+    if (c.point.y > maxY) maxY = c.point.y;
     samples.push({ ...c, s: totalLengthM });
 
     if (c.radiusM < minRadiusM) {
@@ -215,7 +224,44 @@ export function buildArcLengthTable(
     }
   }
 
-  return { totalLengthM, samples, minRadiusM, minRadiusT, minRadiusPoint };
+  return {
+    totalLengthM,
+    samples,
+    minRadiusM,
+    minRadiusT,
+    minRadiusPoint,
+    bounds: { minX, minY, maxX, maxY },
+  };
+}
+
+const edgeLutCache = new WeakMap<TrackEdge, ArcLengthTable>();
+
+/**
+ * イミュータブルな TrackEdge 参照単位で弧長テーブルをキャッシュして返す（再生・描画高速化用）。
+ */
+export function getCachedArcLengthTable(edge: TrackEdge): ArcLengthTable {
+  const cached = edgeLutCache.get(edge);
+  if (cached) return cached;
+  const lut = buildArcLengthTable(edge.p0, edge.p1, edge.p2, edge.p3, 40);
+  edgeLutCache.set(edge, lut);
+  return lut;
+}
+
+/**
+ * 接線ベクトル tangent を弦ベクトル chord の向きに揃える。
+ * 引き始めに対して引き終わりが逆側にある場合、接線を自動反転させて急カーブを防ぐ。
+ */
+export function orientTangentTowardChord(tangent: Point2D, chord: Point2D): Point2D {
+  const tLen = vecLength(tangent);
+  if (tLen < 1e-6) {
+    return vecNormalize(chord);
+  }
+  const nt = { x: tangent.x / tLen, y: tangent.y / tLen };
+  const nc = vecNormalize(chord);
+  if (vecDot(nt, nc) < 0) {
+    return { x: -nt.x, y: -nt.y };
+  }
+  return nt;
 }
 
 /**

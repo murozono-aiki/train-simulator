@@ -54,7 +54,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
 
   const parts: string[] = [];
   parts.push(
-    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
+    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
   );
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
 
@@ -159,7 +159,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     const cx = tx(sim.timeSec);
     if (cx >= margin.left && cx <= width - margin.right) {
       parts.push(
-        `<line x1="${cx.toFixed(1)}" y1="${margin.top}" x2="${cx.toFixed(1)}" y2="${height - margin.bottom}" stroke="#9b2c2c" stroke-width="1.4" stroke-dasharray="3,2"/>`,
+        `<line id="diagram-now-line" x1="${cx.toFixed(1)}" y1="${margin.top}" x2="${cx.toFixed(1)}" y2="${height - margin.bottom}" stroke="#9b2c2c" stroke-width="1.4" stroke-dasharray="3,2"/>`,
       );
     }
   }

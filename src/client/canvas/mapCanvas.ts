@@ -5,7 +5,9 @@ import {
   curveSpeedLimitKmh,
   evaluateEdgeCurvatureCorrection,
   findCrossingPoint,
+  getCachedArcLengthTable,
   offsetCubicBezier,
+  orientTangentTowardChord,
   sampleByDistance,
   snapConnectionToExistingEdge,
   solveCubicConnection,
@@ -21,6 +23,7 @@ import {
   TRACK_SPACING_M,
 } from "../../core/topology";
 import type {
+  BlockOccupancy,
   DemandField,
   DemandMap,
   PlatformDeck,
@@ -114,6 +117,14 @@ export class MapCanvasRenderer {
 
   private fieldCanvas: HTMLCanvasElement | null = null;
   private cachedFieldSeed: number | null = null;
+
+  // graph 参照単位キャッシュ（再生中に毎フレーム再計算しない）
+  private cachedGraphRef: TrackGraph | null = null;
+  private cachedDisplayGroups: ReturnType<typeof getStationDisplayGroups> = [];
+  private cachedDiamonds: Point2D[] = [];
+  private cachedDegreeMap = new Map<string, number>();
+  private cachedAllowedDirByEdge = new Map<string, { forward: boolean; backward: boolean }>();
+  private cachedEdgeById = new Map<string, TrackEdge>();
 
   constructor(canvas: HTMLCanvasElement, opts: MapCanvasOptions) {
     this.canvas = canvas;
@@ -394,17 +405,21 @@ export class MapCanvasRenderer {
           if (Math.hypot(pt.x - this.chainStartPoint.x, pt.y - this.chainStartPoint.y) < 80) {
             return;
           }
-          const dir = this.chainStartTangent ?? {
+          const chord = {
             x: pt.x - this.chainStartPoint.x,
             y: pt.y - this.chainStartPoint.y,
           };
+          const dir = this.chainStartTangent
+            ? orientTangentTowardChord(this.chainStartTangent, chord)
+            : chord;
+          const endTan = snap ? orientTangentTowardChord(snap.tangent, chord) : undefined;
           const created = this.opts.onBuildTrackSegment({
             startSnap: this.chainStartSnap,
             startPoint: this.chainStartPoint,
             startTangent: dir,
             endSnap: snap,
             endPoint: pt,
-            endTangent: snap?.kind === "node" ? snap.tangent : undefined,
+            endTangent: endTan,
             tracks: this.opts.buildTrackCount,
           });
           if (created) {
@@ -453,7 +468,7 @@ export class MapCanvasRenderer {
           }
         }
         for (const edge of this.latestGraph.edges) {
-          const lut = buildArcLengthTable(edge.p0, edge.p1, edge.p2, edge.p3, 20);
+          const lut = getCachedArcLengthTable(edge);
           for (const s of lut.samples) {
             const sp = this.worldToScreen(s.point.x, s.point.y);
             if (Math.hypot(sx - sp.x, sy - sp.y) <= 10) {
@@ -521,7 +536,7 @@ export class MapCanvasRenderer {
 
       // エッジ
       for (const edge of this.latestGraph.edges) {
-        const lut = buildArcLengthTable(edge.p0, edge.p1, edge.p2, edge.p3, 20);
+        const lut = getCachedArcLengthTable(edge);
         for (const s of lut.samples) {
           const sp = this.worldToScreen(s.point.x, s.point.y);
           if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) {
@@ -623,8 +638,49 @@ export class MapCanvasRenderer {
     this.redraw();
   }
 
+  private ensureGraphCaches(graph: TrackGraph) {
+    if (this.cachedGraphRef === graph) return;
+    this.cachedGraphRef = graph;
+    this.cachedDisplayGroups = getStationDisplayGroups(graph);
+
+    const deg = new Map<string, number>();
+    const edgeById = new Map<string, TrackEdge>();
+    for (const e of graph.edges) {
+      edgeById.set(e.id, e);
+      deg.set(e.fromNodeId, (deg.get(e.fromNodeId) ?? 0) + 1);
+      deg.set(e.toNodeId, (deg.get(e.toNodeId) ?? 0) + 1);
+    }
+    this.cachedDegreeMap = deg;
+    this.cachedEdgeById = edgeById;
+
+    const sigByEdge = new Map<string, TrackSignal[]>();
+    for (const s of graph.signals ?? []) {
+      const list = sigByEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else sigByEdge.set(s.edgeId, [s]);
+    }
+    const allowed = new Map<string, { forward: boolean; backward: boolean }>();
+    for (const e of graph.edges) {
+      allowed.set(e.id, getEdgeAllowedDirections(e, sigByEdge.get(e.id)));
+    }
+    this.cachedAllowedDirByEdge = allowed;
+
+    const diamonds: Point2D[] = [];
+    const xoEdges = graph.edges.filter((e) => e.edgeRole === "crossover");
+    for (let i = 0; i < xoEdges.length; i++) {
+      for (let j = i + 1; j < xoEdges.length; j++) {
+        const hit = findCrossingPoint(xoEdges[i], xoEdges[j]);
+        if (hit) diamonds.push(hit);
+      }
+    }
+    this.cachedDiamonds = diamonds;
+  }
+
   private redraw() {
     if (!this.latestDemand || !this.latestGraph) return;
+    const graph = this.latestGraph;
+    this.ensureGraphCaches(graph);
+
     const rect = this.canvas.getBoundingClientRect();
     const width = Math.max(200, Math.floor(rect.width));
     const height = Math.max(200, Math.floor(rect.height));
@@ -641,6 +697,26 @@ export class MapCanvasRenderer {
     ctx.fillStyle = "#ecebe6";
     ctx.fillRect(0, 0, width, height);
 
+    // 可視ワールド矩形（ビューポートカリング用）
+    const viewMin = this.screenToWorld(0, 0);
+    const viewMax = this.screenToWorld(width, height);
+    const margin = 600;
+    const cMinX = viewMin.x - margin;
+    const cMinY = viewMin.y - margin;
+    const cMaxX = viewMax.x + margin;
+    const cMaxY = viewMax.y + margin;
+
+    // 占有閉塞を1回だけ edgeId -> BlockOccupancy[] に索引化
+    const blocksByEdge = new Map<string, BlockOccupancy[]>();
+    if (this.opts.showBlockMarkers && this.latestSim) {
+      for (const blk of this.latestSim.blocks) {
+        if (!blk.occupiedByTrainId) continue;
+        const list = blocksByEdge.get(blk.edgeId);
+        if (list) list.push(blk);
+        else blocksByEdge.set(blk.edgeId, [blk]);
+      }
+    }
+
     ctx.save();
     ctx.translate(this.panX, this.panY);
     ctx.scale(this.zoom, this.zoom);
@@ -648,43 +724,38 @@ export class MapCanvasRenderer {
     this.drawTerrainAndDemand(ctx, this.latestDemand);
     this.drawGrid(ctx, this.latestDemand);
 
-    // 1) 実ホームスラブ（線路より先に控えめな基礎面）
-    this.drawPlatforms(ctx, this.latestGraph);
+    this.drawPlatforms(ctx, graph);
 
-    // 2) 全実軌道エッジ（本線・駅番線・スロート分岐・渡り線・車庫引込・留置線）
     const hlSet = new Set(this.opts.highlightedPathEdgeIds);
-    for (const edge of this.latestGraph.edges) {
-      this.drawEdge(ctx, edge, this.latestGraph, this.latestSim, hlSet.has(edge.id));
+    for (const edge of graph.edges) {
+      const lut = getCachedArcLengthTable(edge);
+      if (
+        lut.bounds.maxX < cMinX ||
+        lut.bounds.minX > cMaxX ||
+        lut.bounds.maxY < cMinY ||
+        lut.bounds.minY > cMaxY
+      ) {
+        continue;
+      }
+      this.drawEdge(ctx, edge, lut, blocksByEdge.get(edge.id), this.latestSim, hlSet.has(edge.id));
     }
 
-    // 3) 両渡り（シーサスクロッシング）等の X 交差ダイヤモンド記号
-    this.drawCrossoverDiamonds(ctx, this.latestGraph);
+    this.drawCrossoverDiamonds(ctx);
+    this.drawNodes(ctx, graph);
+    this.drawGroupLabels(ctx, this.latestSim);
+    this.drawParkedTrainsets(ctx, graph, this.latestSim);
 
-    // 4) 分岐器フログ・車止め・旧互換ノードマーカー
-    this.drawNodes(ctx, this.latestGraph);
-
-    // 5) 駅名・車庫名ラベル（StationGroup 単位で重複なく表示）
-    this.drawGroupLabels(ctx, this.latestGraph, this.latestSim);
-
-    // 6) 車庫の留置中編成を実留置線エッジ上に描画
-    this.drawStabledTrainsOnDepotEdges(ctx, this.latestGraph, this.latestSim);
-
-    // 7) 走行中・停車中の全車両（複数エッジ跨ぎ連接）
     if (this.latestSim) {
-      this.drawTrainsDetailed(ctx, this.latestGraph, this.latestSim);
+      this.drawTrainsDetailed(ctx, this.latestSim);
     }
 
-    // 8) 経由地マーカー
-    this.drawWaypointMarkers(ctx, this.latestGraph);
-
-    // 9) ツールプレビュー
-    this.drawToolPreview(ctx, this.latestGraph);
+    this.drawWaypointMarkers(ctx, graph);
+    this.drawToolPreview(ctx, graph);
 
     ctx.restore();
 
-    // 10) 信号機（スクリーンサイズ固定で全ズーム域で視認可能）
     if (this.opts.showSignals) {
-      this.drawSignalsOverlay(ctx, this.latestGraph, this.latestSim);
+      this.drawSignalsOverlay(ctx, graph, this.latestSim);
     }
 
     this.drawScaleBar(ctx, width, height);
@@ -777,11 +848,11 @@ export class MapCanvasRenderer {
   private drawEdge(
     ctx: CanvasRenderingContext2D,
     edge: TrackEdge,
-    graph: TrackGraph,
+    lut: ReturnType<typeof buildArcLengthTable>,
+    edgeBlocks: BlockOccupancy[] | undefined,
     sim: SimulationState | null,
     isRouteHighlighted: boolean,
   ) {
-    const lut = buildArcLengthTable(edge.p0, edge.p1, edge.p2, edge.p3, 36);
     const isSelected = this.opts.selectedEdgeId === edge.id;
     const isCrossover = edge.edgeRole === "crossover";
     const isTurnout = edge.edgeRole === "turnout";
@@ -796,7 +867,6 @@ export class MapCanvasRenderer {
       (i) => !i.resolved && i.type === "SIGNAL_POINT_FAULT" && i.targetEdgeId === edge.id,
     );
 
-    // 経路ハイライト
     if (isRouteHighlighted) {
       ctx.save();
       ctx.strokeStyle = "rgba(37, 99, 235, 0.34)";
@@ -809,7 +879,6 @@ export class MapCanvasRenderer {
       ctx.restore();
     }
 
-    // 路盤（バラスト）
     const ballastWidthPx = isStabling ? 4 : maxAbs * 2 * this.zoom + (isCrossover ? 7 : 5.5);
     ctx.save();
     ctx.strokeStyle = isSelected
@@ -824,54 +893,74 @@ export class MapCanvasRenderer {
     ctx.stroke();
     ctx.restore();
 
-    // 枕木（拡大時）
     if (this.zoom >= 0.18) {
       ctx.save();
       ctx.strokeStyle = "rgba(92, 84, 72, 0.45)";
       ctx.lineWidth = 1 / this.zoom;
       const tieHalf = 11;
+      ctx.beginPath();
       for (const off of offsets) {
         for (let s = 20; s < lut.totalLengthM; s += 42) {
           const pt = sampleByDistance(lut, s);
           const cx = pt.point.x + pt.normal.x * off;
           const cy = pt.point.y + pt.normal.y * off;
-          ctx.beginPath();
           ctx.moveTo(cx - pt.normal.x * tieHalf, cy - pt.normal.y * tieHalf);
           ctx.lineTo(cx + pt.normal.x * tieHalf, cy + pt.normal.y * tieHalf);
-          ctx.stroke();
         }
       }
+      ctx.stroke();
       ctx.restore();
     }
 
-    // 実レール描画
-    for (let i = 0; i < lut.samples.length - 1; i++) {
-      const a = lut.samples[i];
-      const b = lut.samples[i + 1];
-      const baseColor = hasSuspension
-        ? "#9b2c2c"
-        : hasSignalFault
-          ? "#b45309"
-          : isCrossover
-            ? "#1d4ed8"
-            : isStabling
-              ? "#52606d"
-              : isTurnout
-                ? "#3f4650"
-                : curvatureColor(Math.min(a.radiusM, b.radiusM));
+    // 同色の連続サンプル区間を1回の stroke にバッチ化して高速描画
+    ctx.lineWidth = (isSelected ? 2.4 : isCrossover ? 2.1 : 1.55) / this.zoom;
+    const fixedColor = hasSuspension
+      ? "#9b2c2c"
+      : hasSignalFault
+        ? "#b45309"
+        : isCrossover
+          ? "#1d4ed8"
+          : isStabling
+            ? "#52606d"
+            : isTurnout
+              ? "#3f4650"
+              : null;
 
-      ctx.strokeStyle = baseColor;
-      ctx.lineWidth = (isSelected ? 2.4 : isCrossover ? 2.1 : 1.55) / this.zoom;
+    if (fixedColor) {
+      ctx.strokeStyle = fixedColor;
+      ctx.beginPath();
       for (const off of offsets) {
-        ctx.beginPath();
-        ctx.moveTo(a.point.x + a.normal.x * off, a.point.y + a.normal.y * off);
-        ctx.lineTo(b.point.x + b.normal.x * off, b.point.y + b.normal.y * off);
-        ctx.stroke();
+        for (let i = 0; i < lut.samples.length; i++) {
+          const s = lut.samples[i];
+          const px = s.point.x + s.normal.x * off;
+          const py = s.point.y + s.normal.y * off;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
       }
+      ctx.stroke();
+    } else {
+      let curColor = "";
+      for (let i = 0; i < lut.samples.length - 1; i++) {
+        const a = lut.samples[i];
+        const b = lut.samples[i + 1];
+        const col = curvatureColor(Math.min(a.radiusM, b.radiusM));
+        if (col !== curColor) {
+          if (curColor) ctx.stroke();
+          curColor = col;
+          ctx.strokeStyle = col;
+          ctx.beginPath();
+        }
+        for (const off of offsets) {
+          ctx.moveTo(a.point.x + a.normal.x * off, a.point.y + a.normal.y * off);
+          ctx.lineTo(b.point.x + b.normal.x * off, b.point.y + b.normal.y * off);
+        }
+      }
+      if (curColor) ctx.stroke();
     }
 
     // 信号による一方通行エッジの進行方向シェブロン
-    const allowed = getEdgeAllowedDirections(edge, graph.signals);
+    const allowed = this.cachedAllowedDirByEdge.get(edge.id) ?? { forward: true, backward: true };
     if (allowed.forward !== allowed.backward && edge.lengthM > 220 && this.zoom >= 0.045) {
       const mid = sampleByDistance(lut, edge.lengthM * 0.5);
       const dirSign = allowed.forward ? 1 : -1;
@@ -891,8 +980,7 @@ export class MapCanvasRenderer {
     }
 
     // 閉塞占有表示
-    if (this.opts.showBlockMarkers && sim) {
-      const edgeBlocks = sim.blocks.filter((b) => b.edgeId === edge.id && b.occupiedByTrainId);
+    if (edgeBlocks && edgeBlocks.length > 0) {
       const count = Math.max(1, edge.blockCount);
       for (const blk of edgeBlocks) {
         const frac = (blk.blockIndex + 0.5) / count;
@@ -1010,36 +1098,28 @@ export class MapCanvasRenderer {
     }
   }
 
-  private drawCrossoverDiamonds(ctx: CanvasRenderingContext2D, graph: TrackGraph) {
-    const xoEdges = graph.edges.filter((e) => e.edgeRole === "crossover");
-    for (let i = 0; i < xoEdges.length; i++) {
-      for (let j = i + 1; j < xoEdges.length; j++) {
-        const hit = findCrossingPoint(xoEdges[i], xoEdges[j]);
-        if (!hit) continue;
-        const r = Math.max(14, 5 / this.zoom);
-        ctx.save();
-        ctx.fillStyle = "#1d4ed8";
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1 / this.zoom;
-        ctx.beginPath();
-        ctx.moveTo(hit.x, hit.y - r);
-        ctx.lineTo(hit.x + r, hit.y);
-        ctx.lineTo(hit.x, hit.y + r);
-        ctx.lineTo(hit.x - r, hit.y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      }
+  private drawCrossoverDiamonds(ctx: CanvasRenderingContext2D) {
+    if (this.cachedDiamonds.length === 0) return;
+    const r = Math.max(14, 5 / this.zoom);
+    ctx.save();
+    ctx.fillStyle = "#1d4ed8";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1 / this.zoom;
+    for (const hit of this.cachedDiamonds) {
+      ctx.beginPath();
+      ctx.moveTo(hit.x, hit.y - r);
+      ctx.lineTo(hit.x + r, hit.y);
+      ctx.lineTo(hit.x, hit.y + r);
+      ctx.lineTo(hit.x - r, hit.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
     }
+    ctx.restore();
   }
 
   private drawNodes(ctx: CanvasRenderingContext2D, graph: TrackGraph) {
-    const degree = new Map<string, number>();
-    for (const e of graph.edges) {
-      degree.set(e.fromNodeId, (degree.get(e.fromNodeId) ?? 0) + 1);
-      degree.set(e.toNodeId, (degree.get(e.toNodeId) ?? 0) + 1);
-    }
+    const degree = this.cachedDegreeMap;
 
     for (const node of graph.nodes) {
       const isSelected = this.opts.selectedNodeId === node.id;
@@ -1095,8 +1175,8 @@ export class MapCanvasRenderer {
     }
   }
 
-  private drawGroupLabels(ctx: CanvasRenderingContext2D, graph: TrackGraph, sim: SimulationState | null) {
-    const groups = getStationDisplayGroups(graph);
+  private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
+    const groups = this.cachedDisplayGroups;
     const fs = Math.max(10 / this.zoom, 118);
     ctx.save();
     ctx.font = `bold ${fs}px sans-serif`;
@@ -1126,34 +1206,67 @@ export class MapCanvasRenderer {
     ctx.restore();
   }
 
-  private drawStabledTrainsOnDepotEdges(
+  /**
+   * 非稼働の各ユニーク編成を、自身の実際の物理留置線（車庫 stablingSlot）または待機ホーム（station）上に描画する。
+   */
+  private drawParkedTrainsets(
     ctx: CanvasRenderingContext2D,
     graph: TrackGraph,
     sim: SimulationState | null,
   ) {
-    if (!sim) return;
-    for (const ds of sim.depots) {
-      const stablingEdges = graph.edges
-        .filter((e) => e.depotGroupId === ds.depotNodeId && e.edgeRole === "stabling")
-        .sort((a, b) => (a.stablingSlot ?? 0) - (b.stablingSlot ?? 0));
-      for (let i = 0; i < Math.min(stablingEdges.length, ds.stabledTrainsetIds.length); i++) {
-        const edge = stablingEdges[i];
-        const lut = buildArcLengthTable(edge.p0, edge.p1, edge.p2, edge.p3, 16);
-        const cars = 4;
-        for (let c = 0; c < cars; c++) {
-          const dist = Math.max(40, edge.lengthM - 55 - c * (CAR_LEN_M + CAR_GAP_M));
-          const s = sampleByDistance(lut, dist);
-          ctx.save();
-          ctx.translate(s.point.x, s.point.y);
-          ctx.rotate(Math.atan2(s.tangent.y, s.tangent.x));
-          ctx.fillStyle = "#52606d";
-          ctx.strokeStyle = "#ffffff";
-          ctx.lineWidth = 0.8 / this.zoom;
-          ctx.fillRect(-CAR_LEN_M / 2, -CAR_WIDTH_M / 2, CAR_LEN_M, CAR_WIDTH_M);
-          ctx.strokeRect(-CAR_LEN_M / 2, -CAR_WIDTH_M / 2, CAR_LEN_M, CAR_WIDTH_M);
-          ctx.restore();
+    const parked = sim?.parkedTrainsets;
+    if (!parked || parked.length === 0) return;
+
+    for (const p of parked) {
+      const carCount = Math.max(1, p.cars);
+      const carLen = Math.max(CAR_LEN_M, 5.5 / this.zoom);
+      const gap = Math.max(CAR_GAP_M, 1.0 / this.zoom);
+      const carW = Math.max(CAR_WIDTH_M, 3.4 / this.zoom);
+      const color = p.trainClass === "deadhead" ? "#52606d" : trainClassColor(p.trainClass);
+
+      // 1) 車庫留置スロットなら該当実留置エッジ上に描画
+      if (p.depotGroupId && p.stablingSlot !== undefined) {
+        const edge = graph.edges.find(
+          (e) =>
+            e.depotGroupId === p.depotGroupId &&
+            e.edgeRole === "stabling" &&
+            e.stablingSlot === p.stablingSlot,
+        );
+        if (edge) {
+          const lut = getCachedArcLengthTable(edge);
+          for (let c = 0; c < carCount; c++) {
+            const dist = Math.max(36, edge.lengthM - 52 - c * (carLen + gap));
+            const s = sampleByDistance(lut, dist);
+            ctx.save();
+            ctx.translate(s.point.x, s.point.y);
+            ctx.rotate(Math.atan2(s.tangent.y, s.tangent.x));
+            ctx.fillStyle = color;
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 0.8 / this.zoom;
+            ctx.fillRect(-carLen / 2, -carW / 2, carLen, carW);
+            ctx.strokeRect(-carLen / 2, -carW / 2, carLen, carW);
+            ctx.restore();
+          }
+          continue;
         }
       }
+
+      // 2) 駅待機・夜間滞泊なら該当ノード座標に描画
+      const node = graph.nodes.find((n) => n.id === p.nodeId);
+      if (!node) continue;
+      ctx.save();
+      ctx.translate(node.position.x, node.position.y);
+      ctx.rotate(node.orientationRad ?? 0);
+      const total = carCount * (carLen + gap);
+      for (let c = 0; c < carCount; c++) {
+        const ox = total / 2 - carLen / 2 - c * (carLen + gap);
+        ctx.fillStyle = color;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 0.8 / this.zoom;
+        ctx.fillRect(ox - carLen / 2, -carW / 2, carLen, carW);
+        ctx.strokeRect(ox - carLen / 2, -carW / 2, carLen, carW);
+      }
+      ctx.restore();
     }
   }
 
@@ -1162,18 +1275,9 @@ export class MapCanvasRenderer {
    */
   private drawTrainsDetailed(
     ctx: CanvasRenderingContext2D,
-    graph: TrackGraph,
     sim: SimulationState,
   ) {
-    const lutCache = new Map<string, ReturnType<typeof buildArcLengthTable>>();
-    const getLut = (e: TrackEdge) => {
-      let lut = lutCache.get(e.id);
-      if (!lut) {
-        lut = buildArcLengthTable(e.p0, e.p1, e.p2, e.p3, 36);
-        lutCache.set(e.id, lut);
-      }
-      return lut;
-    };
+    const getLut = (e: TrackEdge) => getCachedArcLengthTable(e);
 
     for (const tr of sim.trains) {
       if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned") continue;
@@ -1189,14 +1293,14 @@ export class MapCanvasRenderer {
       const gap = Math.max(CAR_GAP_M, 1.2 / this.zoom);
       const carW = Math.max(CAR_WIDTH_M, 3.8 / this.zoom);
 
-      const curEdge = tr.edgeId ? graph.edges.find((e) => e.id === tr.edgeId) : null;
+      const curEdge = tr.edgeId ? this.cachedEdgeById.get(tr.edgeId) ?? null : null;
 
       if (curEdge) {
         const chain: Array<{ edge: TrackEdge; reversed: boolean }> = [
           { edge: curEdge, reversed: tr.edgeReversed },
           ...(tr.traveledEdges ?? [])
             .map((h) => {
-              const e = graph.edges.find((ed) => ed.id === h.edgeId);
+              const e = this.cachedEdgeById.get(h.edgeId);
               return e ? { edge: e, reversed: h.reversed } : null;
             })
             .filter((x): x is { edge: TrackEdge; reversed: boolean } => Boolean(x)),
@@ -1396,12 +1500,17 @@ export class MapCanvasRenderer {
       const startPt = this.chainStartPoint;
       const chordVec = { x: snapPt.x - startPt.x, y: snapPt.y - startPt.y };
       const chordLen = Math.hypot(chordVec.x, chordVec.y);
-      const startTan = this.chainStartTangent ?? chordVec;
+      const startTan = this.chainStartTangent
+        ? orientTangentTowardChord(this.chainStartTangent, chordVec)
+        : chordVec;
+      const endTan = this.hoverSnap
+        ? orientTangentTowardChord(this.hoverSnap.tangent, chordVec)
+        : undefined;
       const solved = solveCubicConnection({
         start: startPt,
         startTangent: startTan,
         end: snapPt,
-        endTangent: this.hoverSnap?.kind === "node" ? this.hoverSnap.tangent : undefined,
+        endTangent: endTan,
         minAllowedRadiusM: 160,
       });
 

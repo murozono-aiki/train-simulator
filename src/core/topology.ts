@@ -1,6 +1,7 @@
 import {
   curvatureAt,
   offsetCubicBezier,
+  orientTangentTowardChord,
   refreshEdgeGeometry,
   vecLength,
   vecNormalize,
@@ -952,10 +953,14 @@ export function buildParallelTrackBundle(
   const chordVec = { x: params.endPoint.x - params.startPoint.x, y: params.endPoint.y - params.startPoint.y };
   const chordLen = Math.max(1, Math.hypot(chordVec.x, chordVec.y));
   const chordDir = vecNormalize(chordVec);
-  const t0 = vecLength(params.startTangent) > 1e-4 ? vecNormalize(params.startTangent) : chordDir;
+  // 引き始めに対して引き終わりが逆側にある場合、接線を自動反転させて急カーブを防ぐ
+  const t0 =
+    vecLength(params.startTangent) > 1e-4
+      ? orientTangentTowardChord(params.startTangent, chordVec)
+      : chordDir;
   const t1 =
     params.endTangent && vecLength(params.endTangent) > 1e-4
-      ? vecNormalize(params.endTangent)
+      ? orientTangentTowardChord(params.endTangent, chordVec)
       : (() => {
           const proj = t0.x * chordDir.x + t0.y * chordDir.y;
           const refl = { x: 2 * proj * chordDir.x - t0.x, y: 2 * proj * chordDir.y - t0.y };
@@ -1795,6 +1800,104 @@ export function detectNetworkConflicts(
         nodeIds: [],
         edgeIds: [...edges],
         trainIds: key.split("|"),
+      });
+    }
+  }
+
+  // 6) 車両運用・留置整合チェック（trainsetId が設定されている非予備列車のみ対象）
+  const tripsByTrainset = new Map<string, Timetable["trains"]>();
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || !tr.trainsetId || tr.stops.length < 2) continue;
+    const list = tripsByTrainset.get(tr.trainsetId) ?? [];
+    list.push(tr);
+    tripsByTrainset.set(tr.trainsetId, list);
+  }
+
+  const startSlotOwners = new Map<string, string[]>();
+  const startCountByGroup = new Map<string, number>();
+  const endCountByGroup = new Map<string, number>();
+
+  for (const [setId, list] of tripsByTrainset.entries()) {
+    const ordered = [...list].sort((a, b) => a.stops[0].departureSec - b.stops[0].departureSec);
+    const firstTrip = ordered[0];
+    const lastTrip = ordered[ordered.length - 1];
+    const startNodeId = firstTrip.stops[0].nodeId;
+    const endNodeId = lastTrip.stops[lastTrip.stops.length - 1].nodeId;
+    const startNode = getNodeById(graph, startNodeId);
+
+    // 同一留置スロットからの重複出庫チェック
+    if (startNode && startNode.kind === "depot" && startNode.stablingSlot !== undefined) {
+      const owners = startSlotOwners.get(startNode.id) ?? [];
+      owners.push(setId);
+      startSlotOwners.set(startNode.id, owners);
+    }
+
+    const sg = getNodeGroupId(graph, startNodeId);
+    const eg = getNodeGroupId(graph, endNodeId);
+    startCountByGroup.set(sg, (startCountByGroup.get(sg) ?? 0) + 1);
+    endCountByGroup.set(eg, (endCountByGroup.get(eg) ?? 0) + 1);
+
+    // 連続運用のワープ / 時刻重複チェック
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const cur = ordered[i];
+      const next = ordered[i + 1];
+      const curEnd = cur.stops[cur.stops.length - 1];
+      const nextStart = next.stops[0];
+      const curEndGroup = getNodeGroupId(graph, curEnd.nodeId);
+      const nextStartGroup = getNodeGroupId(graph, nextStart.nodeId);
+      if (curEndGroup !== nextStartGroup) {
+        conflicts.push({
+          id: `cf-warp-pos-${seq++}`,
+          severity: "warning",
+          kind: "trainset_warp",
+          message: `編成 ${setId} の列車 ${cur.number} 終着（${curEndGroup}）と次列車 ${next.number} 始発（${nextStartGroup}）が一致せずワープが発生します。`,
+          nodeIds: [curEnd.nodeId, nextStart.nodeId],
+          edgeIds: [],
+          trainIds: [cur.id, next.id],
+        });
+      } else if (nextStart.departureSec < curEnd.arrivalSec) {
+        conflicts.push({
+          id: `cf-warp-time-${seq++}`,
+          severity: "warning",
+          kind: "trainset_warp",
+          message: `編成 ${setId} の列車 ${cur.number} 到着時刻より前に次列車 ${next.number} が発車しています。`,
+          nodeIds: [curEnd.nodeId],
+          edgeIds: [],
+          trainIds: [cur.id, next.id],
+        });
+      }
+    }
+  }
+
+  for (const [nodeId, owners] of startSlotOwners.entries()) {
+    if (owners.length > 1) {
+      const node = getNodeById(graph, nodeId);
+      conflicts.push({
+        id: `cf-slot-${seq++}`,
+        severity: "warning",
+        kind: "depot_slot_overlap",
+        message: `車庫留置線「${node?.name ?? nodeId}（${node?.stablingSlot}番線）」に複数編成（${owners.join(", ")}）が重複配置されています。`,
+        nodeIds: [nodeId],
+        edgeIds: [],
+        trainIds: [],
+      });
+    }
+  }
+
+  const allGroups = new Set([...startCountByGroup.keys(), ...endCountByGroup.keys()]);
+  for (const gId of allGroups) {
+    const sCnt = startCountByGroup.get(gId) ?? 0;
+    const eCnt = endCountByGroup.get(gId) ?? 0;
+    if (sCnt !== eCnt) {
+      const gName = getStationDisplayGroups(graph).find((g) => g.id === gId)?.name ?? gId;
+      conflicts.push({
+        id: `cf-bal-${seq++}`,
+        severity: "warning",
+        kind: "fleet_balance_mismatch",
+        message: `「${gName}」の運行開始時編成数（${sCnt}編成）と終了時編成数（${eCnt}編成）が一致していません。`,
+        nodeIds: [gId],
+        edgeIds: [],
+        trainIds: [],
       });
     }
   }

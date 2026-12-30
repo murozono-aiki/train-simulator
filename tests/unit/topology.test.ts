@@ -292,4 +292,45 @@ describe("渡り線・物理1線トポロジ・1単位増減・信号方向・�
     expect(midNode.position.x).toBeCloseTo(midPt.x, 3);
     expect(midNode.position.y).toBeCloseTo(midPt.y, 3);
   });
+
+  it("逆向き接線から敷設しても自動反転して滑らかな曲線（R>=160m）になり、運用不整合（重複出庫・ワープ・配置不一致）を検出する", () => {
+    const graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    // 右向き接線 (+1, 0) を持った始点から左方向 (-1500, 0) へ敷設
+    const rev = buildParallelTrackBundle(graph, {
+      idPrefix: "e-rev",
+      startPoint: { x: 2000, y: 0 },
+      startTangent: { x: 1, y: 0 },
+      endPoint: { x: 500, y: 120 },
+      endTangent: { x: 1, y: 0 },
+      count: 1,
+    });
+    expect(rev.minRadiusM).toBeGreaterThanOrEqual(160);
+
+    // 重複出庫・ワープ・始終配置不一致の検出
+    const depotGraph: TrackGraph = {
+      nodes: [
+        { id: "d-s1", name: "車庫", kind: "depot", position: { x: 0, y: 0 }, tracks: 1, depotGroupId: "dp", stablingSlot: 1, stablingCapacity: 3, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "a", name: "甲", kind: "station", position: { x: 500, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 0.5 },
+        { id: "b", name: "乙", kind: "station", position: { x: 1500, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 1.5 },
+      ],
+      edges: [
+        { id: "e-da", fromNodeId: "d-s1", toNodeId: "a", p0: { x: 0, y: 0 }, p1: { x: 150, y: 0 }, p2: { x: 350, y: 0 }, p3: { x: 500, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 45, minCurveRadiusM: 999999, lengthM: 500, blockCount: 1 },
+        { id: "e-ab", fromNodeId: "a", toNodeId: "b", p0: { x: 500, y: 0 }, p1: { x: 800, y: 0 }, p2: { x: 1200, y: 0 }, p3: { x: 1500, y: 0 }, tracks: 2, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 2 },
+      ],
+      crossovers: [],
+    };
+    const badTt: Timetable = {
+      startSec: 0,
+      endSec: 3600,
+      trains: [
+        { id: "t1", number: "1M", name: "1", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, trainsetId: "F1", stops: [{ nodeId: "d-s1", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 }, { nodeId: "a", arrivalSec: 60, departureSec: 80, pass: false, platform: 1 }] },
+        { id: "t2", number: "2M", name: "2", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, trainsetId: "F1", stops: [{ nodeId: "b", arrivalSec: 300, departureSec: 300, pass: false, platform: 1 }, { nodeId: "a", arrivalSec: 400, departureSec: 420, pass: false, platform: 1 }] },
+        { id: "t3", number: "3M", name: "3", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, trainsetId: "F2", stops: [{ nodeId: "d-s1", arrivalSec: 500, departureSec: 500, pass: false, platform: 1 }, { nodeId: "a", arrivalSec: 560, departureSec: 580, pass: false, platform: 1 }] },
+      ],
+    };
+    const conflicts = detectNetworkConflicts(depotGraph, badTt);
+    expect(conflicts.some((c) => c.kind === "depot_slot_overlap")).toBe(true);
+    expect(conflicts.some((c) => c.kind === "trainset_warp")).toBe(true);
+    expect(conflicts.some((c) => c.kind === "fleet_balance_mismatch")).toBe(true);
+  });
 });

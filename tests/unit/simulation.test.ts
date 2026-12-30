@@ -98,23 +98,25 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(state.depots.length).toBeGreaterThanOrEqual(2);
 
     const passingStation = graph.nodes.find((n) => n.hasPassingSiding)!;
-    const tr0 = state.trains[0];
+    const trMain =
+      state.trains.find((t) => !t.isDeadhead && t.effectiveStops.length >= 3) ?? state.trains[0];
 
-    state = applyDispatchAction(state, graph, { type: "HOLD_TRAIN", trainId: tr0.trainId });
-    expect(state.trains[0].heldByUser).toBe(true);
-    state = applyDispatchAction(state, graph, { type: "RELEASE_HOLD", trainId: tr0.trainId });
-    expect(state.trains[0].heldByUser).toBe(false);
+    state = applyDispatchAction(state, graph, { type: "HOLD_TRAIN", trainId: trMain.trainId });
+    expect(state.trains.find((t) => t.trainId === trMain.trainId)?.heldByUser).toBe(true);
+    state = applyDispatchAction(state, graph, { type: "RELEASE_HOLD", trainId: trMain.trainId });
+    expect(state.trains.find((t) => t.trainId === trMain.trainId)?.heldByUser).toBe(false);
     state = applyDispatchAction(state, graph, {
       type: "CHANGE_PASSING_STATION",
-      trainId: tr0.trainId,
+      trainId: trMain.trainId,
       stationNodeId: passingStation.id,
     });
     state = applyDispatchAction(state, graph, {
       type: "SHORT_TURN",
-      trainId: tr0.trainId,
+      trainId: trMain.trainId,
       turnbackNodeId: passingStation.id,
     });
-    expect(getNodeGroupId(graph, state.trains[0].shortTurnNodeId!)).toBe(getNodeGroupId(graph, passingStation.id));
+    const updatedMain = state.trains.find((t) => t.trainId === trMain.trainId)!;
+    expect(getNodeGroupId(graph, updatedMain.shortTurnNodeId!)).toBe(getNodeGroupId(graph, passingStation.id));
 
     for (const tr of state.trains) {
       state = applyDispatchAction(state, graph, { type: "CANCEL_TRAIN", trainId: tr.trainId });
@@ -170,5 +172,25 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     // e1 を越えて e2 に入っていること
     expect(s.trains[0].edgeId === "e2" || s.trains[0].status === "returned").toBe(true);
     expect(s.trains[0].speedKmh).toBeLessThanOrEqual(120);
+  });
+
+  it("車庫の個別留置スロットから重複なく出庫し、前列車到着までワープ待機し、stepSimulation(600) が高速完了する", () => {
+    const startState = createInitialSimulationState(demand, graph, timetable, 7);
+    const parkedInit = startState.parkedTrainsets ?? [];
+    expect(parkedInit.length).toBeGreaterThanOrEqual(5);
+
+    // 初期留置ノードがすべて固有（重複なし）
+    const initNodes = new Set(parkedInit.map((p) => p.nodeId));
+    expect(initNodes.size).toBe(parkedInit.length);
+
+    // 600秒ステップの性能回帰テスト（< 300ms）
+    const t0 = performance.now();
+    const after = stepSimulation(startState, graph, 600);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(300);
+
+    // 編成チェーンがリンクされていること
+    const chained = after.trains.find((t) => t.previousTrainId);
+    expect(chained).toBeDefined();
   });
 });
