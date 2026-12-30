@@ -1,20 +1,51 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="ja">
-<head>
-  <meta charset="UTF-8">
-  <meta http-equiv="X-UA-Compatible" content="IE=Edge">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  
-  <meta name="robots" content="noindex">
-
-  <title>HTML</title>
-
-  <link rel="stylesheet" href="style.css">
-</head>
-
-<body>
-  <p>Nothing to see here...</p>
-  <!-- Project -->
-  <script src="main.js"></script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>スジミア（Sujimia）｜路線・ダイヤ・運行整理シミュレーター</title>
+    <meta
+      name="description"
+      content="スジミア（Sujimia）は、需要分布に基づく路線設計・3次ベジェ曲線と曲率半径Rの可視化・ダイヤグラム作成・ATS/ATC/CBTC閉塞制御・トラブル対応と運行整理を統合した軽量2D Web鉄道シミュレーターです。"
+    />
+    <meta name="theme-color" content="#1E2936" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "スジミア",
+            "alternateName": [
+              "Sujimia",
+              "スジミア（Sujimia）",
+              "路線・ダイヤ・運行整理シミュレーター スジミア"
+            ],
+            "url": "https://sujimia.example/",
+            "inLanguage": "ja"
+          },
+          {
+            "@type": "WebApplication",
+            "name": "スジミア",
+            "alternateName": [
+              "Sujimia",
+              "スジミア（Sujimia）",
+              "路線・ダイヤ・運行整理シミュレーター スジミア"
+            ],
+            "applicationCategory": "SimulationApplication",
+            "operatingSystem": "Web",
+            "inLanguage": "ja",
+            "description": "需要分布に基づく路線設計・3次ベジェ曲率半径可視化・スジ図ダイヤ作成・運行観察・トラブル対応（運行整理）を統合した軽量2D鉄道シミュレーター。"
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
 </html>
