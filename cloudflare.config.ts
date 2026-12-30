@@ -9,6 +9,7 @@ export default defineConfig(({ isPreview }) => ({
     compatibilityDate: "2026-12-30",
     compatibilityFlags: ["nodejs_compat"],
     domains: isPreview ? undefined : ["sujimia.riyoddoo.com"],
+    previewUrls: true,
     assets: {
       notFoundHandling: "single-page-application",
       runWorkerFirst: ["/api/*"],
