@@ -4,6 +4,7 @@ import {
   curvatureAt,
   curveSpeedLimitKmh,
   evaluateEdgeCurvatureCorrection,
+  offsetCubicBezier,
   solveCubicConnection,
 } from "../../src/core/bezier";
 
@@ -95,5 +96,23 @@ describe("3次ベジェ曲線・曲率半径計算", () => {
     );
     expect(after.warning).toBeNull();
     expect(after.minRadiusM).toBeGreaterThanOrEqual(160);
+  });
+
+  it("offsetCubicBezier が曲線に沿って等間隔の平行オフセットを生成する", () => {
+    const p0 = { x: 0, y: 0 };
+    const p1 = { x: 400, y: 300 };
+    const p2 = { x: 800, y: 300 };
+    const p3 = { x: 1200, y: 0 };
+    const off = offsetCubicBezier(p0, p1, p2, p3, 64);
+    const baseLut = buildArcLengthTable(p0, p1, p2, p3, 24);
+    const offLut = buildArcLengthTable(off.p0, off.p1, off.p2, off.p3, 24);
+    for (const frac of [0, 0.33, 0.5, 0.67, 1]) {
+      const idx = Math.round(frac * (baseLut.samples.length - 1));
+      const a = baseLut.samples[idx].point;
+      const b = offLut.samples[idx].point;
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      expect(d).toBeGreaterThan(56);
+      expect(d).toBeLessThan(72);
+    }
   });
 });

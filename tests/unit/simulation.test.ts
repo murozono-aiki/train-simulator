@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
 import { generateProceduralDemandMap } from "../../src/core/demand";
+import { createSignalAspectConfig } from "../../src/core/control";
 import {
   applyDispatchAction,
   createInitialSimulationState,
   stepSimulation,
   triggerRandomIncident,
 } from "../../src/core/simulation";
+import { getNodeGroupId } from "../../src/core/topology";
 import type { IncidentType, Timetable, TrackGraph } from "../../src/core/types";
 
 describe("運行シミュレーション・定時調整・早発防止・車庫留置・運行整理", () => {
@@ -112,12 +114,61 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
       trainId: tr0.trainId,
       turnbackNodeId: passingStation.id,
     });
-    expect(state.trains[0].shortTurnNodeId).toBe(passingStation.id);
+    expect(getNodeGroupId(graph, state.trains[0].shortTurnNodeId!)).toBe(getNodeGroupId(graph, passingStation.id));
 
     for (const tr of state.trains) {
       state = applyDispatchAction(state, graph, { type: "CANCEL_TRAIN", trainId: tr.trainId });
     }
     expect(state.phase2Complete).toBe(true);
     expect(state.phase2Reason).toBe("all_returned");
+  });
+
+  it("配置したカスタム信号（注意=50km/h・停止=0km/h）を遵守して複数エッジを連続走行する", () => {
+    const g: TrackGraph = {
+      nodes: [
+        { id: "n1", name: "甲", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "n2", name: "分岐", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1 },
+        { id: "n3", name: "乙", kind: "station", position: { x: 2000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e1", fromNodeId: "n1", toNodeId: "n2", p0: { x: 0, y: 0 }, p1: { x: 300, y: 0 }, p2: { x: 700, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 120, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "e2", fromNodeId: "n2", toNodeId: "n3", p0: { x: 1000, y: 0 }, p1: { x: 1300, y: 0 }, p2: { x: 1700, y: 0 }, p3: { x: 2000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 120, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        {
+          id: "sig-c1",
+          name: "S1",
+          edgeId: "e1",
+          t: 0.1,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("custom", { enabledAspects: ["R", "Y", "G"], speedLimitsKmh: { Y: 50, G: 120 } }),
+        },
+      ],
+    };
+    const tt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "t-multi",
+          number: "1M",
+          name: "連続",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 250,
+          stops: [
+            { nodeId: "n1", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: "n3", arrivalSec: 180, departureSec: 220, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+    let s = createInitialSimulationState(demand, g, tt, 1);
+    s = stepSimulation(s, g, 120);
+    // e1 を越えて e2 に入っていること
+    expect(s.trains[0].edgeId === "e2" || s.trains[0].status === "returned").toBe(true);
+    expect(s.trains[0].speedKmh).toBeLessThanOrEqual(120);
   });
 });

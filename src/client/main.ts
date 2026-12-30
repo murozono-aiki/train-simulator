@@ -3,9 +3,9 @@ import {
   DEFAULT_MIN_ALLOWED_RADIUS_M,
   evaluateEdgeCurvatureCorrection,
   refreshEdgeGeometry,
-  solveCubicConnection,
   type SnapTarget,
 } from "../core/bezier";
+import { createSignalAspectConfig } from "../core/control";
 import { generateProceduralDemandMap } from "../core/demand";
 import {
   applyDispatchAction,
@@ -14,27 +14,41 @@ import {
   triggerRandomIncident,
 } from "../core/simulation";
 import {
+  changeTrainStopPlatform,
   createCustomTrainSchedule,
   evaluateTimetableKpis,
   updateTrainStopTimes,
+  updateTrainWaypoints,
 } from "../core/timetable";
 import { parseTnet, serializeTnetBinary, serializeTnetJson } from "../core/tnet";
-import { computeNodeOrientation, layoutSpec, splitEdgeAtPoint } from "../core/topology";
+import {
+  buildDepotTopology,
+  buildParallelTrackBundle,
+  buildStationTopology,
+  computeNodeOrientation,
+  computeRoutePathWithWaypoints,
+  detectRouteAmbiguity,
+  getStationDisplayGroups,
+  makeScurveEdge,
+  resizeDepotTracks,
+  resizeStationTracks,
+  splitEdgeAtPoint,
+} from "../core/topology";
 import type {
   ControlSystem,
-  CrossoverKind,
   DemandMap,
   DispatchAction,
+  EdgeRole,
   IncidentType,
   Point2D,
+  RouteWaypoint,
+  SignalAspectCode,
+  SignalAspectPreset,
   SimulationState,
-  StationLayout,
   Timetable,
   TnetDocument,
-  TrackCount,
-  TrackEdge,
   TrackGraph,
-  TrackNode,
+  TrackSignal,
   TrainClass,
   TurnoutNumber,
 } from "../core/types";
@@ -51,14 +65,15 @@ import {
   formatHmsInput,
   incidentTypeLabel,
   parseTimeToSec,
-  stationLayoutLabel,
+  signalAspectLabel,
   statusLabel,
   trackCountLabel,
   trainClassLabel,
+  waypointKindLabel,
 } from "./format";
 import "./styles/main.css";
 
-const DRAFT_STORAGE_KEY = "sujimia_local_draft_v2";
+const DRAFT_STORAGE_KEY = "sujimia_local_draft_v4";
 
 type BottomTab = "diagram" | "timetable" | "dispatch" | "track";
 type MobileTab = "map" | "diagram" | "timetable" | "dispatch" | "track";
@@ -72,19 +87,23 @@ class SujimiaApp {
   private simState: SimulationState | null = null;
 
   private tool: CanvasTool = "select";
-  private buildTrackCount: TrackCount = 2;
-  private buildStationLayout: StationLayout = "2p2t";
+  private buildTrackCount = 2;
+  private buildStationTrackCount = 2;
+  private buildStationArrangement: "island" | "side" | "none" = "island";
   private buildDepotCapacity = 4;
-  private buildCrossoverKind: CrossoverKind = "scissors";
-  private buildTurnoutNumber: TurnoutNumber = 12;
+  private buildSignalDirection: "forward" | "backward" | "both" = "forward";
+  private buildSignalPreset: SignalAspectPreset = "3-aspect";
 
   private selectedEdgeId: string | null = null;
   private selectedNodeId: string | null = null;
+  private selectedSignalId: string | null = null;
+  private selectedStationGroupId: string | null = null;
   private selectedTrainId: string | null = null;
 
   private showDemand = true;
   private showCurvatureGuides = true;
   private showBlockMarkers = true;
+  private showSignals = true;
 
   private bottomTab: BottomTab = "diagram";
   private mobileTab: MobileTab = "map";
@@ -105,18 +124,15 @@ class SujimiaApp {
   private currentCreds: AuthCredentialMeta[] = [];
 
   private canvasRenderer: MapCanvasRenderer | null = null;
-  private nodeCounter = 100;
+  private seqCounter = 100;
 
   constructor(root: HTMLElement) {
     this.root = root;
 
-    // プリセットではなく連続2Dランダム需要マップ（Simutrans的）を初回生成
     this.demandMap = generateProceduralDemandMap(20261230);
     this.trackGraph = autoGenerateTrackNetwork(this.demandMap);
     this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph);
-    this.selectedEdgeId = this.trackGraph.edges[1]?.id ?? this.trackGraph.edges[0]?.id ?? null;
-    this.selectedNodeId = this.trackGraph.nodes.find((n) => n.kind === "station")?.id ?? null;
-    this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
+    this.selectDefaults();
 
     this.restoreLocalDraft();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
@@ -125,6 +141,19 @@ class SujimiaApp {
     this.initCanvas();
     this.renderAll();
     void this.bootstrapAuth();
+  }
+
+  private selectDefaults() {
+    this.selectedEdgeId =
+      this.trackGraph.edges.find((e) => e.edgeRole === "mainline")?.id ??
+      this.trackGraph.edges[0]?.id ??
+      null;
+    const groups = getStationDisplayGroups(this.trackGraph);
+    const firstSt = groups.find((g) => g.kind === "station") ?? groups[0];
+    this.selectedStationGroupId = firstSt?.id ?? null;
+    this.selectedNodeId = firstSt?.representativeNodeId ?? this.trackGraph.nodes[0]?.id ?? null;
+    this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
+    this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
   }
 
   private restoreLocalDraft() {
@@ -136,9 +165,7 @@ class SujimiaApp {
         this.demandMap = obj.demandMap;
         this.trackGraph = obj.trackGraph;
         this.timetable = obj.timetable;
-        this.selectedEdgeId = this.trackGraph.edges[0]?.id ?? null;
-        this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
-        this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
+        this.selectDefaults();
       }
     } catch {
       // 破損下書きは無視
@@ -261,6 +288,22 @@ class SujimiaApp {
     }
   }
 
+  private computeSelectedTrainHighlight(): { edgeIds: string[]; waypoints: RouteWaypoint[] } {
+    const tr = this.timetable.trains.find((t) => t.id === this.selectedTrainId);
+    if (!tr || tr.stops.length < 2) return { edgeIds: [], waypoints: [] };
+    const edgeIds: string[] = [];
+    for (let i = 0; i < tr.stops.length - 1; i++) {
+      const a = tr.stops[i];
+      const b = tr.stops[i + 1];
+      const wps = a.viaWaypoints ?? (i === 0 && tr.stops.length === 2 ? tr.waypoints : undefined);
+      const path = computeRoutePathWithWaypoints(this.trackGraph, a.nodeId, b.nodeId, wps ?? []);
+      if (path) {
+        for (const s of path) edgeIds.push(s.edge.id);
+      }
+    }
+    return { edgeIds, waypoints: tr.waypoints ?? [] };
+  }
+
   private mountShell() {
     this.root.innerHTML = `
       <div class="app-shell">
@@ -277,35 +320,53 @@ class SujimiaApp {
 
         <main class="workspace">
           <section id="map-pane" class="pane map-pane mobile-visible" aria-label="路線・需要マップ">
-            <div class="tool-strip" role="toolbar" aria-label="路線敷設ツール">
+            <div class="tool-strip" role="toolbar" aria-label="路線敷設・信号ツール">
               <div class="tool-group">
                 <button type="button" data-tool="select" class="active">選択・編集</button>
+
                 <button type="button" data-tool="build-track">線路敷設</button>
-                <select id="sel-build-tracks" aria-label="敷設線路数">
-                  <option value="1">単線(1)</option>
-                  <option value="2" selected>複線(2)</option>
-                  <option value="4">複々線(4)</option>
-                </select>
+                <div class="stepper" title="並設する線路数（1単位・1〜12）">
+                  <button type="button" id="btn-tr-dec" aria-label="敷設線路数を1減らす">−</button>
+                  <input id="inp-build-tracks" type="number" min="1" max="12" step="1" value="${this.buildTrackCount}" aria-label="敷設線路数" />
+                  <button type="button" id="btn-tr-inc" aria-label="敷設線路数を1増やす">＋</button>
+                </div>
+
                 <button type="button" data-tool="place-station">駅設置</button>
-                <select id="sel-build-layout" aria-label="駅ホーム構成">
-                  <option value="1p1t">1面1線</option>
-                  <option value="2p2t" selected>2面2線</option>
-                  <option value="1p2t">1面2線(島)</option>
-                  <option value="2p4t">2面4線(待避)</option>
-                  <option value="3p6t">3面6線(主要)</option>
+                <div class="stepper" title="駅番線数（1単位・1〜12）">
+                  <button type="button" id="btn-st-dec" aria-label="駅番線数を1減らす">−</button>
+                  <input id="inp-build-station-tracks" type="number" min="1" max="12" step="1" value="${this.buildStationTrackCount}" aria-label="駅番線数" />
+                  <button type="button" id="btn-st-inc" aria-label="駅番線数を1増やす">＋</button>
+                </div>
+                <select id="sel-station-arr" aria-label="駅ホーム配置">
+                  <option value="island" selected>島式</option>
+                  <option value="side">相対</option>
+                  <option value="none">ホーム無</option>
                 </select>
+
                 <button type="button" data-tool="place-depot">車庫設置</button>
-                <select id="sel-build-depot-cap" aria-label="車庫留置線数">
-                  <option value="2">2編成</option>
-                  <option value="4" selected>4編成</option>
-                  <option value="6">6編成</option>
-                  <option value="8">8編成</option>
+                <div class="stepper" title="車庫留置線数（1単位・1〜16）">
+                  <button type="button" id="btn-dp-dec" aria-label="車庫留置線数を1減らす">−</button>
+                  <input id="inp-build-depot-cap" type="number" min="1" max="16" step="1" value="${this.buildDepotCapacity}" aria-label="車庫留置線数" />
+                  <button type="button" id="btn-dp-inc" aria-label="車庫留置線数を1増やす">＋</button>
+                </div>
+
+                <button type="button" data-tool="place-signal">信号設置</button>
+                <select id="sel-signal-dir" aria-label="信号進行方向">
+                  <option value="forward">順方向→</option>
+                  <option value="backward">逆方向←</option>
+                  <option value="both">双方向⇄</option>
                 </select>
-                <button type="button" data-tool="place-crossover">渡り線</button>
+                <select id="sel-signal-preset" aria-label="信号現示体系">
+                  <option value="3-aspect">3現示(進/注/停)</option>
+                  <option value="4-aspect">4現示(+減速)</option>
+                  <option value="5-aspect">5現示(+警戒)</option>
+                </select>
+
                 <button type="button" data-tool="delete">削除</button>
               </div>
               <div class="tool-group">
-                <label class="tool-label"><input type="checkbox" id="chk-demand" checked/>需要分布</label>
+                <label class="tool-label"><input type="checkbox" id="chk-demand" checked/>需要</label>
+                <label class="tool-label"><input type="checkbox" id="chk-signals" checked/>信号</label>
                 <label class="tool-label"><input type="checkbox" id="chk-guides" checked/>接円</label>
                 <label class="tool-label"><input type="checkbox" id="chk-blocks" checked/>閉塞</label>
                 <button type="button" id="btn-zoom-in" aria-label="拡大">＋</button>
@@ -315,7 +376,7 @@ class SujimiaApp {
             </div>
             <div class="canvas-wrap">
               <canvas id="track-canvas" tabindex="0" aria-label="路線マップキャンバス。矢印キーで移動、+/-で拡大縮小、0で全体表示、Escで敷設中断"></canvas>
-              <div id="canvas-hint" class="canvas-hint">選択モード: 駅・制御点ドラッグ可 / ホイールで拡大縮小</div>
+              <div id="canvas-hint" class="canvas-hint">選択モード: 駅・車庫・信号クリック編集 / ホイールで拡大縮小（25.2km × 15.75km）</div>
             </div>
           </section>
 
@@ -346,34 +407,79 @@ class SujimiaApp {
 
         <input id="tnet-file-input" type="file" accept=".tnet,.json,application/json,application/octet-stream" class="sr-only" />
         <footer class="footer-note">
-          スジミア（Sujimia）— 連続需要・曲線幾何・ダイヤ・運行整理シミュレーター
+          スジミア（Sujimia）— 広域連続需要（25.2×15.75km）・物理配線・自由信号・経路指定シミュレーター
         </footer>
       </div>
     `;
 
-    // 工具バー
+    // 工具バーイベント
     this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.tool = btn.dataset.tool as CanvasTool;
         this.syncToolStrip();
       });
     });
-    this.root.querySelector("#sel-build-tracks")?.addEventListener("change", (e) => {
-      this.buildTrackCount = Number((e.target as HTMLSelectElement).value) as TrackCount;
-      this.canvasRenderer?.updateOptions({ buildTrackCount: this.buildTrackCount });
+
+    const bindStepper = (
+      decSel: string,
+      inpSel: string,
+      incSel: string,
+      min: number,
+      max: number,
+      onChange: (val: number) => void,
+    ) => {
+      const inp = this.root.querySelector(inpSel) as HTMLInputElement;
+      const clamp = (v: number) => Math.max(min, Math.min(max, Math.round(v)));
+      this.root.querySelector(decSel)?.addEventListener("click", () => {
+        const next = clamp(Number(inp.value) - 1);
+        inp.value = String(next);
+        onChange(next);
+      });
+      this.root.querySelector(incSel)?.addEventListener("click", () => {
+        const next = clamp(Number(inp.value) + 1);
+        inp.value = String(next);
+        onChange(next);
+      });
+      inp.addEventListener("change", () => {
+        const next = clamp(Number(inp.value) || min);
+        inp.value = String(next);
+        onChange(next);
+      });
+    };
+
+    bindStepper("#btn-tr-dec", "#inp-build-tracks", "#btn-tr-inc", 1, 12, (v) => {
+      this.buildTrackCount = v;
+      this.canvasRenderer?.updateOptions({ buildTrackCount: v });
     });
-    this.root.querySelector("#sel-build-layout")?.addEventListener("change", (e) => {
-      this.buildStationLayout = (e.target as HTMLSelectElement).value as StationLayout;
-      this.canvasRenderer?.updateOptions({ buildStationLayout: this.buildStationLayout });
+    bindStepper("#btn-st-dec", "#inp-build-station-tracks", "#btn-st-inc", 1, 12, (v) => {
+      this.buildStationTrackCount = v;
+      this.canvasRenderer?.updateOptions({ buildStationTrackCount: v });
     });
-    this.root.querySelector("#sel-build-depot-cap")?.addEventListener("change", (e) => {
-      this.buildDepotCapacity = Number((e.target as HTMLSelectElement).value);
-      this.canvasRenderer?.updateOptions({ buildDepotCapacity: this.buildDepotCapacity });
+    bindStepper("#btn-dp-dec", "#inp-build-depot-cap", "#btn-dp-inc", 1, 16, (v) => {
+      this.buildDepotCapacity = v;
+      this.canvasRenderer?.updateOptions({ buildDepotCapacity: v });
+    });
+
+    this.root.querySelector("#sel-station-arr")?.addEventListener("change", (e) => {
+      this.buildStationArrangement = (e.target as HTMLSelectElement).value as "island" | "side" | "none";
+      this.canvasRenderer?.updateOptions({ buildStationArrangement: this.buildStationArrangement });
+    });
+    this.root.querySelector("#sel-signal-dir")?.addEventListener("change", (e) => {
+      this.buildSignalDirection = (e.target as HTMLSelectElement).value as "forward" | "backward" | "both";
+      this.canvasRenderer?.updateOptions({ buildSignalDirection: this.buildSignalDirection });
+    });
+    this.root.querySelector("#sel-signal-preset")?.addEventListener("change", (e) => {
+      this.buildSignalPreset = (e.target as HTMLSelectElement).value as SignalAspectPreset;
     });
 
     this.root.querySelector("#chk-demand")?.addEventListener("change", (e) => {
       this.showDemand = (e.target as HTMLInputElement).checked;
       this.canvasRenderer?.updateOptions({ showDemand: this.showDemand });
+      this.renderCanvas();
+    });
+    this.root.querySelector("#chk-signals")?.addEventListener("change", (e) => {
+      this.showSignals = (e.target as HTMLInputElement).checked;
+      this.canvasRenderer?.updateOptions({ showSignals: this.showSignals });
       this.renderCanvas();
     });
     this.root.querySelector("#chk-guides")?.addEventListener("change", (e) => {
@@ -386,8 +492,8 @@ class SujimiaApp {
       this.canvasRenderer?.updateOptions({ showBlockMarkers: this.showBlockMarkers });
       this.renderCanvas();
     });
-    this.root.querySelector("#btn-zoom-in")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(1.18));
-    this.root.querySelector("#btn-zoom-out")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(0.84));
+    this.root.querySelector("#btn-zoom-in")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(1.22));
+    this.root.querySelector("#btn-zoom-out")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(0.82));
     this.root.querySelector("#btn-zoom-reset")?.addEventListener("click", () => this.canvasRenderer?.resetView());
 
     // 下部タブ
@@ -476,18 +582,21 @@ class SujimiaApp {
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       buildTrackCount: this.buildTrackCount,
-      buildStationLayout: this.buildStationLayout,
+      buildStationTrackCount: this.buildStationTrackCount,
+      buildStationArrangement: this.buildStationArrangement,
       buildDepotCapacity: this.buildDepotCapacity,
+      buildSignalDirection: this.buildSignalDirection,
     });
     const hint = this.root.querySelector("#canvas-hint");
     if (hint) {
       const hints: Record<CanvasTool, string> = {
-        select: "選択モード: 駅・車庫・制御点ドラッグ可 / ホイールで拡大縮小",
-        "build-track": "線路敷設（DeckEleven方式）: 始点クリック→終点クリックで連続敷設 / 右クリック・Escで終了",
-        "place-station": "駅設置: 地図上の任意の場所をクリック（既存線路上なら自動分割して整列挿入）",
-        "place-depot": "車庫設置: 地図上の任意の場所をクリック（留置線容量付き基地を配置・近接線へ自動接続）",
-        "place-crossover": "渡り線設置: 対象の駅・分岐ノードをクリック",
-        delete: "削除: 削除したい駅・車庫・線路をクリック",
+        select: "選択モード: 駅・車庫・信号・制御点クリック編集 / ホイールで拡大縮小",
+        "build-track": "線路敷設（1〜12本任意並設）: 隣接線路間を1本で接続すると自動で渡り線になります / Escで中断",
+        "place-station": "駅設置: 任意位置をクリックして実番線・スロート・ホームを生成（線路をクリックすると分割挿入）",
+        "place-depot": "車庫設置: 任意位置をクリックして梯子分岐・実留置線・車止めを生成（近接線へ自動接続）",
+        "place-signal": "信号設置: 設置したい線路エッジ上をクリック（向きで進行方向が定まり、配線・設備タブで現示と制限速度を自由編集）",
+        "pick-waypoint": "経由地選択: 選択中列車が通る駅・信号・分岐・線路をクリックして追加（Escで終了）",
+        delete: "削除: 削除したい駅・ノード・線路・信号をクリック",
       };
       hint.textContent = hints[this.tool];
     }
@@ -523,29 +632,46 @@ class SujimiaApp {
     this.canvasRenderer = new MapCanvasRenderer(canvas, {
       tool: this.tool,
       buildTrackCount: this.buildTrackCount,
-      buildStationLayout: this.buildStationLayout,
+      buildStationTrackCount: this.buildStationTrackCount,
+      buildStationArrangement: this.buildStationArrangement,
       buildDepotCapacity: this.buildDepotCapacity,
+      buildSignalDirection: this.buildSignalDirection,
       showDemand: this.showDemand,
       showCurvatureGuides: this.showCurvatureGuides,
       showBlockMarkers: this.showBlockMarkers,
+      showSignals: this.showSignals,
       selectedEdgeId: this.selectedEdgeId,
       selectedNodeId: this.selectedNodeId,
+      selectedSignalId: this.selectedSignalId,
       selectedTrainId: this.selectedTrainId,
+      selectedStationGroupId: this.selectedStationGroupId,
+      highlightedPathEdgeIds: [],
+      highlightedWaypoints: [],
       onSelectEdge: (edgeId) => {
         this.selectedEdgeId = edgeId;
-        this.canvasRenderer?.updateOptions({ selectedEdgeId: edgeId });
         this.renderCanvas();
         if (this.bottomTab === "track") this.renderTrackEditorPane();
       },
       onSelectNode: (nodeId) => {
         this.selectedNodeId = nodeId;
-        this.canvasRenderer?.updateOptions({ selectedNodeId: nodeId });
+        const n = this.trackGraph.nodes.find((nd) => nd.id === nodeId);
+        if (n?.stationGroupId) this.selectedStationGroupId = n.stationGroupId;
+        else if (n?.depotGroupId) this.selectedStationGroupId = n.depotGroupId;
+        else if (n && (n.kind === "station" || n.kind === "depot")) this.selectedStationGroupId = n.id;
         this.renderCanvas();
         if (this.bottomTab === "track") this.renderTrackEditorPane();
       },
+      onSelectSignal: (signalId) => {
+        this.selectedSignalId = signalId;
+        this.bottomTab = "track";
+        this.bottomCollapsed = false;
+        this.root.querySelector("#bottom-pane")?.classList.remove("collapsed");
+        this.syncBottomTabs();
+        this.renderCanvas();
+        this.renderTrackEditorPane();
+      },
       onSelectTrain: (trainId) => {
         this.selectedTrainId = trainId;
-        this.canvasRenderer?.updateOptions({ selectedTrainId: trainId });
         this.renderCanvas();
         this.renderBottomPane();
       },
@@ -558,274 +684,266 @@ class SujimiaApp {
       onBuildTrackSegment: (ev) => this.handleBuildTrackSegment(ev),
       onPlaceStation: (pt, snap) => this.handlePlaceStation(pt, snap),
       onPlaceDepot: (pt, snap) => this.handlePlaceDepot(pt, snap),
-      onPlaceCrossover: (nodeId) => this.handlePlaceCrossover(nodeId),
+      onPlaceSignal: (edgeId, t, dir) => this.handlePlaceSignal(edgeId, t, dir),
+      onPickWaypoint: (wp) => this.handlePickWaypoint(wp),
       onDeleteTarget: (kind, id) => this.handleDeleteTarget(kind, id),
     });
   }
 
   private handleBuildTrackSegment(ev: BuildTrackEvent) {
     let graph = this.trackGraph;
-    let startNodeId: string;
+    let startNodeId: string | undefined;
+    const startIsExisting = Boolean(ev.startSnap);
+    const endIsExisting = Boolean(ev.endSnap);
 
     if (ev.startSnap?.kind === "node" && ev.startSnap.nodeId) {
       startNodeId = ev.startSnap.nodeId;
     } else if (ev.startSnap?.kind === "edge" && ev.startSnap.edgeId && ev.startSnap.t !== undefined) {
-      const jId = `n-jct-${this.nodeCounter++}`;
-      const jNode: TrackNode = {
+      const jId = `n-jct-${this.seqCounter++}`;
+      graph = splitEdgeAtPoint(graph, ev.startSnap.edgeId, ev.startSnap.t, {
         id: jId,
-        name: `分岐${this.nodeCounter}`,
+        name: `分岐${this.seqCounter}`,
         kind: "junction",
         position: ev.startPoint,
-        tracks: ev.tracks,
+        tracks: 1,
         hasPassingSiding: false,
         canTurnback: false,
-        km: 0,
-      };
-      graph = splitEdgeAtPoint(graph, ev.startSnap.edgeId, ev.startSnap.t, jNode);
-      startNodeId = jId;
-    } else {
-      const jId = `n-jct-${this.nodeCounter++}`;
-      const jNode: TrackNode = {
-        id: jId,
-        name: `端点${this.nodeCounter}`,
-        kind: "junction",
-        position: ev.startPoint,
-        tracks: ev.tracks,
-        hasPassingSiding: false,
-        canTurnback: true,
-        km: 0,
-      };
-      graph = { ...graph, nodes: [...graph.nodes, jNode] };
+        km: Number((ev.startPoint.x / 1000).toFixed(2)),
+      });
       startNodeId = jId;
     }
 
-    let endNodeId: string;
+    let endNodeId: string | undefined;
     if (ev.endSnap?.kind === "node" && ev.endSnap.nodeId) {
       endNodeId = ev.endSnap.nodeId;
     } else if (ev.endSnap?.kind === "edge" && ev.endSnap.edgeId && ev.endSnap.t !== undefined) {
-      const jId = `n-jct-${this.nodeCounter++}`;
-      const jNode: TrackNode = {
+      const jId = `n-jct-${this.seqCounter++}`;
+      graph = splitEdgeAtPoint(graph, ev.endSnap.edgeId, ev.endSnap.t, {
         id: jId,
-        name: `合流${this.nodeCounter}`,
+        name: `合流${this.seqCounter}`,
         kind: "junction",
         position: ev.endPoint,
-        tracks: ev.tracks,
+        tracks: 1,
         hasPassingSiding: false,
         canTurnback: false,
-        km: 0,
-      };
-      graph = splitEdgeAtPoint(graph, ev.endSnap.edgeId, ev.endSnap.t, jNode);
-      endNodeId = jId;
-    } else {
-      const jId = `n-jct-${this.nodeCounter++}`;
-      const startNode = graph.nodes.find((n) => n.id === startNodeId);
-      const segKm = startNode
-        ? startNode.km + Math.hypot(ev.endPoint.x - startNode.position.x, ev.endPoint.y - startNode.position.y) / 1000
-        : 0;
-      const jNode: TrackNode = {
-        id: jId,
-        name: `端点${this.nodeCounter}`,
-        kind: "junction",
-        position: ev.endPoint,
-        tracks: ev.tracks,
-        hasPassingSiding: false,
-        canTurnback: true,
-        km: Number(segKm.toFixed(2)),
-      };
-      graph = { ...graph, nodes: [...graph.nodes, jNode] };
+        km: Number((ev.endPoint.x / 1000).toFixed(2)),
+      });
       endNodeId = jId;
     }
 
-    if (startNodeId === endNodeId) return null;
+    if (startNodeId && endNodeId && startNodeId === endNodeId) return null;
 
-    const solved = solveCubicConnection({
-      start: ev.startPoint,
+    const bundle = buildParallelTrackBundle(graph, {
+      idPrefix: `e-${Date.now().toString(36)}-${this.seqCounter++}`,
+      startPoint: ev.startPoint,
       startTangent: ev.startTangent,
-      end: ev.endPoint,
+      endPoint: ev.endPoint,
       endTangent: ev.endTangent,
-      minAllowedRadiusM: DEFAULT_MIN_ALLOWED_RADIUS_M,
-    });
-    const edgeId = `e-${Date.now().toString(36)}-${this.nodeCounter++}`;
-    const newEdge: TrackEdge = refreshEdgeGeometry({
-      id: edgeId,
-      fromNodeId: startNodeId,
-      toNodeId: endNodeId,
-      p0: solved.p0,
-      p1: solved.p1,
-      p2: solved.p2,
-      p3: solved.p3,
-      tracks: ev.tracks,
-      gradePermille: 4,
-      controlSystem: ev.tracks === 4 ? "CBTC" : "ATS",
-      maxSpeedKmh: ev.tracks === 4 ? 120 : 105,
-      minCurveRadiusM: solved.minRadiusM,
-      lengthM: solved.lengthM,
-      blockCount: 3,
+      count: ev.tracks,
+      startNodeId,
+      endNodeId,
+      startIsExistingTrack: startIsExisting,
+      endIsExistingTrack: endIsExisting,
     });
 
-    graph = { ...graph, edges: [...graph.edges, newEdge] };
-    // 接続した駅・車庫の向きを更新
-    graph = {
-      ...graph,
-      nodes: graph.nodes.map((n) =>
-        n.id === startNodeId || n.id === endNodeId
-          ? { ...n, orientationRad: computeNodeOrientation(graph, n.id) }
-          : n,
-      ),
-    };
-
-    this.trackGraph = graph;
-    this.selectedEdgeId = newEdge.id;
+    this.trackGraph = bundle.graph;
+    this.selectedEdgeId = bundle.createdEdgeIds[0] ?? null;
     this.saveLocalDraft();
     this.renderAll();
-    this.setBanner(
-      solved.warning
-        ? `${trackCountLabel(ev.tracks)}を敷設（警告: ${solved.warning.message}）`
-        : `${trackCountLabel(ev.tracks)}を敷設しました（R=${Number.isFinite(newEdge.minCurveRadiusM) ? `${Math.round(newEdge.minCurveRadiusM)}m` : "直線"} / ${newEdge.lengthM}m）。`,
-      solved.warning ? "warn" : "ok",
-    );
 
-    const endTangent = {
-      x: solved.p3.x - solved.p2.x,
-      y: solved.p3.y - solved.p2.y,
+    const rTxt =
+      Number.isFinite(bundle.minRadiusM) && bundle.minRadiusM < 20000
+        ? `R=${Math.round(bundle.minRadiusM)}m`
+        : "直線";
+    if (bundle.isAutoCrossover) {
+      this.setBanner(
+        `隣接線路を接続し、渡り線（#${bundle.estimatedTurnout} 推定 / ${rTxt}）を自動形成しました。`,
+        bundle.minRadiusM < 160 ? "warn" : "ok",
+      );
+    } else {
+      this.setBanner(
+        `${trackCountLabel(ev.tracks)}（物理${ev.tracks}本）を敷設しました（最小${rTxt}）。`,
+        bundle.minRadiusM < 160 ? "warn" : "ok",
+      );
+    }
+
+    return {
+      lastNodeId: bundle.lastNodeIds[0] ?? "",
+      endPoint: ev.endPoint,
+      endTangent: bundle.endTangent,
     };
-    return { lastNodeId: endNodeId, endPoint: ev.endPoint, endTangent };
   }
 
   private handlePlaceStation(point: Point2D, snap: SnapTarget | null) {
-    const spec = layoutSpec(this.buildStationLayout);
-    const id = `n-st-${Date.now().toString(36)}-${this.nodeCounter++}`;
-    const existingCount = this.trackGraph.nodes.filter((n) => n.kind === "station").length;
-    const newStation: TrackNode = {
-      id,
-      name: `新駅${existingCount + 1}`,
-      kind: "station",
-      position: point,
-      tracks: spec.tracks,
-      platformLayout: this.buildStationLayout,
-      platformCount: spec.platforms,
-      hasPassingSiding: spec.hasPassingSiding,
-      canTurnback: true,
-      km: Number((point.x / 1000).toFixed(2)),
-      orientationRad: 0,
-    };
+    const existingGroups = getStationDisplayGroups(this.trackGraph).filter((g) => g.kind === "station").length;
+    const id = `st-${Date.now().toString(36)}-${this.seqCounter++}`;
+    const name = `新駅${existingGroups + 1}`;
+    let angle = 0;
+    let graph = this.trackGraph;
 
     if (snap?.kind === "edge" && snap.edgeId && snap.t !== undefined) {
-      this.trackGraph = splitEdgeAtPoint(this.trackGraph, snap.edgeId, snap.t, newStation);
-      this.setBanner(`既存線路を分割し、駅「${newStation.name}（${spec.label}）」を挿入しました。`, "ok");
-    } else {
-      this.trackGraph = {
-        ...this.trackGraph,
-        nodes: [...this.trackGraph.nodes, newStation],
-      };
-      this.setBanner(`駅「${newStation.name}（${spec.label}）」を自由位置に設置しました。線路敷設ツールで接続できます。`, "ok");
+      angle = Math.atan2(snap.tangent.y, snap.tangent.x);
+      if (angle > Math.PI / 2) angle -= Math.PI;
+      if (angle < -Math.PI / 2) angle += Math.PI;
     }
-    this.selectedNodeId = id;
+
+    const built = buildStationTopology(graph, {
+      id,
+      name,
+      position: point,
+      orientationRad: angle,
+      trackCount: this.buildStationTrackCount,
+      arrangement: this.buildStationArrangement,
+    });
+    graph = built.graph;
+
+    // 既存エッジ上にスナップした場合、分割して西/東スロートを実接続
+    if (snap?.kind === "edge" && snap.edgeId && snap.t !== undefined) {
+      const targetEdge = this.trackGraph.edges.find((e) => e.id === snap.edgeId);
+      if (targetEdge) {
+        const fromId = targetEdge.fromNodeId;
+        const toId = targetEdge.toNodeId;
+        const fromNode = graph.nodes.find((n) => n.id === fromId);
+        const toNode = graph.nodes.find((n) => n.id === toId);
+        if (fromNode && toNode) {
+          graph = { ...graph, edges: graph.edges.filter((e) => e.id !== targetEdge.id) };
+          for (let i = 0; i < built.westNodes.length; i++) {
+            const wNode = built.westNodes[i];
+            const eNode = built.eastNodes[i];
+            graph = {
+              ...graph,
+              edges: [
+                ...graph.edges,
+                makeScurveEdge(`${id}-lw-${i + 1}`, fromId, wNode.id, fromNode.position, wNode.position, angle, i === 0 ? "mainline" : "turnout", 12, targetEdge.maxSpeedKmh),
+                makeScurveEdge(`${id}-le-${i + 1}`, eNode.id, toId, eNode.position, toNode.position, angle, i === 0 ? "mainline" : "turnout", 12, targetEdge.maxSpeedKmh),
+              ],
+            };
+          }
+        }
+      }
+    }
+
+    this.trackGraph = graph;
+    this.selectedStationGroupId = id;
+    this.selectedNodeId = built.centerNodes[0]?.id ?? null;
     this.resetSimulation();
+    this.setBanner(`駅「${name}（${this.buildStationTrackCount}線・実番線配線）」を設置しました。`, "ok");
   }
 
   private handlePlaceDepot(point: Point2D, snap: SnapTarget | null) {
-    const id = `n-depot-${Date.now().toString(36)}-${this.nodeCounter++}`;
-    const existingCount = this.trackGraph.nodes.filter((n) => n.kind === "depot").length;
-    const depot: TrackNode = {
+    const existingCount = getStationDisplayGroups(this.trackGraph).filter((g) => g.kind === "depot").length;
+    const id = `depot-${Date.now().toString(36)}-${this.seqCounter++}`;
+    const name = `車庫${existingCount + 1}`;
+    const built = buildDepotTopology(this.trackGraph, {
       id,
-      name: `車庫${existingCount + 1}`,
-      kind: "depot",
-      position: point,
-      tracks: this.buildDepotCapacity,
-      stablingCapacity: this.buildDepotCapacity,
-      hasPassingSiding: false,
-      canTurnback: true,
-      km: Number((point.x / 1000).toFixed(2)),
+      name,
+      entryPosition: point,
       orientationRad: 0,
-    };
+      stablingCapacity: this.buildDepotCapacity,
+    });
+    let graph = built.graph;
 
-    let graph: TrackGraph = { ...this.trackGraph, nodes: [...this.trackGraph.nodes, depot] };
-
-    // 近くに駅/ノードがあれば入出庫引込線を自動敷設
     if (snap?.kind === "node" && snap.nodeId) {
       const target = graph.nodes.find((n) => n.id === snap.nodeId);
       if (target) {
-        const solved = solveCubicConnection({
-          start: point,
-          startTangent: { x: target.position.x - point.x, y: target.position.y - point.y },
-          end: target.position,
-          minAllowedRadiusM: 160,
-        });
         graph = {
           ...graph,
           edges: [
             ...graph.edges,
-            refreshEdgeGeometry({
-              id: `e-depot-${this.nodeCounter++}`,
-              fromNodeId: id,
-              toNodeId: target.id,
-              p0: solved.p0,
-              p1: solved.p1,
-              p2: solved.p2,
-              p3: solved.p3,
-              tracks: 1,
-              gradePermille: 2,
-              controlSystem: "ATS",
-              maxSpeedKmh: 45,
-              minCurveRadiusM: solved.minRadiusM,
-              lengthM: solved.lengthM,
-              blockCount: 1,
-            }),
+            makeScurveEdge(`${id}-lead`, target.id, built.entryNode.id, target.position, built.entryNode.position, 0, "depot_lead", 10, 45),
           ],
         };
       }
     }
 
     this.trackGraph = graph;
-    this.selectedNodeId = id;
+    this.selectedStationGroupId = id;
+    this.selectedNodeId = built.stablingNodes[0]?.id ?? null;
     this.resetSimulation();
-    this.setBanner(`車庫「${depot.name}（留置${depot.stablingCapacity}編成）」を設置しました。`, "ok");
+    this.setBanner(`車庫「${name}（実留置${this.buildDepotCapacity}線・梯子分岐）」を設置しました。`, "ok");
   }
 
-  private handlePlaceCrossover(nodeId: string) {
-    const node = this.trackGraph.nodes.find((n) => n.id === nodeId);
-    if (!node) return;
+  private handlePlaceSignal(edgeId: string, t: number, dir: "forward" | "backward" | "both") {
+    const signals = [...(this.trackGraph.signals ?? [])];
+    const preset = this.buildSignalPreset;
+    const added: TrackSignal[] = [];
+
+    if (dir === "forward" || dir === "both") {
+      const s: TrackSignal = {
+        id: `sig-${Date.now().toString(36)}-${this.seqCounter++}`,
+        name: `S${signals.length + added.length + 1}`,
+        edgeId,
+        t: Number(t.toFixed(2)),
+        direction: "forward",
+        aspectConfig: createSignalAspectConfig(preset),
+        kind: "block",
+      };
+      added.push(s);
+    }
+    if (dir === "backward" || dir === "both") {
+      const s: TrackSignal = {
+        id: `sig-${Date.now().toString(36)}-${this.seqCounter++}`,
+        name: `S${signals.length + added.length + 1}`,
+        edgeId,
+        t: Number(Math.min(0.95, t + (dir === "both" ? 0.04 : 0)).toFixed(2)),
+        direction: "backward",
+        aspectConfig: createSignalAspectConfig(preset),
+        kind: "block",
+      };
+      added.push(s);
+    }
+
     this.trackGraph = {
       ...this.trackGraph,
-      crossovers: [
-        ...this.trackGraph.crossovers,
-        {
-          id: `xo-${Date.now()}`,
-          nodeId,
-          kind: this.buildCrossoverKind,
-          turnoutNumber: this.buildTurnoutNumber,
-          allowedDirection: this.buildCrossoverKind === "single" ? "up-to-down" : undefined,
-        },
-      ],
+      signals: [...signals, ...added],
     };
-    this.saveLocalDraft();
-    this.renderAll();
+    this.selectedSignalId = added[0]?.id ?? null;
+    this.resetSimulation();
+    this.bottomTab = "track";
+    this.syncBottomTabs();
+    this.renderTrackEditorPane();
     this.setBanner(
-      `${node.name}に${this.buildCrossoverKind === "scissors" ? "両渡り" : "片渡り"} #${this.buildTurnoutNumber} を設置しました。`,
+      `信号機「${added.map((a) => a.name).join("・")}」を設置しました（${preset}）。配線・設備タブで現示・制限速度を自由に変更できます。`,
       "ok",
     );
   }
 
-  private handleDeleteTarget(kind: "edge" | "node" | "crossover", id: string) {
-    if (kind === "edge") {
+  private handlePickWaypoint(wpRaw: Omit<RouteWaypoint, "id">) {
+    const tr = this.timetable.trains.find((t) => t.id === this.selectedTrainId);
+    if (!tr) {
+      this.setBanner("経由地を追加する対象列車を「時刻表・運用」タブで選択してください。", "warn");
+      return;
+    }
+    const wp: RouteWaypoint = { ...wpRaw, id: `wp-${Date.now().toString(36)}-${this.seqCounter++}` };
+    const nextWps = [...(tr.waypoints ?? []), wp];
+    this.timetable = updateTrainWaypoints(this.timetable, tr.id, nextWps);
+    this.resetSimulation();
+    this.setBanner(`列車 ${tr.number} の経由地に「${wp.label}」を追加しました。`, "ok");
+  }
+
+  private handleDeleteTarget(kind: "edge" | "node" | "signal", id: string) {
+    if (kind === "signal") {
+      this.trackGraph = {
+        ...this.trackGraph,
+        signals: (this.trackGraph.signals ?? []).filter((s) => s.id !== id),
+      };
+      if (this.selectedSignalId === id) this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
+    } else if (kind === "edge") {
       this.trackGraph = {
         ...this.trackGraph,
         edges: this.trackGraph.edges.filter((e) => e.id !== id),
+        signals: (this.trackGraph.signals ?? []).filter((s) => s.edgeId !== id),
+        crossovers: this.trackGraph.crossovers.filter((x) => x.edgeId !== id),
       };
       if (this.selectedEdgeId === id) this.selectedEdgeId = this.trackGraph.edges[0]?.id ?? null;
-    } else if (kind === "node") {
+    } else {
       this.trackGraph = {
+        ...this.trackGraph,
         nodes: this.trackGraph.nodes.filter((n) => n.id !== id),
         edges: this.trackGraph.edges.filter((e) => e.fromNodeId !== id && e.toNodeId !== id),
         crossovers: this.trackGraph.crossovers.filter((x) => x.nodeId !== id),
       };
       if (this.selectedNodeId === id) this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
-    } else {
-      this.trackGraph = {
-        ...this.trackGraph,
-        crossovers: this.trackGraph.crossovers.filter((x) => x.id !== id),
-      };
     }
     this.resetSimulation();
   }
@@ -854,18 +972,10 @@ class SujimiaApp {
       edges: this.trackGraph.edges.map((e) => {
         let next = e;
         if (e.fromNodeId === nodeId) {
-          next = {
-            ...next,
-            p0: worldPos,
-            p1: { x: e.p1.x + dx, y: e.p1.y + dy },
-          };
+          next = { ...next, p0: worldPos, p1: { x: e.p1.x + dx, y: e.p1.y + dy } };
         }
         if (e.toNodeId === nodeId) {
-          next = {
-            ...next,
-            p3: worldPos,
-            p2: { x: e.p2.x + dx, y: e.p2.y + dy },
-          };
+          next = { ...next, p3: worldPos, p2: { x: e.p2.x + dx, y: e.p2.y + dy } };
         }
         return next === e ? e : refreshEdgeGeometry(next);
       }),
@@ -886,9 +996,7 @@ class SujimiaApp {
     this.demandMap = doc.demandMap;
     this.trackGraph = doc.trackGraph;
     this.timetable = doc.timetable;
-    this.selectedEdgeId = doc.trackGraph.edges[0]?.id ?? null;
-    this.selectedNodeId = doc.trackGraph.nodes.find((n) => n.kind === "station")?.id ?? null;
-    this.selectedTrainId = doc.timetable.trains[0]?.id ?? null;
+    this.selectDefaults();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
     this.canvasRenderer?.fitToDemand(this.demandMap);
     this.saveLocalDraft();
@@ -945,7 +1053,7 @@ class SujimiaApp {
       </div>
 
       <div class="topbar-right">
-        <button type="button" id="btn-new-map" title="新しいランダム連続需要マップを生成">新規マップ</button>
+        <button type="button" id="btn-new-map" title="新しい広域連続需要マップ（25.2×15.75km）を生成">新規マップ</button>
         <button type="button" id="btn-play" class="${this.playing ? "active" : "primary"}">${this.playing ? "一時停止" : "運行再生"}</button>
         <select id="sel-speed" aria-label="再生倍率">
           ${[1, 5, 15, 60].map((v) => `<option value="${v}" ${this.speedMultiplier === v ? "selected" : ""}>${v}x</option>`).join("")}
@@ -965,12 +1073,10 @@ class SujimiaApp {
       this.demandMap = generateProceduralDemandMap(seed);
       this.trackGraph = autoGenerateTrackNetwork(this.demandMap);
       this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph);
-      this.selectedEdgeId = this.trackGraph.edges[1]?.id ?? this.trackGraph.edges[0]?.id ?? null;
-      this.selectedNodeId = this.trackGraph.nodes.find((n) => n.kind === "station")?.id ?? null;
-      this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
+      this.selectDefaults();
       this.canvasRenderer?.fitToDemand(this.demandMap);
       this.resetSimulation();
-      this.setBanner(`新規連続需要マップ（シード ${seed}）を生成しました。`, "info");
+      this.setBanner(`新規連続需要マップ（シード ${seed} / 25.2×15.75km）を生成しました。`, "info");
     });
 
     el.querySelector("#btn-play")?.addEventListener("click", () => this.togglePlay());
@@ -1075,17 +1181,25 @@ class SujimiaApp {
   }
 
   private renderCanvas() {
+    const hl = this.computeSelectedTrainHighlight();
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       buildTrackCount: this.buildTrackCount,
-      buildStationLayout: this.buildStationLayout,
+      buildStationTrackCount: this.buildStationTrackCount,
+      buildStationArrangement: this.buildStationArrangement,
       buildDepotCapacity: this.buildDepotCapacity,
+      buildSignalDirection: this.buildSignalDirection,
       showDemand: this.showDemand,
       showCurvatureGuides: this.showCurvatureGuides,
       showBlockMarkers: this.showBlockMarkers,
+      showSignals: this.showSignals,
       selectedEdgeId: this.selectedEdgeId,
       selectedNodeId: this.selectedNodeId,
+      selectedSignalId: this.selectedSignalId,
       selectedTrainId: this.selectedTrainId,
+      selectedStationGroupId: this.selectedStationGroupId,
+      highlightedPathEdgeIds: hl.edgeIds,
+      highlightedWaypoints: hl.waypoints,
     });
     this.canvasRenderer?.render(this.demandMap, this.trackGraph, this.simState);
   }
@@ -1124,10 +1238,8 @@ class SujimiaApp {
 
   private renderTimetablePane() {
     const el = this.root.querySelector("#bottom-body")!;
-    const nodes = [...this.trackGraph.nodes]
-      .filter((n) => n.kind === "station" || n.kind === "depot")
-      .sort((a, b) => a.km - b.km);
-    const depots = this.trackGraph.nodes.filter((n) => n.kind === "depot");
+    const groups = getStationDisplayGroups(this.trackGraph);
+    const depots = groups.filter((g) => g.kind === "depot");
 
     const selectedTrain =
       this.timetable.trains.find((t) => t.id === this.selectedTrainId) ?? this.timetable.trains[0];
@@ -1160,25 +1272,52 @@ class SujimiaApp {
               <td><input type="text" class="inline-time-input" data-stop-idx="${idx}" data-field="arr" value="${formatHmsInput(s.arrivalSec)}" aria-label="${escapeHtml(node?.name ?? "")}着時刻" ${isStart ? "disabled" : ""}/></td>
               <td><input type="text" class="inline-time-input" data-stop-idx="${idx}" data-field="dep" value="${formatHmsInput(s.departureSec)}" aria-label="${escapeHtml(node?.name ?? "")}発時刻" ${isEnd ? "disabled" : ""}/></td>
               <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="pass" ${s.pass ? "checked" : ""}/></td>
-              <td><input type="number" min="1" max="8" value="${s.platform}" data-stop-idx="${idx}" data-field="platform" style="width:46px;min-height:24px;padding:1px 4px"/></td>
+              <td><input type="number" min="1" max="12" value="${s.platform}" data-stop-idx="${idx}" data-field="platform" style="width:46px;min-height:24px;padding:1px 4px"/></td>
               <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="overtake" ${s.overtakeWait ? "checked" : ""}/></td>
             </tr>`;
           })
           .join("")
       : "";
 
-    const nodeOptions = nodes
-      .map((n) => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)}${n.kind === "depot" ? " [車庫]" : ""}</option>`)
+    const groupOptions = groups
+      .map(
+        (g) =>
+          `<option value="${escapeHtml(g.representativeNodeId)}">${escapeHtml(g.name)}${g.kind === "depot" ? " [車庫]" : ` (${g.trackCount}線)`}</option>`,
+      )
       .join("");
     const depotOptions =
       `<option value="">指定なし</option>` +
-      depots.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join("");
+      depots.map((d) => `<option value="${escapeHtml(d.representativeNodeId)}">${escapeHtml(d.name)}</option>`).join("");
+
+    // 経由地候補オプション
+    const wpOptionsHtml = [
+      `<optgroup label="駅">${groups.filter((g) => g.kind === "station").map((g) => `<option value="station:${escapeHtml(g.id)}:${escapeHtml(`駅 ${g.name}`)}">${escapeHtml(g.name)}</option>`).join("")}</optgroup>`,
+      `<optgroup label="信号">${(this.trackGraph.signals ?? []).map((s) => `<option value="signal:${escapeHtml(s.id)}:${escapeHtml(`信号 ${s.name}`)}">${escapeHtml(s.name)}（${s.direction === "forward" ? "順" : "逆"}）</option>`).join("")}</optgroup>`,
+      `<optgroup label="線路区間">${this.trackGraph.edges.filter((e) => e.edgeRole === "mainline" || e.edgeRole === "crossover").slice(0, 40).map((e) => `<option value="edge:${escapeHtml(e.id)}:${escapeHtml(`線路 ${e.id}`)}">${escapeHtml(e.id)}${e.edgeRole === "crossover" ? " [渡り]" : ""}</option>`).join("")}</optgroup>`,
+    ].join("");
+
+    const amb =
+      selectedTrain && selectedTrain.stops.length >= 2
+        ? detectRouteAmbiguity(
+            this.trackGraph,
+            selectedTrain.stops[0].nodeId,
+            selectedTrain.stops[selectedTrain.stops.length - 1].nodeId,
+            selectedTrain.waypoints ?? [],
+          )
+        : null;
+
+    const wpChips = (selectedTrain?.waypoints ?? [])
+      .map(
+        (w, idx) =>
+          `<span class="wp-chip">${idx + 1}. [${waypointKindLabel(w.kind)}] ${escapeHtml(w.label)} <button type="button" data-del-wp="${escapeHtml(w.id)}" aria-label="経由地削除">×</button></span>`,
+      )
+      .join("");
 
     el.innerHTML = `
       <div class="split-grid">
         <div class="panel-section">
           <h3>列車一覧（${this.timetable.trains.length}本）</h3>
-          <div style="max-height:175px;overflow:auto;margin-bottom:6px">
+          <div style="max-height:165px;overflow:auto;margin-bottom:6px">
             <table class="ledger-table">
               <thead><tr><th>列番</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
               <tbody>${trainListRows || `<tr><td colspan="4">列車なし</td></tr>`}</tbody>
@@ -1203,15 +1342,15 @@ class SujimiaApp {
                   <option value="10">10両</option>
                 </select>
               </div>
-              <div class="field"><label for="ct-start">始発駅・車庫</label><select id="ct-start">${nodeOptions}</select></div>
-              <div class="field"><label for="ct-end">終着駅・車庫</label><select id="ct-end">${nodeOptions}</select></div>
+              <div class="field"><label for="ct-start">始発駅・車庫</label><select id="ct-start">${groupOptions}</select></div>
+              <div class="field"><label for="ct-end">終着駅・車庫</label><select id="ct-end">${groupOptions}</select></div>
               <div class="field"><label for="ct-dep">始発時刻</label><input id="ct-dep" type="text" value="07:45:00"/></div>
               <div class="field"><label for="ct-set">編成ID</label><input id="ct-set" type="text" value="F${this.timetable.trains.length + 1}"/></div>
               <div class="field"><label for="ct-odepot">出庫車庫</label><select id="ct-odepot">${depotOptions}</select></div>
               <div class="field"><label for="ct-rdepot">入庫車庫</label><select id="ct-rdepot">${depotOptions}</select></div>
             </div>
             <div class="btn-row">
-              <button type="submit" class="primary">列車を追加（途中駅発着可）</button>
+              <button type="submit" class="primary">列車を追加（途中駅・環状可）</button>
               <button type="button" id="btn-auto-tt-mini">ダイヤ自動生成</button>
             </div>
           </form>
@@ -1229,23 +1368,34 @@ class SujimiaApp {
           </div>
           ${
             selectedTrain
-              ? `<table class="ledger-table">
-                   <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発時刻</th><th>通過</th><th>番線</th><th>待避</th></tr></thead>
-                   <tbody>${stopRows}</tbody>
-                 </table>`
+              ? `<div style="max-height:145px;overflow:auto">
+                   <table class="ledger-table">
+                     <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発時刻</th><th>通過</th><th>番線</th><th>待避</th></tr></thead>
+                     <tbody>${stopRows}</tbody>
+                   </table>
+                 </div>
+                 <div style="margin-top:6px;border-top:1px solid var(--border);padding-top:5px">
+                   <div class="btn-row" style="justify-content:space-between">
+                     <strong style="font-size:0.75rem">運行経路・経由地（支線・環状線用）</strong>
+                     <span class="status-tag ${!amb?.primaryPath ? "danger" : amb.ambiguous ? "warn" : "ok"}">${!amb?.primaryPath ? "到達不能" : amb.ambiguous ? "複数経路あり" : "経路一意"}</span>
+                   </div>
+                   ${amb ? `<div style="font-size:0.72rem;color:var(--ink-muted);margin:2px 0">${escapeHtml(amb.message)}</div>` : ""}
+                   <div class="waypoint-strip">${wpChips || `<span style="font-size:0.72rem;color:var(--ink-muted)">経由地未指定（最短・信号許可経路で走行）</span>`}</div>
+                   <div class="btn-row">
+                     <select id="sel-add-wp" aria-label="経由地候補" style="max-width:210px">${wpOptionsHtml}</select>
+                     <button type="button" id="btn-add-wp">経由地を追加</button>
+                     <button type="button" id="btn-pick-wp-map">地図から選択</button>
+                   </div>
+                 </div>`
               : `<div class="info-box">左の列車一覧から編集対象を選択してください。</div>`
           }
-          <p style="font-size:0.71rem;color:var(--ink-muted);margin:6px 0 0">
-            列車はダイヤの余裕時分を使って速度を調整し、早着時も発車時刻まで待機します。遅延発生時は回復運転で最高許容速度まで引き上げます。
-          </p>
         </div>
       </div>
     `;
 
-    // 終着セレクトの初期値を末尾駅へ
     const ctEnd = el.querySelector("#ct-end") as HTMLSelectElement | null;
-    if (ctEnd && nodes.length >= 2) {
-      ctEnd.value = nodes[nodes.length - 1].id;
+    if (ctEnd && groups.length >= 2) {
+      ctEnd.value = groups[groups.length - 1].representativeNodeId;
     }
 
     el.querySelectorAll<HTMLElement>("[data-pick-train]").forEach((row) => {
@@ -1264,7 +1414,7 @@ class SujimiaApp {
       this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph);
       this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
       this.resetSimulation();
-      this.setBanner("ダイヤを自動生成しました（途中駅始発・回送・余裕時分含む）。", "ok");
+      this.setBanner("ダイヤを自動生成しました（支線・途中始発・回送含む）。", "ok");
     });
 
     el.querySelector("#btn-del-train")?.addEventListener("click", () => {
@@ -1275,6 +1425,34 @@ class SujimiaApp {
       };
       this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
       this.resetSimulation();
+    });
+
+    el.querySelector("#btn-add-wp")?.addEventListener("click", () => {
+      if (!selectedTrain) return;
+      const raw = (el.querySelector("#sel-add-wp") as HTMLSelectElement).value;
+      const [kind, refId, ...lblParts] = raw.split(":");
+      if (!kind || !refId) return;
+      this.handlePickWaypoint({
+        kind: kind as RouteWaypoint["kind"],
+        refId,
+        label: lblParts.join(":") || refId,
+      });
+    });
+
+    el.querySelector("#btn-pick-wp-map")?.addEventListener("click", () => {
+      this.tool = "pick-waypoint";
+      this.syncToolStrip();
+      this.setBanner("地図上で駅・信号・線路をクリックして経由地を追加してください（Escで終了）。", "info");
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-del-wp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!selectedTrain) return;
+        const id = btn.dataset.delWp!;
+        const nextWps = (selectedTrain.waypoints ?? []).filter((w) => w.id !== id);
+        this.timetable = updateTrainWaypoints(this.timetable, selectedTrain.id, nextWps);
+        this.resetSimulation();
+      });
     });
 
     el.querySelector("#form-add-custom-train")?.addEventListener("submit", (e) => {
@@ -1302,7 +1480,7 @@ class SujimiaApp {
         isDeadhead: trainClass === "deadhead",
       });
       if (!sched) {
-        this.setBanner("指定した始発・終着駅間が線路で接続されていません。", "danger");
+        this.setBanner("指定した始発・終着駅間が接続されていないか、信号方向により到達不能です（環状線は経由地指定が必要）。", "danger");
         return;
       }
       this.timetable = { ...this.timetable, trains: [...this.timetable.trains, sched] };
@@ -1311,7 +1489,6 @@ class SujimiaApp {
       this.setBanner(`列車 ${sched.number}（${trainClassLabel(sched.trainClass)}・${sched.cars}両）を追加しました。`, "ok");
     });
 
-    // 駅別発着時刻の編集反映
     if (selectedTrain) {
       el.querySelectorAll<HTMLInputElement>("[data-stop-idx]").forEach((inp) => {
         inp.addEventListener("change", () => {
@@ -1320,18 +1497,19 @@ class SujimiaApp {
           const oldStop = selectedTrain.stops[idx];
           if (!oldStop) return;
 
-          let patch: Parameters<typeof updateTrainStopTimes>[3] = {};
-          if (field === "arr") {
-            patch = { arrivalSec: parseTimeToSec(inp.value, oldStop.arrivalSec) };
-          } else if (field === "dep") {
-            patch = { departureSec: parseTimeToSec(inp.value, oldStop.departureSec) };
-          } else if (field === "pass") {
-            patch = { pass: inp.checked };
-          } else if (field === "platform") {
-            patch = { platform: Math.max(1, Number(inp.value) || 1) };
-          } else if (field === "overtake") {
-            patch = { overtakeWait: inp.checked };
+          if (field === "platform") {
+            const pNum = Math.max(1, Math.min(12, Number(inp.value) || 1));
+            this.timetable = changeTrainStopPlatform(this.trackGraph, this.timetable, selectedTrain.id, idx, pNum);
+            this.resetSimulation();
+            this.setBanner(`列車 ${selectedTrain.number} の番線を ${pNum}番線 へ変更しました。`, "ok");
+            return;
           }
+
+          let patch: Parameters<typeof updateTrainStopTimes>[3] = {};
+          if (field === "arr") patch = { arrivalSec: parseTimeToSec(inp.value, oldStop.arrivalSec) };
+          else if (field === "dep") patch = { departureSec: parseTimeToSec(inp.value, oldStop.departureSec) };
+          else if (field === "pass") patch = { pass: inp.checked };
+          else if (field === "overtake") patch = { overtakeWait: inp.checked };
 
           this.timetable = updateTrainStopTimes(
             this.timetable,
@@ -1352,15 +1530,16 @@ class SujimiaApp {
     const sim = this.simState;
     if (!sim) return;
 
+    const groups = getStationDisplayGroups(this.trackGraph);
     const depotChips = sim.depots
       .map((d) => {
-        const name = this.trackGraph.nodes.find((n) => n.id === d.depotNodeId)?.name ?? d.depotNodeId;
+        const name = groups.find((g) => g.id === d.depotNodeId)?.name ?? d.depotNodeId;
         return `<span class="depot-chip ${d.overflow ? "overflow" : ""}">${escapeHtml(name)}: 留置 <strong class="num">${d.stabledTrainsetIds.length}/${d.capacity}</strong>${d.overflow ? "（超過）" : ""}</span>`;
       })
       .join("");
 
-    const turnbackStations = this.trackGraph.nodes.filter((n) => n.kind === "station" && n.canTurnback);
-    const passingStations = this.trackGraph.nodes.filter((n) => n.kind === "station" && n.hasPassingSiding);
+    const turnbackGroups = groups.filter((g) => g.kind === "station" && g.canTurnback);
+    const passingGroups = groups.filter((g) => g.kind === "station" && g.hasPassingSiding);
 
     const incHtml = sim.incidents.length
       ? sim.incidents
@@ -1389,8 +1568,8 @@ class SujimiaApp {
             : tr.heldByUser || delayMin >= 2
               ? "row-warn"
               : "";
-        const midTurn = turnbackStations.find((s) => s.id !== tr.effectiveStops[0]?.nodeId);
-        const passTarget = passingStations[0];
+        const midTurn = turnbackGroups.find((g) => g.representativeNodeId !== tr.effectiveStops[0]?.nodeId);
+        const passTarget = passingGroups[0];
         return `<tr class="${rowCls}">
           <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
           <td>${statusLabel(tr.status)} / ${escapeHtml(tr.limitReason)}</td>
@@ -1402,9 +1581,9 @@ class SujimiaApp {
                 ? `<span style="color:var(--ink-muted)">整理済</span>`
                 : `
                 <button type="button" data-dispatch="toggle-hold" data-train-id="${escapeHtml(tr.trainId)}">${tr.heldByUser ? "抑止解除" : "抑止"}</button>
-                ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.id)}">待避変更</button>` : ""}
+                ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.representativeNodeId)}">待避変更</button>` : ""}
                 <button type="button" data-dispatch="reorder" data-train-id="${escapeHtml(tr.trainId)}">先発順序</button>
-                ${midTurn ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(midTurn.id)}">山切り</button>` : ""}
+                ${midTurn ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(midTurn.representativeNodeId)}">山切り</button>` : ""}
                 ${tr.faulted ? `<button type="button" class="primary" data-dispatch="swap" data-train-id="${escapeHtml(tr.trainId)}">車両差替</button>` : ""}
                 <button type="button" class="danger" data-dispatch="cancel" data-train-id="${escapeHtml(tr.trainId)}">全運休</button>
                 `
@@ -1460,7 +1639,7 @@ class SujimiaApp {
           if (other) {
             this.applyAction({
               type: "REORDER_TRAINS",
-              stationNodeId: passingStations[0]?.id ?? this.trackGraph.nodes[0].id,
+              stationNodeId: passingGroups[0]?.representativeNodeId ?? this.trackGraph.nodes[0].id,
               leadTrainId: trainId,
               yieldTrainId: other.trainId,
             });
@@ -1480,8 +1659,15 @@ class SujimiaApp {
     const el = this.root.querySelector("#bottom-body")!;
     const selectedEdge =
       this.trackGraph.edges.find((e) => e.id === this.selectedEdgeId) ?? this.trackGraph.edges[0];
-    const selectedNode =
-      this.trackGraph.nodes.find((n) => n.id === this.selectedNodeId) ?? this.trackGraph.nodes[0];
+    const groups = getStationDisplayGroups(this.trackGraph);
+    const selectedGroup =
+      groups.find((g) => g.id === this.selectedStationGroupId) ?? groups[0];
+    const rawGroupMeta = selectedGroup
+      ? this.trackGraph.stationGroups?.find((g) => g.id === selectedGroup.id)
+      : undefined;
+    const signals = this.trackGraph.signals ?? [];
+    const selectedSignal =
+      signals.find((s) => s.id === this.selectedSignalId) ?? signals[0];
     const evalRes = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
 
     const curveCheck = selectedEdge
@@ -1491,39 +1677,38 @@ class SujimiaApp {
     const edgeOptions = this.trackGraph.edges
       .map(
         (e) =>
-          `<option value="${escapeHtml(e.id)}" ${e.id === selectedEdge?.id ? "selected" : ""}>${escapeHtml(e.id)}（${trackCountLabel(e.tracks)} / R=${Number.isFinite(e.minCurveRadiusM) && e.minCurveRadiusM < 20000 ? `${Math.round(e.minCurveRadiusM)}m` : "直線"}）</option>`,
+          `<option value="${escapeHtml(e.id)}" ${e.id === selectedEdge?.id ? "selected" : ""}>${escapeHtml(e.id)}（${trackCountLabel(e.tracks)}${e.edgeRole === "crossover" ? "・渡り" : ""} / R=${Number.isFinite(e.minCurveRadiusM) && e.minCurveRadiusM < 20000 ? `${Math.round(e.minCurveRadiusM)}m` : "直線"}）</option>`,
       )
       .join("");
 
-    const nodeOptions = this.trackGraph.nodes
+    const groupOptions = groups
       .map(
-        (n) =>
-          `<option value="${escapeHtml(n.id)}" ${n.id === selectedNode?.id ? "selected" : ""}>${escapeHtml(n.name)}（${n.kind === "depot" ? "車庫" : n.kind === "station" ? "駅" : "分岐"}）</option>`,
+        (g) =>
+          `<option value="${escapeHtml(g.id)}" ${g.id === selectedGroup?.id ? "selected" : ""}>${escapeHtml(g.name)}（${g.kind === "depot" ? `車庫 ${g.stablingCapacity ?? g.trackCount}線` : `駅 ${g.trackCount}線`}）</option>`,
+      )
+      .join("");
+
+    const sigOptions = signals
+      .map(
+        (s) =>
+          `<option value="${escapeHtml(s.id)}" ${s.id === selectedSignal?.id ? "selected" : ""}>${escapeHtml(s.name)}（${s.direction === "forward" ? "順→" : "逆←"} / ${s.edgeId}）</option>`,
       )
       .join("");
 
     const conflictHtml = evalRes.conflicts.length
       ? evalRes.conflicts
-          .slice(0, 5)
+          .slice(0, 4)
           .map((c) => `<div class="warning-box">${escapeHtml(c.message)}</div>`)
           .join("")
-      : `<div class="info-box">配線・車庫容量・ダイヤの致命的競合はありません。</div>`;
+      : `<div class="info-box">配線・車庫容量・経路・ダイヤの致命的競合はありません。</div>`;
 
-    const xoRows = this.trackGraph.crossovers
-      .map((x) => {
-        const n = this.trackGraph.nodes.find((nd) => nd.id === x.nodeId);
-        return `<tr>
-          <td>${escapeHtml(n?.name ?? x.nodeId)}</td>
-          <td>${x.kind === "scissors" ? "両渡り" : "片渡り"}</td>
-          <td class="num">#${x.turnoutNumber}</td>
-          <td><button type="button" data-del-xo="${escapeHtml(x.id)}" style="min-height:22px;padding:1px 6px">削除</button></td>
-        </tr>`;
-      })
-      .join("");
+    const xoCount =
+      this.trackGraph.edges.filter((e) => e.edgeRole === "crossover").length +
+      this.trackGraph.crossovers.length;
 
     el.innerHTML = `
       <div class="desktop-rec-note">
-        ベジェ制御点の精密調整や新規複々線・渡り線構築はデスクトップ画面での操作を推奨します。
+        精密なベジェ制御点調整・自由配線・信号機設置はデスクトップ画面での操作を推奨します。
       </div>
       <div class="edit-grid">
         <div class="panel-section">
@@ -1533,11 +1718,14 @@ class SujimiaApp {
             <button type="button" id="btn-auto-timetable">ダイヤを自動生成</button>
             <button type="button" id="btn-clear-timetable">ダイヤ初期化</button>
           </div>
+          <div class="info-box" style="margin-bottom:4px">
+            駅 ${groups.filter((g) => g.kind === "station").length} / 車庫 ${groups.filter((g) => g.kind === "depot").length} / 線路 ${this.trackGraph.edges.length}本 / 渡り線 ${xoCount} / 信号 ${signals.length}基
+          </div>
           ${conflictHtml}
         </div>
 
         <div class="panel-section">
-          <h3>区間・3次ベジェ曲線（数値編集）</h3>
+          <h3>区間・3次ベジェ曲線（1単位線路数）</h3>
           <div class="field" style="margin-bottom:5px">
             <label for="sel-edge">編集対象区間</label>
             <select id="sel-edge">${edgeOptions}</select>
@@ -1545,11 +1733,17 @@ class SujimiaApp {
           ${
             selectedEdge
               ? `<div class="field-grid">
-                  <div class="field"><label for="ed-tracks">線路数</label>
-                    <select id="ed-tracks">
-                      <option value="1" ${selectedEdge.tracks === 1 ? "selected" : ""}>単線（1本）</option>
-                      <option value="2" ${selectedEdge.tracks === 2 ? "selected" : ""}>複線（2本）</option>
-                      <option value="4" ${selectedEdge.tracks === 4 ? "selected" : ""}>複々線（4本）</option>
+                  <div class="field"><label for="ed-tracks">線路数 (1〜12)</label>
+                    <input id="ed-tracks" type="number" min="1" max="12" step="1" value="${selectedEdge.tracks}"/>
+                  </div>
+                  <div class="field"><label for="ed-role">役割</label>
+                    <select id="ed-role">
+                      <option value="mainline" ${(selectedEdge.edgeRole ?? "mainline") === "mainline" ? "selected" : ""}>本線/支線</option>
+                      <option value="crossover" ${selectedEdge.edgeRole === "crossover" ? "selected" : ""}>渡り線</option>
+                      <option value="turnout" ${selectedEdge.edgeRole === "turnout" ? "selected" : ""}>分岐器側線</option>
+                      <option value="platform" ${selectedEdge.edgeRole === "platform" ? "selected" : ""}>駅番線</option>
+                      <option value="depot_lead" ${selectedEdge.edgeRole === "depot_lead" ? "selected" : ""}>車庫引込</option>
+                      <option value="stabling" ${selectedEdge.edgeRole === "stabling" ? "selected" : ""}>留置線</option>
                     </select>
                   </div>
                   <div class="field"><label for="ed-control">制御方式</label>
@@ -1557,7 +1751,13 @@ class SujimiaApp {
                       ${(["ATS", "ATC", "CBTC"] as ControlSystem[]).map((c) => `<option value="${c}" ${selectedEdge.controlSystem === c ? "selected" : ""}>${controlLabel(c)}</option>`).join("")}
                     </select>
                   </div>
-                  <div class="field"><label for="ed-grade">勾配 (‰)</label><input id="ed-grade" type="number" value="${selectedEdge.gradePermille}"/></div>
+                  <div class="field"><label for="ed-maxspd">最高速度 (km/h)</label><input id="ed-maxspd" type="number" min="15" max="160" value="${selectedEdge.maxSpeedKmh}"/></div>
+                  <div class="field"><label for="ed-turnout">分岐器番数</label>
+                    <select id="ed-turnout">
+                      <option value="">なし</option>
+                      ${([8, 10, 12, 16] as TurnoutNumber[]).map((n) => `<option value="${n}" ${selectedEdge.turnoutNumber === n ? "selected" : ""}>#${n}</option>`).join("")}
+                    </select>
+                  </div>
                   <div class="field"><label for="ed-slow">臨時徐行 (km/h)</label><input id="ed-slow" type="number" min="15" max="130" value="${selectedEdge.tempSlowLimitKmh ?? ""}"/></div>
                   <div class="field"><label for="ed-p1x">P1.x (m)</label><input id="ed-p1x" type="number" step="50" value="${Math.round(selectedEdge.p1.x)}"/></div>
                   <div class="field"><label for="ed-p1y">P1.y (m)</label><input id="ed-p1y" type="number" step="50" value="${Math.round(selectedEdge.p1.y)}"/></div>
@@ -1578,66 +1778,95 @@ class SujimiaApp {
         </div>
 
         <div class="panel-section">
-          <h3>駅ホーム構成・車庫容量</h3>
+          <h3>駅番線・車庫留置線（1単位変更）</h3>
           <div class="field" style="margin-bottom:5px">
-            <label for="ed-node">対象ノード</label>
-            <select id="ed-node">${nodeOptions}</select>
+            <label for="ed-group">対象駅・車庫</label>
+            <select id="ed-group">${groupOptions}</select>
           </div>
           ${
-            selectedNode?.kind === "station"
+            selectedGroup?.kind === "station"
               ? `<div class="field-grid">
-                   <div class="field"><label for="ed-node-name">駅名</label><input id="ed-node-name" type="text" value="${escapeHtml(selectedNode.name)}"/></div>
-                   <div class="field"><label for="ed-node-layout">ホーム構成</label>
-                     <select id="ed-node-layout">
-                       ${(["1p1t", "2p2t", "1p2t", "2p4t", "3p6t"] as StationLayout[]).map((l) => `<option value="${l}" ${(selectedNode.platformLayout ?? "2p2t") === l ? "selected" : ""}>${stationLayoutLabel(l)}</option>`).join("")}
+                   <div class="field"><label for="ed-group-name">駅名</label><input id="ed-group-name" type="text" value="${escapeHtml(selectedGroup.name)}"/></div>
+                   <div class="field"><label for="ed-group-tracks">番線数 (1〜12)</label><input id="ed-group-tracks" type="number" min="1" max="12" step="1" value="${selectedGroup.trackCount}"/></div>
+                   <div class="field"><label for="ed-group-arr">ホーム配置</label>
+                     <select id="ed-group-arr">
+                       <option value="island" ${(rawGroupMeta?.platformArrangement ?? "island") === "island" ? "selected" : ""}>島式優先</option>
+                       <option value="side" ${rawGroupMeta?.platformArrangement === "side" ? "selected" : ""}>相対式</option>
+                       <option value="none" ${rawGroupMeta?.platformArrangement === "none" ? "selected" : ""}>ホーム無（操車場）</option>
                      </select>
                    </div>
                  </div>
-                 <button type="button" id="btn-apply-node">駅設定を反映</button>`
-              : selectedNode?.kind === "depot"
+                 <div class="btn-row">
+                   <button type="button" id="btn-apply-group" class="primary">番線・ホームを再構成</button>
+                   <button type="button" id="btn-focus-group">拡大表示</button>
+                 </div>`
+              : selectedGroup?.kind === "depot"
                 ? `<div class="field-grid">
-                     <div class="field"><label for="ed-node-name">車庫名</label><input id="ed-node-name" type="text" value="${escapeHtml(selectedNode.name)}"/></div>
-                     <div class="field"><label for="ed-depot-cap">留置編成数</label><input id="ed-depot-cap" type="number" min="1" max="12" value="${selectedNode.stablingCapacity ?? 4}"/></div>
+                     <div class="field"><label for="ed-group-name">車庫名</label><input id="ed-group-name" type="text" value="${escapeHtml(selectedGroup.name)}"/></div>
+                     <div class="field"><label for="ed-group-tracks">留置線数 (1〜16)</label><input id="ed-group-tracks" type="number" min="1" max="16" step="1" value="${selectedGroup.stablingCapacity ?? selectedGroup.trackCount}"/></div>
                    </div>
-                   <button type="button" id="btn-apply-node">車庫設定を反映</button>`
-                : `<div class="info-box">駅または車庫を選択すると構成を編集できます。</div>`
+                   <div class="btn-row">
+                     <button type="button" id="btn-apply-group" class="primary">留置線を再構成</button>
+                     <button type="button" id="btn-focus-group">拡大表示</button>
+                   </div>`
+                : `<div class="info-box">駅または車庫を選択してください。</div>`
           }
         </div>
 
         <div class="panel-section">
-          <h3>渡り線・分岐器</h3>
-          <div class="field-grid">
-            <div class="field"><label for="xo-kind">種別</label>
-              <select id="xo-kind">
-                <option value="single" ${this.buildCrossoverKind === "single" ? "selected" : ""}>片渡り</option>
-                <option value="scissors" ${this.buildCrossoverKind === "scissors" ? "selected" : ""}>両渡り</option>
-              </select>
-            </div>
-            <div class="field"><label for="xo-num">番数</label>
-              <select id="xo-num">
-                <option value="8" ${this.buildTurnoutNumber === 8 ? "selected" : ""}>#8 (35km/h)</option>
-                <option value="10" ${this.buildTurnoutNumber === 10 ? "selected" : ""}>#10 (45km/h)</option>
-                <option value="12" ${this.buildTurnoutNumber === 12 ? "selected" : ""}>#12 (55km/h)</option>
-                <option value="16" ${this.buildTurnoutNumber === 16 ? "selected" : ""}>#16 (70km/h)</option>
-              </select>
-            </div>
-          </div>
-          <div style="max-height:110px;overflow:auto">
-            <table class="ledger-table">
-              <thead><tr><th>駅</th><th>種別</th><th>番数</th><th>操作</th></tr></thead>
-              <tbody>${xoRows || `<tr><td colspan="4">未配置</td></tr>`}</tbody>
-            </table>
-          </div>
+          <h3>信号機（位置・向き・現示・制限速度）</h3>
+          ${
+            signals.length > 0 && selectedSignal
+              ? `<div class="field" style="margin-bottom:5px">
+                   <label for="ed-signal">対象信号機</label>
+                   <select id="ed-signal">${sigOptions}</select>
+                 </div>
+                 <div class="field-grid">
+                   <div class="field"><label for="sig-name">名称</label><input id="sig-name" type="text" value="${escapeHtml(selectedSignal.name)}"/></div>
+                   <div class="field"><label for="sig-t">位置 (0.05〜0.95)</label><input id="sig-t" type="number" min="0.05" max="0.95" step="0.05" value="${selectedSignal.t}"/></div>
+                   <div class="field"><label for="sig-dir">進行方向</label>
+                     <select id="sig-dir">
+                       <option value="forward" ${selectedSignal.direction === "forward" ? "selected" : ""}>順方向（from→to）</option>
+                       <option value="backward" ${selectedSignal.direction === "backward" ? "selected" : ""}>逆方向（to→from）</option>
+                     </select>
+                   </div>
+                   <div class="field"><label for="sig-preset">現示体系</label>
+                     <select id="sig-preset">
+                       <option value="3-aspect" ${selectedSignal.aspectConfig.preset === "3-aspect" ? "selected" : ""}>3現示（進・注・停）</option>
+                       <option value="4-aspect" ${selectedSignal.aspectConfig.preset === "4-aspect" ? "selected" : ""}>4現示（+減速）</option>
+                       <option value="5-aspect" ${selectedSignal.aspectConfig.preset === "5-aspect" ? "selected" : ""}>5現示（+警戒）</option>
+                       <option value="custom" ${selectedSignal.aspectConfig.preset === "custom" ? "selected" : ""}>カスタム</option>
+                     </select>
+                   </div>
+                 </div>
+                 <div class="signal-aspect-grid">
+                   ${(["YY", "Y", "YG"] as SignalAspectCode[]).map((code) => `
+                     <label class="signal-aspect-row">
+                       <span><input type="checkbox" id="sig-en-${code}" ${selectedSignal.aspectConfig.enabledAspects.includes(code) ? "checked" : ""}/> ${signalAspectLabel(code)}(${code})</span>
+                       <input type="number" id="sig-spd-${code}" min="10" max="130" step="5" value="${selectedSignal.aspectConfig.speedLimitsKmh[code] ?? 45}" aria-label="${signalAspectLabel(code)}制限速度"/>
+                     </label>
+                   `).join("")}
+                   <label class="signal-aspect-row">
+                     <span>進行(G)上限</span>
+                     <input type="number" id="sig-spd-G" min="15" max="160" step="5" placeholder="線区" value="${selectedSignal.aspectConfig.speedLimitsKmh.G ?? ""}" aria-label="進行制限速度"/>
+                   </label>
+                 </div>
+                 <div class="btn-row">
+                   <button type="button" id="btn-apply-signal" class="primary">信号設定を反映</button>
+                   <button type="button" id="btn-flip-signal">向き反転</button>
+                   <button type="button" id="btn-del-signal" class="danger">削除</button>
+                 </div>`
+              : `<div class="info-box">信号機が未配置です。上部の「信号設置」ツールで線路をクリックして配置できます。</div>`
+          }
         </div>
       </div>
     `;
 
     el.querySelector("#btn-auto-track")?.addEventListener("click", () => {
       this.trackGraph = autoGenerateTrackNetwork(this.demandMap);
-      this.selectedEdgeId = this.trackGraph.edges[1]?.id ?? this.trackGraph.edges[0]?.id ?? null;
-      this.selectedNodeId = this.trackGraph.nodes.find((n) => n.kind === "station")?.id ?? null;
+      this.selectDefaults();
       this.resetSimulation();
-      this.setBanner("連続需要分布から路線網（単線/複線/複々線・駅・車庫）を自動生成しました。", "ok");
+      this.setBanner("広域マップ上に物理1線トポロジ（複々線・駅・車庫・単線支線・信号）を自動生成しました。", "ok");
     });
     el.querySelector("#btn-auto-timetable")?.addEventListener("click", () => {
       this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph);
@@ -1657,23 +1886,28 @@ class SujimiaApp {
       this.renderCanvas();
       this.renderTrackEditorPane();
     });
-    el.querySelector("#ed-node")?.addEventListener("change", (e) => {
-      this.selectedNodeId = (e.target as HTMLSelectElement).value;
+    el.querySelector("#ed-group")?.addEventListener("change", (e) => {
+      this.selectedStationGroupId = (e.target as HTMLSelectElement).value;
       this.renderCanvas();
       this.renderTrackEditorPane();
     });
-    el.querySelector("#xo-kind")?.addEventListener("change", (e) => {
-      this.buildCrossoverKind = (e.target as HTMLSelectElement).value as CrossoverKind;
+    el.querySelector("#btn-focus-group")?.addEventListener("click", () => {
+      if (selectedGroup) this.canvasRenderer?.focusWorldPoint(selectedGroup.position, 0.34);
     });
-    el.querySelector("#xo-num")?.addEventListener("change", (e) => {
-      this.buildTurnoutNumber = Number((e.target as HTMLSelectElement).value) as TurnoutNumber;
+    el.querySelector("#ed-signal")?.addEventListener("change", (e) => {
+      this.selectedSignalId = (e.target as HTMLSelectElement).value;
+      this.renderCanvas();
+      this.renderTrackEditorPane();
     });
 
     el.querySelector("#btn-apply-edge")?.addEventListener("click", () => {
       if (!selectedEdge) return;
-      const tracks = Number((el.querySelector("#ed-tracks") as HTMLSelectElement).value) as TrackCount;
+      const tracks = Math.max(1, Math.min(12, Math.round(Number((el.querySelector("#ed-tracks") as HTMLInputElement).value) || 1)));
+      const edgeRole = (el.querySelector("#ed-role") as HTMLSelectElement).value as EdgeRole;
       const controlSystem = (el.querySelector("#ed-control") as HTMLSelectElement).value as ControlSystem;
-      const gradePermille = Number((el.querySelector("#ed-grade") as HTMLInputElement).value) || 0;
+      const maxSpeedKmh = Math.max(15, Math.min(160, Number((el.querySelector("#ed-maxspd") as HTMLInputElement).value) || 100));
+      const tOutRaw = (el.querySelector("#ed-turnout") as HTMLSelectElement).value;
+      const turnoutNumber = tOutRaw ? (Number(tOutRaw) as TurnoutNumber) : undefined;
       const slowRaw = (el.querySelector("#ed-slow") as HTMLInputElement).value.trim();
       const tempSlowLimitKmh = slowRaw ? Number(slowRaw) : undefined;
       const p1 = {
@@ -1688,7 +1922,7 @@ class SujimiaApp {
         ...this.trackGraph,
         edges: this.trackGraph.edges.map((e) =>
           e.id === selectedEdge.id
-            ? refreshEdgeGeometry({ ...e, tracks, controlSystem, gradePermille, tempSlowLimitKmh, p1, p2 })
+            ? refreshEdgeGeometry({ ...e, tracks, edgeRole, controlSystem, maxSpeedKmh, turnoutNumber, tempSlowLimitKmh, p1, p2 })
             : e,
         ),
       };
@@ -1706,14 +1940,8 @@ class SujimiaApp {
       const uy = dy / len;
       const nx = -dy / len;
       const ny = dx / len;
-      const p1 = {
-        x: selectedEdge.p0.x + ux * 80 + nx * 120,
-        y: selectedEdge.p0.y + uy * 80 + ny * 120,
-      };
-      const p2 = {
-        x: selectedEdge.p0.x + ux * 400 - nx * 700,
-        y: selectedEdge.p0.y + uy * 400 - ny * 700,
-      };
+      const p1 = { x: selectedEdge.p0.x + ux * 80 + nx * 120, y: selectedEdge.p0.y + uy * 80 + ny * 120 };
+      const p2 = { x: selectedEdge.p0.x + ux * 400 - nx * 700, y: selectedEdge.p0.y + uy * 400 - ny * 700 };
       this.trackGraph = {
         ...this.trackGraph,
         edges: this.trackGraph.edges.map((e) =>
@@ -1731,11 +1959,7 @@ class SujimiaApp {
         ...this.trackGraph,
         edges: this.trackGraph.edges.map((e) =>
           e.id === selectedEdge.id
-            ? refreshEdgeGeometry({
-                ...e,
-                p1: curveCheck.suggestedCorrection!.p1,
-                p2: curveCheck.suggestedCorrection!.p2,
-              })
+            ? refreshEdgeGeometry({ ...e, p1: curveCheck.suggestedCorrection!.p1, p2: curveCheck.suggestedCorrection!.p2 })
             : e,
         ),
       };
@@ -1744,37 +1968,86 @@ class SujimiaApp {
       this.setBanner("曲率補正案を適用しました。", "ok");
     });
 
-    el.querySelector("#btn-apply-node")?.addEventListener("click", () => {
-      if (!selectedNode) return;
-      const name = (el.querySelector("#ed-node-name") as HTMLInputElement)?.value.trim() || selectedNode.name;
-      if (selectedNode.kind === "station") {
-        const layout = (el.querySelector("#ed-node-layout") as HTMLSelectElement).value as StationLayout;
-        const spec = layoutSpec(layout);
-        this.trackGraph = {
-          ...this.trackGraph,
-          nodes: this.trackGraph.nodes.map((n) =>
-            n.id === selectedNode.id
-              ? { ...n, name, platformLayout: layout, platformCount: spec.platforms, tracks: spec.tracks, hasPassingSiding: spec.hasPassingSiding }
-              : n,
-          ),
+    el.querySelector("#btn-apply-group")?.addEventListener("click", () => {
+      if (!selectedGroup) return;
+      const name = (el.querySelector("#ed-group-name") as HTMLInputElement)?.value.trim() || selectedGroup.name;
+      const countVal = Math.max(
+        1,
+        Math.min(
+          selectedGroup.kind === "depot" ? 16 : 12,
+          Math.round(Number((el.querySelector("#ed-group-tracks") as HTMLInputElement).value) || 2),
+        ),
+      );
+      if (selectedGroup.kind === "station") {
+        const arr = (el.querySelector("#ed-group-arr") as HTMLSelectElement).value as "island" | "side" | "none";
+        let g = resizeStationTracks(this.trackGraph, selectedGroup.id, countVal, arr);
+        g = {
+          ...g,
+          stationGroups: g.stationGroups?.map((sg) => (sg.id === selectedGroup.id ? { ...sg, name } : sg)),
+          nodes: g.nodes.map((n) => (n.stationGroupId === selectedGroup.id && n.kind === "station" ? { ...n, name } : n)),
         };
-      } else if (selectedNode.kind === "depot") {
-        const cap = Math.max(1, Math.min(12, Number((el.querySelector("#ed-depot-cap") as HTMLInputElement).value) || 4));
-        this.trackGraph = {
-          ...this.trackGraph,
-          nodes: this.trackGraph.nodes.map((n) =>
-            n.id === selectedNode.id ? { ...n, name, stablingCapacity: cap, tracks: cap } : n,
-          ),
+        this.trackGraph = g;
+      } else {
+        let g = resizeDepotTracks(this.trackGraph, selectedGroup.id, countVal);
+        g = {
+          ...g,
+          stationGroups: g.stationGroups?.map((sg) => (sg.id === selectedGroup.id ? { ...sg, name } : sg)),
+          nodes: g.nodes.map((n) => (n.depotGroupId === selectedGroup.id && n.kind === "depot" ? { ...n, name } : n)),
         };
+        this.trackGraph = g;
       }
       this.resetSimulation();
-      this.setBanner(`「${name}」の設定を更新しました。`, "ok");
+      this.setBanner(`「${name}」を ${countVal}線 に再構成しました。`, "ok");
     });
 
-    el.querySelectorAll<HTMLButtonElement>("[data-del-xo]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this.handleDeleteTarget("crossover", btn.dataset.delXo!);
+    el.querySelector("#btn-apply-signal")?.addEventListener("click", () => {
+      if (!selectedSignal) return;
+      const name = (el.querySelector("#sig-name") as HTMLInputElement).value.trim() || selectedSignal.name;
+      const t = Math.max(0.05, Math.min(0.95, Number((el.querySelector("#sig-t") as HTMLInputElement).value) || 0.5));
+      const direction = (el.querySelector("#sig-dir") as HTMLSelectElement).value as "forward" | "backward";
+      const preset = (el.querySelector("#sig-preset") as HTMLSelectElement).value as SignalAspectPreset;
+      const enabledAspects: SignalAspectCode[] = ["R", "G"];
+      if ((el.querySelector("#sig-en-YY") as HTMLInputElement).checked) enabledAspects.push("YY");
+      if ((el.querySelector("#sig-en-Y") as HTMLInputElement).checked) enabledAspects.push("Y");
+      if ((el.querySelector("#sig-en-YG") as HTMLInputElement).checked) enabledAspects.push("YG");
+      const gRaw = (el.querySelector("#sig-spd-G") as HTMLInputElement).value.trim();
+      const cfg = createSignalAspectConfig(preset, {
+        enabledAspects,
+        speedLimitsKmh: {
+          R: 0,
+          YY: Number((el.querySelector("#sig-spd-YY") as HTMLInputElement).value) || 25,
+          Y: Number((el.querySelector("#sig-spd-Y") as HTMLInputElement).value) || 45,
+          YG: Number((el.querySelector("#sig-spd-YG") as HTMLInputElement).value) || 70,
+          G: gRaw ? Number(gRaw) : null,
+        },
       });
+      this.trackGraph = {
+        ...this.trackGraph,
+        signals: (this.trackGraph.signals ?? []).map((s) =>
+          s.id === selectedSignal.id ? { ...s, name, t, direction, aspectConfig: cfg } : s,
+        ),
+      };
+      this.resetSimulation();
+      this.setBanner(`信号機「${name}」の設定を更新しました（Y=${cfg.speedLimitsKmh.Y}km/h 等）。`, "ok");
+    });
+
+    el.querySelector("#btn-flip-signal")?.addEventListener("click", () => {
+      if (!selectedSignal) return;
+      this.trackGraph = {
+        ...this.trackGraph,
+        signals: (this.trackGraph.signals ?? []).map((s) =>
+          s.id === selectedSignal.id
+            ? { ...s, direction: s.direction === "forward" ? "backward" : "forward" }
+            : s,
+        ),
+      };
+      this.resetSimulation();
+      this.setBanner(`信号機「${selectedSignal.name}」の進行方向を反転しました。`, "ok");
+    });
+
+    el.querySelector("#btn-del-signal")?.addEventListener("click", () => {
+      if (!selectedSignal) return;
+      this.handleDeleteTarget("signal", selectedSignal.id);
     });
   }
 

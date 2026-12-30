@@ -1,3 +1,4 @@
+import { getNodeGroupId, getStationDisplayGroups } from "../../core/topology";
 import type { NetworkConflict, SimulationState, Timetable, TrackGraph } from "../../core/types";
 import { escapeHtml, formatHm, trainClassColor } from "../format";
 
@@ -10,22 +11,20 @@ export interface DiagramRenderParams {
 }
 
 /**
- * 簡潔な OuDia 風 SVG スジ図（横軸: 時刻、縦軸: 駅・車庫キロ程）。
- * 回送（破線）、途中駅始発/終着、山切り、競合ハイライト、実績線を描画する。
+ * 簡潔な OuDia 風 SVG スジ図（横軸: 時刻、縦軸: 駅・車庫グループ キロ程）。
+ * 複数番線駅を 1 行に集約し、回送（破線）、途中駅始発/終着、支線、山切り、競合ハイライト、実績線を描画する。
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
   const { graph, timetable, sim, conflicts, selectedTrainId } = params;
-  const rows = graph.nodes
-    .filter((n) => n.kind === "station" || n.kind === "depot")
-    .sort((a, b) => a.km - b.km);
+  const rows = getStationDisplayGroups(graph);
 
   if (rows.length < 2) {
     return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
   }
 
   const width = 960;
-  const height = 250;
-  const margin = { left: 120, right: 20, top: 22, bottom: 24 };
+  const height = Math.max(250, rows.length * 34 + 54);
+  const margin = { left: 132, right: 20, top: 22, bottom: 24 };
   const plotW = width - margin.left - margin.right;
   const plotH = height - margin.top - margin.bottom;
 
@@ -37,8 +36,12 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   const tx = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
   const ky = (km: number) => margin.top + ((km - minKm) / (maxKm - minKm)) * plotH;
 
-  const kmById = new Map<string, number>();
-  for (const r of rows) kmById.set(r.id, r.km);
+  const kmByGroupId = new Map<string, number>();
+  for (const r of rows) kmByGroupId.set(r.id, r.km);
+  const nodeKm = (nodeId: string): number | undefined => {
+    const gId = getNodeGroupId(graph, nodeId);
+    return kmByGroupId.get(gId);
+  };
 
   const conflictTrainIds = new Set<string>();
   const conflictEdgeIds = new Set<string>();
@@ -72,7 +75,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     }
   }
 
-  // 横罫線（駅・車庫）
+  // 横罫線（駅・車庫グループ）
   for (const r of rows) {
     const y = ky(r.km);
     const isDepot = r.kind === "depot";
@@ -81,8 +84,9 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     parts.push(
       `<line x1="${margin.left}" y1="${y.toFixed(1)}" x2="${width - margin.right}" y2="${y.toFixed(1)}" stroke="${stroke}" stroke-width="${r.hasPassingSiding ? 1.2 : 0.8}" ${dash}/>`,
     );
+    const tag = isDepot ? ` [庫${r.stablingCapacity ?? r.trackCount}]` : ` (${r.trackCount}線)`;
     parts.push(
-      `<text x="${margin.left - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${isDepot ? "#555" : "#1a1a1a"}">${escapeHtml(r.name)}${isDepot ? " [庫]" : ""}</text>`,
+      `<text x="${margin.left - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${isDepot ? "#555" : "#1a1a1a"}">${escapeHtml(r.name)}${escapeHtml(tag)}</text>`,
     );
     parts.push(
       `<text x="6" y="${(y + 3.5).toFixed(1)}" font-size="9" fill="#666" font-family="monospace">${r.km.toFixed(1)}k</text>`,
@@ -106,7 +110,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     const effectiveStops = rt?.effectiveStops ?? train.stops;
     const pts: string[] = [];
     for (const st of effectiveStops) {
-      const km = kmById.get(st.nodeId);
+      const km = nodeKm(st.nodeId);
       if (km === undefined) continue;
       pts.push(`${tx(st.arrivalSec).toFixed(1)},${ky(km).toFixed(1)}`);
       if (!st.pass && st.departureSec > st.arrivalSec) {
@@ -132,7 +136,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     }
 
     if (rt?.shortTurnNodeId) {
-      const stKm = kmById.get(rt.shortTurnNodeId);
+      const stKm = nodeKm(rt.shortTurnNodeId);
       const lastStop = effectiveStops[effectiveStops.length - 1];
       if (stKm !== undefined && lastStop) {
         parts.push(

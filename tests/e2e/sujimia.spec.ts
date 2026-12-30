@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
+test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   test("SEO / JSON-LD（sujimia.riyoddoo.com・alternateNameあり・OGPなし）", async ({ page }) => {
     await page.goto("/");
     await expect(page).toHaveTitle(/スジミア/);
@@ -26,33 +26,47 @@ test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
     expect(webApp?.url).toBe("https://sujimia.riyoddoo.com/");
   });
 
-  test("新規マップ・敷設ツール・駅別発時刻編集・急曲線補正・運行整理完了", async ({ page }) => {
+  test("1単位ステッパー・信号カスタム速度・経由地指定・急曲線補正・運行整理完了", async ({ page }) => {
     await page.goto("/");
 
-    // 敷設ツール切替（DeckEleven方式・単線/複線/複々線）
-    await page.locator('#sel-build-tracks').selectOption("4");
-    await page.getByRole("button", { name: "線路敷設" }).click();
-    await expect(page.locator("#canvas-hint")).toContainText("DeckEleven方式");
+    // 1単位ステッパー（線路3本・駅3番線・車庫5線）
+    await page.locator("#btn-tr-inc").click();
+    await expect(page.locator("#inp-build-tracks")).toHaveValue("3");
+    await page.locator("#btn-st-inc").click();
+    await expect(page.locator("#inp-build-station-tracks")).toHaveValue("3");
+    await page.locator("#btn-dp-inc").click();
+    await expect(page.locator("#inp-build-depot-cap")).toHaveValue("5");
+
+    // 信号設置ツール切替
+    await page.getByRole("button", { name: "信号設置" }).click();
+    await expect(page.locator("#canvas-hint")).toContainText("信号設置");
     await page.getByRole("button", { name: "選択・編集" }).click();
 
-    // 新規ランダム連続マップ生成
+    // 広域新規マップ生成
     await page.locator("#btn-new-map").click();
-    await expect(page.getByTestId("status-banner")).toContainText("新規連続需要マップ");
+    await expect(page.getByTestId("status-banner")).toContainText("25.2×15.75km");
 
-    // 配線・設備タブで急曲線警告→補正適用
+    // 配線・設備タブで急曲線警告→補正適用＋信号カスタム制限速度（55 km/h）
     await page.getByRole("tab", { name: "配線・設備" }).click();
     await page.locator("#btn-test-tight").click();
     await expect(page.locator("#btn-apply-correction")).toBeVisible();
     await page.locator("#btn-apply-correction").click();
     await expect(page.locator("#btn-apply-correction")).toHaveCount(0);
 
-    // 時刻表・運用タブで駅別発時刻を編集できること
+    await page.locator("#sig-spd-Y").fill("55");
+    await page.locator("#btn-apply-signal").click();
+    await expect(page.getByTestId("status-banner")).toContainText("Y=55km/h");
+
+    // 時刻表・運用タブで駅別発時刻編集＆経由地追加
     await page.getByRole("tab", { name: "時刻表・運用" }).click();
     const depInput = page.locator('input[data-field="dep"]').first();
     await expect(depInput).toBeVisible();
     await depInput.fill("07:02:00");
     await depInput.dispatchEvent("change");
     await expect(page.getByTestId("status-banner")).toContainText("時刻・停車設定を更新");
+
+    await page.locator("#btn-add-wp").click();
+    await expect(page.getByTestId("status-banner")).toContainText("経由地");
 
     // 運行再生で時計が進むこと
     const initialClock = await page.locator("#kpi-clock").textContent();
@@ -62,18 +76,12 @@ test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
     });
     await page.locator("#btn-play").click();
 
-    // トラブル発生（非常停止ボタン）-> 安全確認解除 -> 山切り -> 全運休完了
+    // トラブル発生（非常停止ボタン）-> 安全確認解除 -> 全運休完了
     await page.locator("#sel-incident-type").selectOption("EMERGENCY_STOP");
     await page.locator("#btn-trigger-incident").click();
     await expect(page.getByText("【支障】非常停止ボタン（防護無線）")).toBeVisible();
     await page.getByRole("button", { name: "安全確認・抑止解除" }).click();
     await expect(page.getByText("【復旧】非常停止ボタン")).toBeVisible();
-
-    const shortTurnBtn = page.getByRole("button", { name: "山切り" }).first();
-    if ((await shortTurnBtn.count()) > 0) {
-      await shortTurnBtn.click();
-      await expect(page.getByTestId("status-banner")).toContainText("山切り");
-    }
 
     const cancelButtons = page.getByRole("button", { name: "全運休" });
     while ((await cancelButtons.count()) > 0) {
@@ -101,7 +109,6 @@ test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
     await page.locator("#btn-clear-timetable").click();
     await expect(page.getByTestId("phase1-badge")).toContainText("ダイヤ編成中");
 
-    // 破損ファイルは拒否して既存エッジを保持
     await page.locator("#tnet-file-input").setInputFiles({
       name: "broken.tnet",
       mimeType: "application/octet-stream",
@@ -110,7 +117,6 @@ test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
     await expect(page.getByTestId("status-banner")).toContainText("インポート失敗");
     await expect(page.locator("#sel-edge option")).toHaveCount(initialEdgeCount);
 
-    // 正常ファイルを再読込して復元
     await page.locator("#tnet-file-input").setInputFiles({
       name: download.suggestedFilename() || "roundtrip.tnet",
       mimeType: "application/octet-stream",
@@ -119,7 +125,7 @@ test.describe("スジミア（Sujimia）v0.3 E2E 検証", () => {
     await expect(page.getByTestId("status-banner")).toContainText(".tnet 読込完了");
   });
 
-  test("モバイル画面（390x844）で運行整理・時刻表タブが横崩れせず操作できる", async ({ page }) => {
+  test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
     await page.getByRole("button", { name: "運行整理" }).click();

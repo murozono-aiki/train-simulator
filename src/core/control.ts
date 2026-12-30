@@ -4,7 +4,12 @@ import type {
   BlockOccupancy,
   ControlSystem,
   Incident,
+  SignalAspectCode,
+  SignalAspectConfig,
+  SignalAspectPreset,
   TrackEdge,
+  TrackGraph,
+  TrackSignal,
   TrainClass,
   TrainRuntimeState,
   TurnoutNumber,
@@ -14,6 +19,8 @@ export const SERVICE_ACCEL_MPS2 = 0.85;
 export const SERVICE_DECEL_MPS2 = 0.95;
 export const EMERGENCY_DECEL_MPS2 = 1.35;
 export const CBTC_SAFETY_BUFFER_M = 120;
+
+export const SIGNAL_ASPECT_ORDER: SignalAspectCode[] = ["R", "YY", "Y", "YG", "G"];
 
 export function kmhToMps(kmh: number): number {
   return kmh / 3.6;
@@ -52,6 +59,272 @@ export function computeSafeTargetSpeedKmh(
  */
 export function laneKindForTrainClass(tc: TrainClass): "express" | "local" {
   return tc === "express" || tc === "rapid" ? "express" : "local";
+}
+
+/**
+ * 信号機の現示構成プリセットおよびカスタム速度上限を生成する。
+ * R（停止）と G（進行）は常に有効とする。
+ */
+export function createSignalAspectConfig(
+  preset: SignalAspectPreset,
+  overrides?: {
+    enabledAspects?: SignalAspectCode[];
+    speedLimitsKmh?: Partial<Record<SignalAspectCode, number | null>>;
+  },
+): SignalAspectConfig {
+  const baseLimits: Record<SignalAspectCode, number | null> = {
+    R: 0,
+    YY: 25,
+    Y: 45,
+    YG: 70,
+    G: null,
+  };
+  let enabled: SignalAspectCode[];
+  if (preset === "3-aspect") {
+    enabled = ["R", "Y", "G"];
+  } else if (preset === "4-aspect") {
+    enabled = ["R", "Y", "YG", "G"];
+  } else if (preset === "5-aspect") {
+    enabled = ["R", "YY", "Y", "YG", "G"];
+  } else {
+    const raw = overrides?.enabledAspects ?? ["R", "Y", "G"];
+    const set = new Set<SignalAspectCode>(raw);
+    set.add("R");
+    set.add("G");
+    enabled = SIGNAL_ASPECT_ORDER.filter((c) => set.has(c));
+  }
+
+  const speedLimitsKmh: Record<SignalAspectCode, number | null> = {
+    ...baseLimits,
+    ...(overrides?.speedLimitsKmh ?? {}),
+    R: 0,
+  };
+
+  // カスタムの場合は R, G 以外の有効現示を正規化
+  if (overrides?.enabledAspects) {
+    const set = new Set<SignalAspectCode>(overrides.enabledAspects);
+    set.add("R");
+    set.add("G");
+    enabled = SIGNAL_ASPECT_ORDER.filter((c) => set.has(c));
+  }
+
+  return {
+    preset,
+    enabledAspects: enabled,
+    speedLimitsKmh,
+  };
+}
+
+/**
+ * 信号機の設置状況からエッジの許可進行方向を決定する。
+ * - 信号なし: 双方向許可
+ * - forward のみ: forward（from→to）のみ許可
+ * - backward のみ: backward（to→from）のみ許可
+ * - 両方向あり: 双方向許可
+ */
+export function getEdgeAllowedDirections(
+  edge: Pick<TrackEdge, "id">,
+  signals?: TrackSignal[],
+): { forward: boolean; backward: boolean } {
+  if (!signals || signals.length === 0) {
+    return { forward: true, backward: true };
+  }
+  const onEdge = signals.filter((s) => s.edgeId === edge.id);
+  if (onEdge.length === 0) {
+    return { forward: true, backward: true };
+  }
+  const hasFwd = onEdge.some((s) => s.direction === "forward");
+  const hasBwd = onEdge.some((s) => s.direction === "backward");
+  if (hasFwd && !hasBwd) return { forward: true, backward: false };
+  if (hasBwd && !hasFwd) return { forward: false, backward: true };
+  return { forward: true, backward: true };
+}
+
+/**
+ * 空き閉塞数と信号機設定から、現在現示すべき信号コードと制限速度 [km/h] を返す。
+ */
+export function evaluateSignalAspectForClearBlocks(
+  config: SignalAspectConfig,
+  clearBlocks: number,
+  edgeMaxSpeedKmh: number,
+): { aspect: SignalAspectCode; speedLimitKmh: number } {
+  const ordered = SIGNAL_ASPECT_ORDER.filter((c) => config.enabledAspects.includes(c));
+  if (ordered.length === 0) {
+    return { aspect: clearBlocks <= 0 ? "R" : "G", speedLimitKmh: clearBlocks <= 0 ? 0 : edgeMaxSpeedKmh };
+  }
+  const idx = Math.min(Math.max(0, clearBlocks), ordered.length - 1);
+  const aspect = ordered[idx];
+  const configured = config.speedLimitsKmh[aspect];
+  const speedLimitKmh =
+    aspect === "R"
+      ? 0
+      : configured === null || configured === undefined
+        ? edgeMaxSpeedKmh
+        : Math.max(5, Math.min(edgeMaxSpeedKmh, configured));
+  return { aspect, speedLimitKmh };
+}
+
+export interface ComputedSignalAspect {
+  aspect: SignalAspectCode;
+  speedLimitKmh: number;
+  clearBlocks: number;
+}
+
+/**
+ * グラフ上の全配置信号機について、前方閉塞の在線列車・支障事象を走査し現示を算出する。
+ */
+export function computeSignalAspects(
+  graph: TrackGraph,
+  trains: TrainRuntimeState[],
+  incidents: Incident[],
+): Record<string, ComputedSignalAspect> {
+  const signals = graph.signals ?? [];
+  const result: Record<string, ComputedSignalAspect> = {};
+  if (signals.length === 0) return result;
+
+  const emergencyStop = incidents.some((i) => !i.resolved && i.type === "EMERGENCY_STOP");
+
+  for (const sig of signals) {
+    const edge = graph.edges.find((e) => e.id === sig.edgeId);
+    if (!edge) continue;
+
+    if (emergencyStop) {
+      result[sig.id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
+      continue;
+    }
+
+    const edgeBlocked = incidents.some(
+      (i) =>
+        !i.resolved &&
+        i.targetEdgeId === edge.id &&
+        ((i.type === "LINE_SUSPENSION" && (i.slowLimitKmh ?? 0) === 0) ||
+          i.type === "SIGNAL_POINT_FAULT"),
+    );
+    if (edgeBlocked) {
+      const hasSusp = incidents.some(
+        (i) => !i.resolved && i.targetEdgeId === edge.id && i.type === "LINE_SUSPENSION",
+      );
+      if (hasSusp) {
+        result[sig.id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
+        continue;
+      }
+      result[sig.id] = { aspect: "YY", speedLimitKmh: 25, clearBlocks: 1 };
+      continue;
+    }
+
+    // 同一エッジ上の信号より前方（direction側）の占有チェック
+    const isFwd = sig.direction === "forward";
+    const sigDist = sig.t * edge.lengthM;
+    let occupiedImmediate = false;
+    let nextEdgeClearBlocks = 0;
+
+    // 同一エッジ上の次信号までの距離
+    const sameEdgeAheadSigs = signals
+      .filter(
+        (s) =>
+          s.id !== sig.id &&
+          s.edgeId === edge.id &&
+          s.direction === sig.direction &&
+          (isFwd ? s.t > sig.t + 0.01 : s.t < sig.t - 0.01),
+      )
+      .sort((a, b) => (isFwd ? a.t - b.t : b.t - a.t));
+
+    const segEndDist = sameEdgeAheadSigs.length > 0 ? sameEdgeAheadSigs[0].t * edge.lengthM : isFwd ? edge.lengthM : 0;
+
+    for (const tr of trains) {
+      if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned") continue;
+      if (tr.edgeId !== edge.id) continue;
+      const inRange = isFwd
+        ? tr.distanceOnEdgeM >= sigDist - 15 && tr.distanceOnEdgeM <= segEndDist + 15
+        : tr.distanceOnEdgeM <= sigDist + 15 && tr.distanceOnEdgeM >= segEndDist - 15;
+      if (inRange) {
+        occupiedImmediate = true;
+        break;
+      }
+    }
+
+    if (occupiedImmediate) {
+      const ev = evaluateSignalAspectForClearBlocks(sig.aspectConfig, 0, edge.maxSpeedKmh);
+      result[sig.id] = { ...ev, clearBlocks: 0 };
+      continue;
+    }
+
+    // この信号の直後の1閉塞は空き
+    let clearBlocks = 1;
+
+    // 同一エッジ上で次の信号を超えてさらに前方へ（最大4閉塞または3000m）
+    if (sameEdgeAheadSigs.length > 0) {
+      for (let i = 0; i < sameEdgeAheadSigs.length && clearBlocks < 5; i++) {
+        const sA = sameEdgeAheadSigs[i];
+        const sB = sameEdgeAheadSigs[i + 1];
+        const aD = sA.t * edge.lengthM;
+        const bD = sB ? sB.t * edge.lengthM : isFwd ? edge.lengthM : 0;
+        const occ = trains.some(
+          (tr) =>
+            !tr.cancelled &&
+            tr.status !== "scheduled" &&
+            tr.status !== "returned" &&
+            tr.edgeId === edge.id &&
+            (isFwd
+              ? tr.distanceOnEdgeM >= aD - 10 && tr.distanceOnEdgeM <= bD + 10
+              : tr.distanceOnEdgeM <= aD + 10 && tr.distanceOnEdgeM >= bD - 10),
+        );
+        if (occ) break;
+        clearBlocks++;
+      }
+    }
+
+    // 次エッジ方向へ最大3000m探索
+    let walkedM = Math.abs(segEndDist - sigDist);
+    let cursorNodeId = isFwd ? edge.toNodeId : edge.fromNodeId;
+    let prevEdgeId = edge.id;
+    const visitedEdges = new Set<string>([edge.id]);
+
+    while (walkedM < 3000 && clearBlocks < 5 && sameEdgeAheadSigs.length === 0) {
+      const nextEdge = graph.edges.find((e) => {
+        if (visitedEdges.has(e.id) || e.id === prevEdgeId) return false;
+        const allowed = getEdgeAllowedDirections(e, signals);
+        if (e.fromNodeId === cursorNodeId && allowed.forward) return true;
+        if (e.toNodeId === cursorNodeId && allowed.backward) return true;
+        return false;
+      });
+      if (!nextEdge) {
+        // 終端車止め等は最大でも注意現示相当でなく十分な距離があれば進行まで許容しない/安全側
+        clearBlocks = Math.min(clearBlocks, 3);
+        break;
+      }
+      visitedEdges.add(nextEdge.id);
+      const nextBlocked = incidents.some(
+        (i) =>
+          !i.resolved &&
+          i.targetEdgeId === nextEdge.id &&
+          i.type === "LINE_SUSPENSION" &&
+          (i.slowLimitKmh ?? 0) === 0,
+      );
+      if (nextBlocked) break;
+
+      const occ = trains.some(
+        (tr) =>
+          !tr.cancelled &&
+          tr.status !== "scheduled" &&
+          tr.status !== "returned" &&
+          tr.edgeId === nextEdge.id,
+      );
+      if (occ) break;
+      clearBlocks++;
+      nextEdgeClearBlocks++;
+      walkedM += nextEdge.lengthM;
+      const goFwd = nextEdge.fromNodeId === cursorNodeId;
+      cursorNodeId = goFwd ? nextEdge.toNodeId : nextEdge.fromNodeId;
+      prevEdgeId = nextEdge.id;
+    }
+
+    void nextEdgeClearBlocks;
+    const ev = evaluateSignalAspectForClearBlocks(sig.aspectConfig, clearBlocks, edge.maxSpeedKmh);
+    result[sig.id] = { ...ev, clearBlocks };
+  }
+
+  return result;
 }
 
 /**
@@ -120,10 +393,14 @@ export function computeEffectiveSpeedLimitKmh(
   const { edge, radiusM } = input;
   const edgeMaxKmh = edge.maxSpeedKmh;
   const curveLimit = curveSpeedLimitKmh(radiusM, edgeMaxKmh);
-  const turnoutLimit =
-    input.usingDivergingTurnout && input.turnoutNumber
-      ? turnoutSpeedLimitKmh(input.turnoutNumber)
-      : edgeMaxKmh;
+  const turnoutNum =
+    input.turnoutNumber ??
+    (edge.edgeRole === "turnout" || edge.edgeRole === "crossover" ? edge.turnoutNumber : undefined);
+  const isTurnout =
+    Boolean(input.usingDivergingTurnout && input.turnoutNumber) ||
+    edge.edgeRole === "turnout" ||
+    edge.edgeRole === "crossover";
+  const turnoutLimit = isTurnout && turnoutNum ? turnoutSpeedLimitKmh(turnoutNum) : edgeMaxKmh;
 
   let gradeOrStationLimit = edgeMaxKmh;
   if (Math.abs(edge.gradePermille) >= 25) {
@@ -150,7 +427,7 @@ export function computeEffectiveSpeedLimitKmh(
   const candidates: Array<{ value: number; reason: string }> = [
     { value: edgeMaxKmh, reason: "線区最高速度" },
     { value: curveLimit, reason: `曲線制限 R=${Math.round(radiusM)}m` },
-    { value: turnoutLimit, reason: `分岐器制限 #${input.turnoutNumber ?? 10}` },
+    { value: turnoutLimit, reason: `分岐器制限 #${turnoutNum ?? 10}` },
     { value: gradeOrStationLimit, reason: Math.abs(edge.gradePermille) >= 15 ? "勾配抑速" : "駅通過制限" },
     { value: tempSlowLimit, reason: tempSlowLimit === 0 ? "抑止・区間不通" : "臨時徐行" },
     { value: signalLimit, reason: `${edge.controlSystem} 信号現示` },
@@ -178,28 +455,28 @@ export function computeEffectiveSpeedLimitKmh(
 }
 
 function blockDirsForEdge(edge: TrackEdge): Array<BlockOccupancy["direction"]> {
-  if (edge.tracks === 4) {
+  if (edge.tracks >= 4) {
     return ["express-outbound", "express-inbound", "local-outbound", "local-inbound"];
   }
-  if (edge.tracks === 2) {
+  if (edge.tracks >= 2) {
     return ["outbound", "inbound"];
   }
   return ["both"];
 }
 
 function trainLaneDirection(edge: TrackEdge, train: TrainRuntimeState): BlockOccupancy["direction"] {
-  if (edge.tracks === 4) {
+  if (edge.tracks >= 4) {
     const lane = laneKindForTrainClass(train.trainClass);
     return `${lane}-${train.direction}` as BlockOccupancy["direction"];
   }
-  if (edge.tracks === 2) {
+  if (edge.tracks >= 2) {
     return train.direction;
   }
   return "both";
 }
 
 /**
- * 閉塞区間の占有状態を全列車位置から再計算する（単線・複線・複々線対応）。
+ * 閉塞区間の占有状態を全列車位置から再計算する（任意の tracks >= 1 対応）。
  */
 export function buildBlockOccupancies(
   edges: TrackEdge[],
@@ -284,16 +561,20 @@ export interface AuthorityEvaluation {
   distanceToObstacleM: number;
   clearBlocksAhead: number;
   blockedByIncident: boolean;
+  activeSignalAspect?: SignalAspectCode;
 }
 
 /**
- * 対象列車の前方閉塞・先行列車・有効インシデントを総合し、安全運転許容速度を返す。
+ * 対象列車の前方閉塞・先行列車・配置済み信号機・有効インシデントを総合し、安全運転許容速度を返す。
  */
 export function evaluateControlAuthority(
   train: TrainRuntimeState,
   allTrains: TrainRuntimeState[],
   edge: TrackEdge,
   incidents: Incident[],
+  graph?: TrackGraph,
+  signalAspects?: Record<string, ComputedSignalAspect>,
+  upcomingEdgeId?: string,
 ): AuthorityEvaluation {
   let incidentSlowKmh: number | undefined;
   let blockedByIncident = false;
@@ -316,6 +597,7 @@ export function evaluateControlAuthority(
 
   const blockLenM = edge.lengthM / Math.max(1, edge.blockCount);
   const myLane = trainLaneDirection(edge, train);
+  const movingForwardOnEdge = !train.edgeReversed;
   let nearestAheadM = Number.POSITIVE_INFINITY;
 
   for (const other of allTrains) {
@@ -323,18 +605,38 @@ export function evaluateControlAuthority(
     if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
     if (other.edgeId !== edge.id) continue;
 
-    // 複線・複々線では同一線路（方向＋急行/緩行レーン）のみ障害物とする
     if (edge.tracks >= 2 && trainLaneDirection(edge, other) !== myLane) continue;
 
-    const delta =
-      train.direction === "outbound"
-        ? other.distanceOnEdgeM - train.distanceOnEdgeM
-        : train.distanceOnEdgeM - other.distanceOnEdgeM;
+    const delta = movingForwardOnEdge
+      ? other.distanceOnEdgeM - train.distanceOnEdgeM
+      : train.distanceOnEdgeM - other.distanceOnEdgeM;
 
     if (delta > 0 && delta < nearestAheadM) {
       nearestAheadM = delta;
-    } else if (edge.tracks === 1 && other.direction !== train.direction && Math.abs(delta) < 150) {
+    } else if (edge.tracks === 1 && other.edgeReversed !== train.edgeReversed && Math.abs(delta) < 150) {
       nearestAheadM = 0;
+    }
+  }
+
+  // 複数エッジ走行時: 次エッジの先行列車も考慮
+  if (upcomingEdgeId && graph && !Number.isFinite(nearestAheadM)) {
+    const nextEdge = graph.edges.find((e) => e.id === upcomingEdgeId);
+    if (nextEdge && nextEdge.tracks === 1) {
+      const remHere = movingForwardOnEdge
+        ? Math.max(0, edge.lengthM - train.distanceOnEdgeM)
+        : train.distanceOnEdgeM;
+      for (const other of allTrains) {
+        if (other.trainId === train.trainId) continue;
+        if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+        if (other.edgeId !== nextEdge.id) continue;
+        // 同じエッジ終端を共有している方向なら前方列車として距離換算
+        const distOnNext =
+          other.edgeReversed ? nextEdge.lengthM - other.distanceOnEdgeM : other.distanceOnEdgeM;
+        const totalDist = remHere + distOnNext;
+        if (totalDist < nearestAheadM) {
+          nearestAheadM = totalDist;
+        }
+      }
     }
   }
 
@@ -342,12 +644,59 @@ export function evaluateControlAuthority(
     ? Math.max(0, Math.floor(nearestAheadM / blockLenM))
     : edge.blockCount + 2;
 
-  const signalLimitKmh = signalAspectSpeedKmh(
+  let signalLimitKmh = signalAspectSpeedKmh(
     edge.controlSystem,
     clearBlocksAhead,
     Number.isFinite(nearestAheadM) ? nearestAheadM : edge.lengthM,
     edge.maxSpeedKmh,
   );
+  let activeSignalAspect: SignalAspectCode | undefined;
+
+  // 配置済み信号機がある場合は、直前通過信号の制限速度と直近前方信号の赤停止を反映
+  if (graph?.signals && graph.signals.length > 0 && signalAspects) {
+    const matchDir: "forward" | "backward" = movingForwardOnEdge ? "forward" : "backward";
+    const edgeSignals = graph.signals.filter(
+      (s) => s.edgeId === edge.id && s.direction === matchDir,
+    );
+    const curT = edge.lengthM > 0 ? train.distanceOnEdgeM / edge.lengthM : 0;
+
+    // 直前に通過した信号（その制限速度の下で走行中）
+    const passed = edgeSignals
+      .filter((s) => (movingForwardOnEdge ? s.t <= curT + 0.005 : s.t >= curT - 0.005))
+      .sort((a, b) => (movingForwardOnEdge ? b.t - a.t : a.t - b.t))[0];
+    if (passed && signalAspects[passed.id]) {
+      const pa = signalAspects[passed.id];
+      if (pa.aspect !== "R") {
+        signalLimitKmh = Math.min(signalLimitKmh, pa.speedLimitKmh);
+        activeSignalAspect = pa.aspect;
+      }
+    }
+
+    // 直近前方の信号（停止現示 R なら信号位置手前で停止、制限現示なら減速アプローチ）
+    const ahead = edgeSignals
+      .filter((s) => (movingForwardOnEdge ? s.t > curT + 0.005 : s.t < curT - 0.005))
+      .sort((a, b) => (movingForwardOnEdge ? a.t - b.t : b.t - a.t))[0];
+    if (ahead && signalAspects[ahead.id]) {
+      const aa = signalAspects[ahead.id];
+      const distToSigM = Math.abs(ahead.t - curT) * edge.lengthM;
+      if (aa.aspect === "R") {
+        const stopCap = computeSafeTargetSpeedKmh(distToSigM, SERVICE_DECEL_MPS2);
+        if (stopCap < signalLimitKmh) {
+          signalLimitKmh = stopCap;
+          activeSignalAspect = "R";
+        }
+      } else if (distToSigM < 800 && aa.speedLimitKmh < edge.maxSpeedKmh) {
+        const decelCap = Math.max(
+          aa.speedLimitKmh,
+          computeSafeTargetSpeedKmh(distToSigM + computeBrakingDistanceM(aa.speedLimitKmh), SERVICE_DECEL_MPS2),
+        );
+        if (decelCap < signalLimitKmh) {
+          signalLimitKmh = decelCap;
+          activeSignalAspect = aa.aspect;
+        }
+      }
+    }
+  }
 
   return {
     signalLimitKmh,
@@ -355,5 +704,6 @@ export function evaluateControlAuthority(
     distanceToObstacleM: nearestAheadM,
     clearBlocksAhead,
     blockedByIncident,
+    activeSignalAspect,
   };
 }

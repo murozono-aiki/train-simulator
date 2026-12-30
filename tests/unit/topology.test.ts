@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { evaluateCubic } from "../../src/core/bezier";
+import { createSignalAspectConfig } from "../../src/core/control";
 import {
+  buildDepotTopology,
+  buildParallelTrackBundle,
+  buildStationTopology,
+  computeRoutePath,
+  computeRoutePathWithWaypoints,
   detectNetworkConflicts,
+  detectRouteAmbiguity,
+  resizeDepotTracks,
+  resizeStationTracks,
   splitEdgeAtPoint,
   turnoutSpeedLimitKmh,
   verifyCrossoverRoute,
 } from "../../src/core/topology";
 import type { Crossover, Timetable, TrackGraph } from "../../src/core/types";
 
-describe("渡り線・分岐器・トポロジ競合検出・De Casteljau 分割", () => {
+describe("渡り線・物理1線トポロジ・1単位増減・信号方向・経由地経路", () => {
   it("分岐器番数に応じた制限速度を返す", () => {
     expect(turnoutSpeedLimitKmh(8)).toBe(35);
     expect(turnoutSpeedLimitKmh(10)).toBe(45);
@@ -40,6 +49,115 @@ describe("渡り線・分岐器・トポロジ競合検出・De Casteljau 分割
     const faulted: Crossover = { ...scissors, faulted: true };
     expect(verifyCrossoverRoute(faulted, "up-to-down", [], false).allowed).toBe(false);
     expect(verifyCrossoverRoute(faulted, "up-to-down", [], true).speedLimitKmh).toBe(25);
+  });
+
+  it("1単位の並設線路(3本/5本)・駅番線(3番線/5番線)・車庫線(5線)を構築・リサイズでき、隣接線接続で渡り線になる", () => {
+    let graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const st = buildStationTopology(graph, {
+      id: "st-a",
+      name: "中央駅",
+      position: { x: 0, y: 0 },
+      trackCount: 3,
+      arrangement: "island",
+    });
+    graph = st.graph;
+    expect(st.centerNodes).toHaveLength(3);
+    expect(graph.stationGroups?.[0].trackCount).toBe(3);
+
+    graph = resizeStationTracks(graph, "st-a", 5, "island");
+    expect(graph.stationGroups?.find((g) => g.id === "st-a")?.trackCount).toBe(5);
+    expect(graph.nodes.filter((n) => n.stationGroupId === "st-a" && n.kind === "station")).toHaveLength(5);
+
+    const dp = buildDepotTopology(graph, {
+      id: "dp-1",
+      name: "西基地",
+      entryPosition: { x: 0, y: 1200 },
+      stablingCapacity: 5,
+    });
+    graph = dp.graph;
+    expect(dp.stablingNodes).toHaveLength(5);
+    graph = resizeDepotTracks(graph, "dp-1", 6);
+    expect(graph.stationGroups?.find((g) => g.id === "dp-1")?.stablingCapacity).toBe(6);
+
+    // 並設線路3本
+    const bundle = buildParallelTrackBundle(graph, {
+      idPrefix: "e-tri",
+      startPoint: { x: 1000, y: 0 },
+      startTangent: { x: 1, y: 0 },
+      endPoint: { x: 3000, y: 0 },
+      count: 3,
+    });
+    graph = bundle.graph;
+    expect(bundle.createdEdgeIds).toHaveLength(3);
+
+    // 隣接する既存2線路を1本で鋭角・短距離接続 → 自動渡り線
+    const e1 = graph.edges.find((e) => e.id === bundle.createdEdgeIds[0])!;
+    const e2 = graph.edges.find((e) => e.id === bundle.createdEdgeIds[1])!;
+    const xo = buildParallelTrackBundle(graph, {
+      idPrefix: "e-xo-auto",
+      startPoint: e1.p0,
+      startTangent: { x: 1, y: 0 },
+      endPoint: { x: e2.p0.x + 420, y: e2.p0.y },
+      endTangent: { x: 1, y: 0 },
+      count: 1,
+      startNodeId: e1.fromNodeId,
+      startIsExistingTrack: true,
+      endIsExistingTrack: true,
+    });
+    expect(xo.isAutoCrossover).toBe(true);
+    expect(xo.graph.edges.find((e) => e.id === "e-xo-auto")?.edgeRole).toBe("crossover");
+    expect(xo.graph.crossovers.some((c) => c.edgeId === "e-xo-auto")).toBe(true);
+  });
+
+  it("信号の進行方向で逆走を防止し、環状線・支線の複数経路を経由地で一意化できる", () => {
+    // A -> B (上回り/下回り2経路) + 環状線 A->B->C->A
+    const graph: TrackGraph = {
+      nodes: [
+        { id: "A", name: "駅A", kind: "station", position: { x: 0, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "B", name: "駅B", kind: "station", position: { x: 1000, y: -500 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1 },
+        { id: "C", name: "駅C", kind: "station", position: { x: 1000, y: 500 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1 },
+        { id: "D", name: "駅D", kind: "station", position: { x: 2000, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e-ab", fromNodeId: "A", toNodeId: "B", p0: { x: 0, y: 0 }, p1: { x: 300, y: -300 }, p2: { x: 700, y: -500 }, p3: { x: 1000, y: -500 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 600, lengthM: 1200, blockCount: 2, edgeRole: "mainline" },
+        { id: "e-bd", fromNodeId: "B", toNodeId: "D", p0: { x: 1000, y: -500 }, p1: { x: 1300, y: -500 }, p2: { x: 1700, y: -300 }, p3: { x: 2000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 600, lengthM: 1200, blockCount: 2, edgeRole: "mainline" },
+        { id: "e-ac", fromNodeId: "A", toNodeId: "C", p0: { x: 0, y: 0 }, p1: { x: 300, y: 300 }, p2: { x: 700, y: 500 }, p3: { x: 1000, y: 500 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 600, lengthM: 1250, blockCount: 2, edgeRole: "mainline" },
+        { id: "e-cd", fromNodeId: "C", toNodeId: "D", p0: { x: 1000, y: 500 }, p1: { x: 1300, y: 500 }, p2: { x: 1700, y: 300 }, p3: { x: 2000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 600, lengthM: 1250, blockCount: 2, edgeRole: "mainline" },
+      ],
+      crossovers: [],
+      signals: [
+        // 上ルートは A->B->D のみ一方通行許可
+        { id: "sig-ab", name: "S-AB", edgeId: "e-ab", t: 0.3, direction: "forward", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "sig-bd", name: "S-BD", edgeId: "e-bd", t: 0.3, direction: "forward", aspectConfig: createSignalAspectConfig("3-aspect") },
+        // 下ルートは逆向き D->C->A のみ許可しないテスト用にまず双方向のまま複数経路を検出
+      ],
+    };
+
+    // 上ルートは逆走不可（B->A は e-ab を逆走せず、e-bd->D->C->A 迂回か null になる）
+    const bToA = computeRoutePath(graph, "B", "A");
+    expect(bToA?.some((s) => s.edge.id === "e-ab") ?? false).toBe(false);
+    // 単線エッジ e-ab 単体に forward 信号がある場合、e-ab だけ通る逆方向経路は存在しない
+    const singleDirGraph: TrackGraph = {
+      ...graph,
+      edges: [graph.edges[0]],
+      signals: [graph.signals![0]],
+    };
+    expect(computeRoutePath(singleDirGraph, "B", "A")).toBeNull();
+    // A->D は上下2経路あり曖昧判定
+    const amb = detectRouteAmbiguity(graph, "A", "D", []);
+    expect(amb.ambiguous).toBe(true);
+
+    // 経由地 C を指定すると下ルート (e-ac, e-cd) を通る
+    const viaC = computeRoutePathWithWaypoints(graph, "A", "D", [
+      { id: "w1", kind: "station", refId: "C", label: "駅C" },
+    ]);
+    expect(viaC?.map((s) => s.edge.id)).toEqual(["e-ac", "e-cd"]);
+
+    // 信号 sig-ab を経由地指定すると上ルート (e-ab, e-bd) を通る
+    const viaSig = computeRoutePathWithWaypoints(graph, "A", "D", [
+      { id: "w2", kind: "signal", refId: "sig-ab", label: "S-AB" },
+    ]);
+    expect(viaSig?.map((s) => s.edge.id)).toEqual(["e-ab", "e-bd"]);
   });
 
   it("単線行き違い不能・番線競合・車庫留置容量超過を検出する", () => {

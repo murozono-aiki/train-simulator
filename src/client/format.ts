@@ -1,6 +1,8 @@
 import type {
   ControlSystem,
   IncidentType,
+  RouteWaypointKind,
+  SignalAspectCode,
   StationLayout,
   TrackCount,
   TrainClass,
@@ -88,13 +90,67 @@ export function trainClassColor(tc: TrainClass): string {
 }
 
 export function trackCountLabel(tracks: TrackCount): string {
-  switch (tracks) {
-    case 1:
-      return "単線";
-    case 2:
-      return "複線";
-    case 4:
-      return "複々線";
+  if (tracks === 1) return "単線";
+  if (tracks === 2) return "複線";
+  if (tracks === 4) return "複々線";
+  return `${tracks}線`;
+}
+
+export function signalAspectLabel(code: SignalAspectCode): string {
+  switch (code) {
+    case "R":
+      return "停止";
+    case "YY":
+      return "警戒";
+    case "Y":
+      return "注意";
+    case "YG":
+      return "減速";
+    case "G":
+      return "進行";
+  }
+}
+
+export function signalAspectShortLabel(code: SignalAspectCode): string {
+  switch (code) {
+    case "R":
+      return "停";
+    case "YY":
+      return "警";
+    case "Y":
+      return "注";
+    case "YG":
+      return "減";
+    case "G":
+      return "進";
+  }
+}
+
+export function signalAspectColor(code: SignalAspectCode): string {
+  switch (code) {
+    case "R":
+      return "#dc2626";
+    case "YY":
+      return "#ea580c";
+    case "Y":
+      return "#d97706";
+    case "YG":
+      return "#65a30d";
+    case "G":
+      return "#16a34a";
+  }
+}
+
+export function waypointKindLabel(kind: RouteWaypointKind): string {
+  switch (kind) {
+    case "station":
+      return "駅";
+    case "signal":
+      return "信号";
+    case "node":
+      return "地点";
+    case "edge":
+      return "線路";
   }
 }
 

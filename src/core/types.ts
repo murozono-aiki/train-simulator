@@ -63,9 +63,60 @@ export interface DemandMap {
 export type ControlSystem = "ATS" | "ATC" | "CBTC";
 export type TurnoutNumber = 8 | 10 | 12 | 16;
 export type CrossoverKind = "single" | "scissors";
-export type TrackNodeKind = "station" | "junction" | "depot" | "crossover";
-export type TrackCount = 1 | 2 | 4;
+export type TrackNodeKind = "station" | "junction" | "depot" | "crossover" | "bumper";
+export type TrackCount = number;
 export type StationLayout = "1p1t" | "2p2t" | "1p2t" | "2p4t" | "3p6t";
+export type EdgeRole = "mainline" | "platform" | "turnout" | "crossover" | "depot_lead" | "stabling";
+export type SignalAspectCode = "R" | "YY" | "Y" | "YG" | "G";
+export type SignalAspectPreset = "3-aspect" | "4-aspect" | "5-aspect" | "custom";
+
+export interface SignalAspectConfig {
+  preset: SignalAspectPreset;
+  enabledAspects: SignalAspectCode[];
+  /** 現示ごとの制限速度 [km/h]。null は線区最高速度まで許容、0 は停止（R） */
+  speedLimitsKmh: Record<SignalAspectCode, number | null>;
+}
+
+export interface TrackSignal {
+  id: string;
+  name: string;
+  edgeId: string;
+  t: number;
+  direction: "forward" | "backward";
+  aspectConfig: SignalAspectConfig;
+  kind?: "block" | "home" | "starter";
+}
+
+export interface PlatformDeck {
+  id: string;
+  stationGroupId: string;
+  servedPlatforms: number[];
+  start: Point2D;
+  end: Point2D;
+  widthM: number;
+}
+
+export interface StationGroup {
+  id: string;
+  name: string;
+  kind: "station" | "depot";
+  position: Point2D;
+  orientationRad: number;
+  km: number;
+  trackCount: number;
+  stablingCapacity?: number;
+  platformArrangement?: "island" | "side" | "none";
+}
+
+export type RouteWaypointKind = "station" | "signal" | "node" | "edge";
+
+export interface RouteWaypoint {
+  id: string;
+  kind: RouteWaypointKind;
+  refId: string;
+  edgeT?: number;
+  label: string;
+}
 
 export interface TrackNode {
   id: string;
@@ -81,6 +132,14 @@ export interface TrackNode {
   orientationRad?: number;
   /** 車庫の最大留置編成数 */
   stablingCapacity?: number;
+  /** 物理1線トポロジでの所属駅グループID */
+  stationGroupId?: string;
+  /** 物理1線トポロジでの所属車庫グループID */
+  depotGroupId?: string;
+  /** 番線番号（1始まり） */
+  platformNumber?: number;
+  /** 車庫留置スロット番号（1始まり） */
+  stablingSlot?: number;
 }
 
 export interface TrackEdge {
@@ -99,6 +158,12 @@ export interface TrackEdge {
   lengthM: number;
   blockCount: number;
   tempSlowLimitKmh?: number;
+  edgeRole?: EdgeRole;
+  stationGroupId?: string;
+  platformNumber?: number;
+  depotGroupId?: string;
+  stablingSlot?: number;
+  turnoutNumber?: TurnoutNumber;
 }
 
 export interface Crossover {
@@ -117,6 +182,9 @@ export interface TrackGraph {
   nodes: TrackNode[];
   edges: TrackEdge[];
   crossovers: Crossover[];
+  signals?: TrackSignal[];
+  stationGroups?: StationGroup[];
+  platforms?: PlatformDeck[];
 }
 
 export type TrainClass = "local" | "rapid" | "express" | "deadhead";
@@ -129,6 +197,7 @@ export interface TrainStop {
   platform: number;
   overtakeWait?: boolean;
   turnback?: boolean;
+  viaWaypoints?: RouteWaypoint[];
 }
 
 export interface TrainSchedule {
@@ -146,6 +215,8 @@ export interface TrainSchedule {
   /** 回送列車フラグ（需要輸送のカウント対象外） */
   isDeadhead?: boolean;
   stops: TrainStop[];
+  /** 支線・環状線等の経路を一意に定めるための経由地リスト */
+  waypoints?: RouteWaypoint[];
   /** ダイヤ作成時に明示する予備編成 */
   isSpare?: boolean;
 }
@@ -243,6 +314,14 @@ export interface TrainRuntimeState {
   position: Point2D;
   headingRad: number;
   passengers: number;
+  /** 複数エッジにまたがる区間ごとの解決済み経路 */
+  legPaths?: Array<Array<{ edgeId: string; reversed: boolean; fromNodeId: string; toNodeId: string }>>;
+  /** 現在区間経路内のエッジインデックス */
+  currentLegStepIndex?: number;
+  /** 後続車両の跨ぎ描画用に直近通過エッジ履歴を保持（先頭が直前） */
+  traveledEdges?: Array<{ edgeId: string; reversed: boolean; lengthM: number }>;
+  /** 現在の制御対象信号現示 */
+  activeSignalAspect?: SignalAspectCode;
 }
 
 export interface DepotRuntimeState {
@@ -276,7 +355,9 @@ export interface NetworkConflict {
     | "platform_conflict"
     | "circular_deadlock"
     | "curve_radius"
-    | "depot_capacity";
+    | "depot_capacity"
+    | "route_unreachable"
+    | "route_ambiguous";
   message: string;
   nodeIds: string[];
   edgeIds: string[];
@@ -329,6 +410,7 @@ export interface SimulationState {
   trains: TrainRuntimeState[];
   depots: DepotRuntimeState[];
   blocks: BlockOccupancy[];
+  signalAspects?: Record<string, { aspect: SignalAspectCode; speedLimitKmh: number; clearBlocks: number }>;
   incidents: Incident[];
   kpi: SimulationKpi;
   phase2Complete: boolean;

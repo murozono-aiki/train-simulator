@@ -585,6 +585,90 @@ export function snapConnectionToExistingEdge(
 }
 
 /**
+ * 3次ベジェ曲線を法線方向 offsetM [m] だけ平行移動した近似3次ベジェ制御点を返す。
+ * t = 0, 1/3, 2/3, 1 の4点を通る厳密3次補間公式を使用し、急曲線でも平行間隔を維持する。
+ */
+export function offsetCubicBezier(
+  p0: Point2D,
+  p1: Point2D,
+  p2: Point2D,
+  p3: Point2D,
+  offsetM: number,
+): { p0: Point2D; p1: Point2D; p2: Point2D; p3: Point2D } {
+  if (Math.abs(offsetM) < 1e-6) {
+    return { p0: { ...p0 }, p1: { ...p1 }, p2: { ...p2 }, p3: { ...p3 } };
+  }
+  const sampleOffset = (t: number): Point2D => {
+    const pt = evaluateCubic(p0, p1, p2, p3, t);
+    const tan = vecNormalize(derivativeCubic(p0, p1, p2, p3, t));
+    // 進行方向左法線 (-tan.y, tan.x)
+    return { x: pt.x - tan.y * offsetM, y: pt.y + tan.x * offsetM };
+  };
+  const q0 = sampleOffset(0);
+  const q1 = sampleOffset(1 / 3);
+  const q2 = sampleOffset(2 / 3);
+  const q3 = sampleOffset(1);
+  return {
+    p0: q0,
+    p1: {
+      x: (-5 * q0.x + 18 * q1.x - 9 * q2.x + 2 * q3.x) / 6,
+      y: (-5 * q0.y + 18 * q1.y - 9 * q2.y + 2 * q3.y) / 6,
+    },
+    p2: {
+      x: (2 * q0.x - 9 * q1.x + 18 * q2.x - 5 * q3.x) / 6,
+      y: (2 * q0.y - 9 * q1.y + 18 * q2.y - 5 * q3.y) / 6,
+    },
+    p3: q3,
+  };
+}
+
+/**
+ * 2つの線分 a-b と c-d の交差点を返す（交差しなければ null）。
+ */
+export function segmentIntersection2D(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  d: Point2D,
+): Point2D | null {
+  const r = { x: b.x - a.x, y: b.y - a.y };
+  const s = { x: d.x - c.x, y: d.y - c.y };
+  const denom = r.x * s.y - r.y * s.x;
+  if (Math.abs(denom) < 1e-6) return null;
+  const qp = { x: c.x - a.x, y: c.y - a.y };
+  const t = (qp.x * s.y - qp.y * s.x) / denom;
+  const u = (qp.x * r.y - qp.y * r.x) / denom;
+  if (t > 0.05 && t < 0.95 && u > 0.05 && u < 0.95) {
+    return { x: a.x + r.x * t, y: a.y + r.y * t };
+  }
+  return null;
+}
+
+/**
+ * 2つの3次ベジェエッジが途中で交差する点（両渡りシーサスクロッシング等）を返す。
+ */
+export function findCrossingPoint(
+  edgeA: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
+  edgeB: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
+): Point2D | null {
+  const steps = 12;
+  const ptsA: Point2D[] = [];
+  const ptsB: Point2D[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    ptsA.push(evaluateCubic(edgeA.p0, edgeA.p1, edgeA.p2, edgeA.p3, t));
+    ptsB.push(evaluateCubic(edgeB.p0, edgeB.p1, edgeB.p2, edgeB.p3, t));
+  }
+  for (let i = 0; i < steps; i++) {
+    for (let j = 0; j < steps; j++) {
+      const hit = segmentIntersection2D(ptsA[i], ptsA[i + 1], ptsB[j], ptsB[j + 1]);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
  * 曲率半径 R に基づくヒートマップカラー（クラシック・視認性重視）を返す。
  */
 export function curvatureColor(radiusM: number): string {

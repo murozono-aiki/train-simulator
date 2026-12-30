@@ -1,8 +1,15 @@
 import { sampleDemandField } from "./demand";
-import { computeRoutePath, detectNetworkConflicts, getNodeById } from "./topology";
+import {
+  computeRoutePathWithWaypoints,
+  detectNetworkConflicts,
+  getNodeById,
+  getNodeGroupId,
+  getStationDisplayGroups,
+} from "./topology";
 import type {
   DemandMap,
   DemandZone,
+  RouteWaypoint,
   Timetable,
   TimetableEvaluation,
   TrackGraph,
@@ -12,15 +19,15 @@ import type {
   TrainStop,
 } from "./types";
 
-function findNearestStation(zone: DemandZone, nodes: TrackNode[]): TrackNode | null {
-  let best: TrackNode | null = null;
+function findNearestStationGroupId(zone: DemandZone, graph: TrackGraph): string | null {
+  const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
+  let best: string | null = null;
   let bestDist = Number.POSITIVE_INFINITY;
-  for (const node of nodes) {
-    if (node.kind !== "station") continue;
-    const d = Math.hypot(node.position.x - zone.position.x, node.position.y - zone.position.y);
+  for (const g of groups) {
+    const d = Math.hypot(g.position.x - zone.position.x, g.position.y - zone.position.y);
     if (d <= zone.radiusM * 1.45 && d < bestDist) {
       bestDist = d;
-      best = node;
+      best = g.id;
     }
   }
   return best;
@@ -28,9 +35,6 @@ function findNearestStation(zone: DemandZone, nodes: TrackNode[]): TrackNode | n
 
 /**
  * 徒歩・フィーダーバスによる駅アクセス所要時間 [秒]（Simutrans 的ラストワンマイル）。
- * - 600m 以下: 徒歩（1.25 m/s）
- * - 600m〜2,600m: バス等（5.0 m/s + 乗換・待ち 210秒）
- * - 2,600m 超: 距離に応じて利用効率が滑らかに低下（ただし駅があっても溢れは発生させない）
  */
 export function estimateAccessTravel(distanceM: number): {
   timeSec: number;
@@ -52,8 +56,7 @@ export function estimateAccessTravel(distanceM: number): {
 
 /**
  * 需要マップに対する輸送達成率・移動時間目標達成率・競合検出・フェーズ1完了判定を行う。
- * demandField がある場合はマップ全体の連続分布（22×9 セクタ）と徒歩/バスアクセスを評価し、
- * 存在しない場合は zones/odPairs ベースの互換評価を行う。
+ * 複数番線駅は StationGroup 単位で集約し、二重計上を防ぐ。
  */
 export function evaluateTimetableKpis(
   demandMap: DemandMap,
@@ -63,14 +66,12 @@ export function evaluateTimetableKpis(
   const conflicts = detectNetworkConflicts(graph, timetable);
   const fatalConflicts = conflicts.filter((c) => c.severity === "fatal");
 
-  // 回送（isDeadhead）と予備編成（isSpare）は旅客輸送カウントから除外
   const serviceTrains = timetable.trains.filter(
     (t) => !t.isSpare && !t.isDeadhead && t.trainClass !== "deadhead" && t.stops.length >= 2,
   );
   const windowHours = Math.max(0.5, (timetable.endSec - timetable.startSec) / 3600);
-  const stations = graph.nodes.filter((n) => n.kind === "station");
+  const stationGroups = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
 
-  // 駅ペア (fromId->toId) ごとの供給容量/h と最短乗車時間 [秒]
   const bestTimeMap = new Map<string, number>();
   const capacityMap = new Map<string, number>();
 
@@ -78,12 +79,15 @@ export function evaluateTimetableKpis(
     for (let i = 0; i < train.stops.length; i++) {
       const sA = train.stops[i];
       if (sA.pass) continue;
+      const gA = getNodeGroupId(graph, sA.nodeId);
       for (let j = i + 1; j < train.stops.length; j++) {
         const sB = train.stops[j];
         if (sB.pass) continue;
+        const gB = getNodeGroupId(graph, sB.nodeId);
+        if (gA === gB) continue;
         const travel = sB.arrivalSec - sA.departureSec;
         if (travel <= 0) continue;
-        const key = `${sA.nodeId}->${sB.nodeId}`;
+        const key = `${gA}->${gB}`;
         capacityMap.set(key, (capacityMap.get(key) ?? 0) + train.capacity / windowHours);
         const prev = bestTimeMap.get(key);
         if (prev === undefined || travel < prev) {
@@ -97,17 +101,17 @@ export function evaluateTimetableKpis(
   let servedDemand = 0;
   let timeMetWeight = 0;
 
-  if (demandMap.demandField && stations.length >= 2) {
+  if (demandMap.demandField && stationGroups.length >= 2) {
     const field = demandMap.demandField;
-    // マップ全体を滑らかにカバーするマクロセクタ（22×9 = 198）
-    const sxCount = 22;
-    const syCount = 9;
+    // 25.2km × 15.75km 広域マップで約 1km 格子の 24×15 マクロセクタ
+    const sxCount = 24;
+    const syCount = 15;
     const sectors: Array<{
       x: number;
       y: number;
       origin: number;
       dest: number;
-      stationId: string;
+      stationGroupId: string;
       accessSec: number;
       willingness: number;
     }> = [];
@@ -119,9 +123,9 @@ export function evaluateTimetableKpis(
         const val = sampleDemandField(field, x, y);
         if (val.origin < 14 && val.dest < 14) continue;
 
-        let nearest = stations[0];
+        let nearest = stationGroups[0];
         let minDist = Number.POSITIVE_INFINITY;
-        for (const st of stations) {
+        for (const st of stationGroups) {
           const d = Math.hypot(st.position.x - x, st.position.y - y);
           if (d < minDist) {
             minDist = d;
@@ -134,34 +138,32 @@ export function evaluateTimetableKpis(
           y,
           origin: val.origin,
           dest: val.dest,
-          stationId: nearest.id,
+          stationGroupId: nearest.id,
           accessSec: acc.timeSec,
           willingness: acc.willingness,
         });
       }
     }
 
-    // 代表駅ペアに対する平均需要バランス
     const stationCapWeight = new Map<string, number>();
     for (const oSec of sectors) {
       if (oSec.origin < 18) continue;
       for (const dSec of sectors) {
         if (dSec.dest < 18 || oSec === dSec) continue;
         const crowM = Math.hypot(dSec.x - oSec.x, dSec.y - oSec.y);
-        if (crowM < 1200) continue;
+        if (crowM < 1600) continue;
 
         const w = (oSec.origin * dSec.dest) / 1400;
         totalDemand += w;
 
         const doorDirectIdealSec = (crowM / 1000 / 50) * 3600 + 360;
-        if (oSec.stationId === dSec.stationId) {
-          // 同一駅圏は徒歩/バス短距離として部分カバー扱い
+        if (oSec.stationGroupId === dSec.stationGroupId) {
           servedDemand += w * Math.min(1, (oSec.willingness + dSec.willingness) / 2);
           timeMetWeight += w * 0.65;
           continue;
         }
 
-        const key = `${oSec.stationId}->${dSec.stationId}`;
+        const key = `${oSec.stationGroupId}->${dSec.stationGroupId}`;
         const bestRail = bestTimeMap.get(key);
         const cap = capacityMap.get(key) ?? 0;
         const accessFactor = oSec.willingness * dSec.willingness;
@@ -171,19 +173,18 @@ export function evaluateTimetableKpis(
           const prevAcc = stationCapWeight.get(key) ?? 0;
           stationCapWeight.set(key, prevAcc + w);
           const capFactor = Math.min(1, cap / Math.max(40, (prevAcc + w) * 6));
-          servedDemand += w * Math.min(1, accessFactor * 1.35) * capFactor;
-          if (totalTripSec <= doorDirectIdealSec * 1.85) {
-            timeMetWeight += w * Math.min(1, accessFactor * 1.35);
+          servedDemand += w * Math.min(1, accessFactor * 1.4) * capFactor;
+          if (totalTripSec <= doorDirectIdealSec * 1.95) {
+            timeMetWeight += w * Math.min(1, accessFactor * 1.4);
           }
         }
       }
     }
   }
 
-  // OD詳細テーブル（概要表示・旧互換兼用）
-  const stationByZone = new Map<string, TrackNode | null>();
+  const stationByZone = new Map<string, string | null>();
   for (const z of demandMap.zones) {
-    stationByZone.set(z.id, findNearestStation(z, graph.nodes));
+    stationByZone.set(z.id, findNearestStationGroupId(z, graph));
   }
   let servedOdPairs = 0;
   let zoneDemand = 0;
@@ -194,15 +195,15 @@ export function evaluateTimetableKpis(
   for (const od of demandMap.odPairs) {
     const fromZone = demandMap.zones.find((z) => z.id === od.fromZoneId);
     const toZone = demandMap.zones.find((z) => z.id === od.toZoneId);
-    const fromNode = stationByZone.get(od.fromZoneId);
-    const toNode = stationByZone.get(od.toZoneId);
+    const fromGroupId = stationByZone.get(od.fromZoneId);
+    const toGroupId = stationByZone.get(od.toZoneId);
     zoneDemand += od.passengersPerHour;
 
     let bestTravelTimeSec: number | null = null;
     let totalCapacity = 0;
 
-    if (fromNode && toNode && fromNode.id !== toNode.id) {
-      const key = `${fromNode.id}->${toNode.id}`;
+    if (fromGroupId && toGroupId && fromGroupId !== toGroupId) {
+      const key = `${fromGroupId}->${toGroupId}`;
       bestTravelTimeSec = bestTimeMap.get(key) ?? null;
       totalCapacity = capacityMap.get(key) ?? 0;
     }
@@ -259,7 +260,6 @@ export function evaluateTimetableKpis(
 
 /**
  * 指定列車・指定駅の着時刻/発時刻/通過/番線/待避を更新する純粋関数。
- * cascadeShift=true の場合、発時刻の変化量を後続駅の着発時刻へ連動適用する。
  */
 export function updateTrainStopTimes(
   timetable: Timetable,
@@ -304,8 +304,69 @@ export function updateTrainStopTimes(
 }
 
 /**
- * 任意の始発駅（または車庫）〜終着駅（または車庫）間の列車スケジュールを生成する。
- * 途中駅始発・途中駅終着および回送（deadhead）に対応。
+ * 物理1線駅での停車番線変更時、stop.nodeId を同じ StationGroup の対応番線ノードへ差し替える。
+ */
+export function changeTrainStopPlatform(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainId: string,
+  stopIndex: number,
+  newPlatformNumber: number,
+): Timetable {
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) => {
+      if (tr.id !== trainId) return tr;
+      const stop = tr.stops[stopIndex];
+      if (!stop) return tr;
+      const curNode = getNodeById(graph, stop.nodeId);
+      let nextNodeId = stop.nodeId;
+      if (curNode?.stationGroupId) {
+        const match = graph.nodes.find(
+          (n) =>
+            n.stationGroupId === curNode.stationGroupId &&
+            n.kind === "station" &&
+            n.platformNumber === newPlatformNumber,
+        );
+        if (match) nextNodeId = match.id;
+      }
+      return {
+        ...tr,
+        stops: tr.stops.map((s, idx) =>
+          idx === stopIndex ? { ...s, nodeId: nextNodeId, platform: newPlatformNumber } : s,
+        ),
+      };
+    }),
+  };
+}
+
+/**
+ * 列車の経由地（支線・環状線等の経路一意化）を更新する純粋関数。
+ */
+export function updateTrainWaypoints(
+  timetable: Timetable,
+  trainId: string,
+  waypoints: RouteWaypoint[],
+): Timetable {
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) =>
+      tr.id === trainId ? { ...tr, waypoints: waypoints.map((w) => ({ ...w })) } : tr,
+    ),
+  };
+}
+
+function resolveStationEndpoint(graph: TrackGraph, refId: string): TrackNode | null {
+  const exact = graph.nodes.find((n) => n.id === refId);
+  if (exact) return exact;
+  const byGroup = graph.nodes.find((n) => n.stationGroupId === refId && n.kind === "station");
+  if (byGroup) return byGroup;
+  const byDepot = graph.nodes.find((n) => n.depotGroupId === refId && n.kind === "depot");
+  return byDepot ?? null;
+}
+
+/**
+ * 任意の始発駅/車庫〜終着駅/車庫（および環状線・支線の経由地リスト）で列車スケジュールを生成する。
  */
 export function createCustomTrainSchedule(
   graph: TrackGraph,
@@ -322,56 +383,68 @@ export function createCustomTrainSchedule(
     returnDepotNodeId?: string;
     trainsetId?: string;
     isDeadhead?: boolean;
+    waypoints?: RouteWaypoint[];
   },
 ): TrainSchedule | null {
-  const path = computeRoutePath(graph, params.startNodeId, params.endNodeId);
+  const startNode = resolveStationEndpoint(graph, params.startNodeId);
+  const endNode = resolveStationEndpoint(graph, params.endNodeId);
+  if (!startNode || !endNode) return null;
+
+  const wps = params.waypoints ?? [];
+  const path = computeRoutePathWithWaypoints(graph, startNode.id, endNode.id, wps);
   if (!path || path.length === 0) return null;
 
-  const startNode = getNodeById(graph, params.startNodeId);
-  const endNode = getNodeById(graph, params.endNodeId);
-  const direction: "outbound" | "inbound" =
-    (startNode?.km ?? 0) <= (endNode?.km ?? 0) ? "outbound" : "inbound";
+  const direction: "outbound" | "inbound" = startNode.km <= endNode.km ? "outbound" : "inbound";
   const isDeadhead = params.isDeadhead || params.trainClass === "deadhead";
 
-  const nodeIds = [params.startNodeId, ...path.map((step) => step.toNodeId)];
+  // 通過ノード列から主要駅・車庫および終端を停車リスト化（駅グループ連続重複は排除）
   const stops: TrainStop[] = [];
   let t = params.departSec;
+  let lastGroupId = "";
 
-  for (let i = 0; i < nodeIds.length; i++) {
-    const node = getNodeById(graph, nodeIds[i]);
-    const isEnd = i === 0 || i === nodeIds.length - 1;
-    const isDepot = node?.kind === "depot";
+  const pushStop = (node: TrackNode, isEnd: boolean, addRunSec: number) => {
+    t += addRunSec;
     const pass =
-      isDeadhead
-        ? !isEnd
-        : params.trainClass === "express" && !isEnd && !node?.hasPassingSiding;
-    const dwell = isEnd ? (isDepot ? 15 : 40) : pass ? 0 : 30;
-
-    if (i > 0) {
-      const edge = path[i - 1].edge;
-      const factor =
-        params.trainClass === "express"
-          ? 0.84
-          : params.trainClass === "rapid"
-            ? 0.78
-            : params.trainClass === "deadhead"
-              ? 0.76
-              : 0.72;
-      const cruiseKmh = Math.max(30, edge.maxSpeedKmh * factor);
-      // 12〜15% の余裕時分を含めて早着を防止し回復余力を確保
-      const runSec = Math.max(45, Math.round((edge.lengthM / (cruiseKmh / 3.6)) * 1.13 + (pass ? 0 : 28)));
-      t += runSec;
-    }
-
+      isDeadhead ? !isEnd : params.trainClass === "express" && !isEnd && !node.hasPassingSiding;
+    const dwell = isEnd ? (node.kind === "depot" ? 15 : 40) : pass ? 0 : 30;
     stops.push({
-      nodeId: nodeIds[i],
+      nodeId: node.id,
       arrivalSec: t,
       departureSec: t + dwell,
       pass,
-      platform: direction === "outbound" ? 2 : 3,
-      turnback: i === nodeIds.length - 1,
+      platform: node.platformNumber ?? (direction === "outbound" ? 2 : 3),
+      turnback: isEnd && stops.length > 0,
     });
     t += dwell;
+    lastGroupId = getNodeGroupId(graph, node.id);
+  };
+
+  pushStop(startNode, true, 0);
+
+  let accumSec = 0;
+  for (let i = 0; i < path.length; i++) {
+    const step = path[i];
+    const edge = step.edge;
+    const factor =
+      params.trainClass === "express"
+        ? 0.84
+        : params.trainClass === "rapid"
+          ? 0.78
+          : params.trainClass === "deadhead"
+            ? 0.76
+            : 0.72;
+    const cruiseKmh = Math.max(25, edge.maxSpeedKmh * factor);
+    accumSec += Math.max(20, Math.round((edge.lengthM / (cruiseKmh / 3.6)) * 1.13));
+
+    const toNode = getNodeById(graph, step.toNodeId);
+    if (!toNode) continue;
+    const isLast = i === path.length - 1;
+    const gId = getNodeGroupId(graph, toNode.id);
+
+    if (isLast || (toNode.kind === "station" && gId !== lastGroupId)) {
+      pushStop(toNode, isLast, Math.max(30, accumSec));
+      accumSec = 0;
+    }
   }
 
   return {
@@ -387,5 +460,6 @@ export function createCustomTrainSchedule(
     trainsetId: params.trainsetId,
     isDeadhead,
     stops,
+    waypoints: wps.length > 0 ? wps.map((w) => ({ ...w })) : undefined,
   };
 }

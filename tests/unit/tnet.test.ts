@@ -23,7 +23,7 @@ describe(".tnet シリアライズ・検証・後方互換", () => {
     timetable: autoGenerateTimetable(demand, graph),
   };
 
-  it("連続DemandField・複々線・車庫容量・回送を含むバイナリ .tnet のラウンドトリップが成立する", async () => {
+  it("広域DemandField・物理1線トポロジ・signals・platforms・任意tracks(3線等)のラウンドトリップが成立する", async () => {
     const bin = await serializeTnetBinary(doc);
     expect(bin[0]).toBe(TNET_MAGIC[0]);
     expect(bin[1]).toBe(TNET_MAGIC[1]);
@@ -36,10 +36,24 @@ describe(".tnet シリアライズ・検証・後方互換", () => {
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(parsed.document.name).toBe("テスト連続需要路線");
-      expect(parsed.document.demandMap.demandField?.gridCols).toBe(88);
-      expect(parsed.document.trackGraph.edges.some((e) => e.tracks === 4)).toBe(true);
+      expect(parsed.document.demandMap.demandField?.gridCols).toBe(112);
+      expect(parsed.document.demandMap.demandField?.gridRows).toBe(70);
+      expect((parsed.document.trackGraph.signals ?? []).length).toBeGreaterThan(0);
+      expect((parsed.document.trackGraph.stationGroups ?? []).length).toBeGreaterThan(0);
+      expect((parsed.document.trackGraph.platforms ?? []).length).toBeGreaterThan(0);
       expect(parsed.formatDetected).toBe("tnet-gzip");
     }
+
+    // tracks=3（1単位の任意線路数）も許容されること
+    const triDoc: TnetDocument = {
+      ...doc,
+      trackGraph: {
+        ...doc.trackGraph,
+        edges: doc.trackGraph.edges.map((e, i) => (i === 0 ? { ...e, tracks: 3 } : e)),
+      },
+    };
+    const triRes = await parseTnet(serializeTnetJson(triDoc));
+    expect(triRes.ok).toBe(true);
   });
 
   it("旧 v1 形式（demandFieldなし）も自動補完して読み込める", async () => {

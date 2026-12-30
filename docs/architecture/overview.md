@@ -52,11 +52,11 @@ graph TD
     end
 
     subgraph Core["純粋コアエンジン (src/core/*)"]
-      Bezier["bezier.ts (3次ベジェ・曲率R・接円)"]
-      Topology["topology.ts (De Casteljau分割・渡り線・車庫容量・競合検出)"]
-      Demand["demand.ts / autogen.ts (連続需要フィールド・自動生成)"]
-      Control["control.ts (ATS/ATC/CBTC・複々線レーン・速度制限)"]
-      Sim["timetable.ts / simulation.ts (ダイヤ・ペーシング・回送・整理)"]
+      Bezier["bezier.ts (3次ベジェ・平行オフセット・交差・接円)"]
+      Topology["topology.ts (物理1線駅/車庫/並設・自動渡り線・経由地探索・競合検出)"]
+      Demand["demand.ts / autogen.ts (25.2×15.75km広域需要・支線付自動生成)"]
+      Control["control.ts (3/4/5/カスタム現示信号・進行方向・ATS/ATC/CBTC)"]
+      Sim["timetable.ts / simulation.ts (複数エッジ連続走行・定時調整・整理)"]
       Tnet["tnet.ts (.tnet gzip/JSON 入出力・旧互換)"]
       Lifecycle["lifecycle.ts (10件・1年・90日判定)"]
     end

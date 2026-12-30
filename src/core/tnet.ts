@@ -22,12 +22,18 @@ function isPoint2D(v: unknown): boolean {
 }
 
 export function summarizeTnet(doc: TnetDocument): TnetSummary {
-  const stationCount = doc.trackGraph.nodes.filter((n) => n.kind === "station").length;
+  const uniqueStations = new Set(
+    doc.trackGraph.nodes
+      .filter((n) => n.kind === "station")
+      .map((n) => n.stationGroupId ?? n.id),
+  );
   const totalLengthM = doc.trackGraph.edges.reduce((acc, e) => acc + (Number.isFinite(e.lengthM) ? e.lengthM : 0), 0);
   return {
-    stationCount,
+    stationCount: uniqueStations.size,
     edgeCount: doc.trackGraph.edges.length,
-    crossoverCount: doc.trackGraph.crossovers.length,
+    crossoverCount:
+      doc.trackGraph.crossovers.length +
+      doc.trackGraph.edges.filter((e) => e.edgeRole === "crossover").length,
     trainCount: doc.timetable.trains.filter((t) => !t.isSpare).length,
     totalLengthKm: Number((totalLengthM / 1000).toFixed(2)),
     scenarioName: doc.demandMap.name,
@@ -101,12 +107,39 @@ export function validateTnetDocument(raw: unknown): TnetParseResult {
         error: `エッジ ${String(er.id)} の参照ノードまたはベジェ制御点が不正です。`,
       };
     }
-    if (er.tracks !== undefined && er.tracks !== 1 && er.tracks !== 2 && er.tracks !== 4) {
+    if (
+      er.tracks !== undefined &&
+      (typeof er.tracks !== "number" || !Number.isInteger(er.tracks) || er.tracks < 1 || er.tracks > 12)
+    ) {
       return {
         ok: false,
         code: "INVALID_TRACK_COUNT",
-        error: `エッジ ${er.id} の線路数が不正です（1 / 2 / 4 のみ対応）。`,
+        error: `エッジ ${er.id} の線路数が不正です（1〜12の整数のみ対応）。`,
       };
+    }
+  }
+
+  const edgeIds = new Set(tg.edges.map((e) => (e as Record<string, unknown>).id as string));
+  if (tg.signals !== undefined) {
+    if (!Array.isArray(tg.signals)) {
+      return { ok: false, code: "INVALID_SIGNALS", error: "信号機定義（signals）が配列ではありません。" };
+    }
+    for (const s of tg.signals) {
+      const sr = s as Record<string, unknown>;
+      if (
+        !sr ||
+        typeof sr.id !== "string" ||
+        typeof sr.edgeId !== "string" ||
+        !edgeIds.has(sr.edgeId) ||
+        !isFiniteNumber(sr.t) ||
+        (sr.direction !== "forward" && sr.direction !== "backward")
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_SIGNAL",
+          error: `信号機 ${String(sr?.id)} の参照エッジまたはパラメータが不正です。`,
+        };
+      }
     }
   }
 
