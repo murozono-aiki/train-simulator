@@ -8,11 +8,11 @@
 
 ## 1. 環境分離方針
 
-| 環境 | D1 データベース名 | 備考 |
-|---|---|---|
-| 本番（`isPreview === false`） | `sujimia-db` | `main` マージ時の本番 Worker が利用 |
-| Preview（`isPreview === true`） | `sujimia-db-preview` | 非 `main` ブランチの Preview Worker 用（本番データと完全隔離） |
-| ローカル開発 | `.cloudflare/state/` | `cf dev` / `--local` のローカル SQLite 模擬 |
+| 環境 | D1 データベース名 | リージョン | Database ID | 備考 |
+|---|---|---|---|---|
+| 本番（`isPreview === false`） | `sujimia-db` | `APAC` | `41c9afda-b432-4256-8cf8-b22b77037f6a` | `main` マージ時の本番 Worker が利用 |
+| Preview（`isPreview === true`） | `sujimia-db-preview` | `APAC` | `2b5caf51-c1be-47c8-97f0-8976e457372a` | 非 `main` ブランチの Preview Worker 用（本番データと完全隔離） |
+| ローカル開発 | `.cloudflare/state/` | ローカル | — | `cf dev` / `--local` のローカル SQLite 模擬 |
 
 ---
 

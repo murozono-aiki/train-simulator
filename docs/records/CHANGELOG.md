@@ -8,6 +8,29 @@
 
 ---
 
+## [0.2.0] - 2026-12-30
+
+### 変更内容
+- 本番カスタムドメイン `https://sujimia.riyoddoo.com` を `cloudflare.config.ts`・`index.html`（JSON-LD `url`）へ設定。
+- Cloudflare D1 データベース（本番 `sujimia-db` / Preview `sujimia-db-preview`、APAC リージョン）をプロビジョニングし、`migrations/0001_initial.sql` を適用して `cloudflare.config.ts` にバインド。
+- Cloudflare Worker `sujimia` を作成し、GitHub リポジトリ `murozono-aiki/train-simulator` との Cloudflare Workers Builds CD（`main` → 本番自動デプロイ、非 `main` → Preview 自動デプロイ）を連携。
+- `package.json` および `/api/health` のバージョンを `0.2.0` へ同期し、関連ドキュメント（`README.md`, `docs/database/schema.md`, `docs/rules/operations.md`）を更新。
+
+### 設計決定 (ADR)
+
+#### ADR-006: 本番ドメイン・Worker 名・D1 リージョンおよび Workers Builds CD 構成
+- **背景**: 公開 URL `sujimia.riyoddoo.com` に対し、既存アカウント運用（`bibloom` / `pdfcue`）と整合した Worker 名・D1 分離・GitHub 連携 CD を構築する必要があった。
+- **決定**:
+  - ゾーン `riyoddoo.com` を保有するアカウント配下に、ドメインおよび既存命名規約と統一した Worker 名 **`sujimia`** を採用する。
+  - D1 は日本利用者向けに `APAC` ヒントで本番（`sujimia-db`）と Preview（`sujimia-db-preview`）を分離作成し、`cloudflare.config.ts` の `isPreview` で切り替える。
+  - Preview ではカスタムドメインおよび日次 Cron トリガーを付与せず、本番運用・データへの干渉を防ぐ。
+  - Workers Builds で `main` マージ時のみ本番デプロイ（`npm run build` / `npx cf deploy --prebuilt`）、作業ブランチ push 時は自動 Preview（`npm run typecheck` / `npx cf previews deploy`）とする。
+- **影響・利点**:
+  - 手動デプロイ不要かつ本番データ隔離された安全な継続的デリバリーを実現できる。
+  - Preview URL（`*-sujimia.murozono-aiki.workers.dev`）は既定でパブリック公開となるため、必要に応じて Cloudflare Access での保護を運用時に判断する。
+
+---
+
 ## [0.1.0] - 2026-12-30
 
 ### 変更内容

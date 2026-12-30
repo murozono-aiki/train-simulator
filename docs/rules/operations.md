@@ -47,8 +47,10 @@
 
 - **CI（GitHub Actions）**:
   - `.github/workflows/ci.yml` で push / PR 時に型チェック・単体テスト・結合テスト・ビルド・Playwright E2E を自動実行します。
-- **CD（Cloudflare Workers Builds 推奨）**:
-  - 本プロジェクトは `cf` CLI（`cloudflare.config.ts`）を採用しています。Cloudflare Workers Builds を GitHub リポジトリと連携（`cf builds workers create`）し、`main` マージで本番デプロイ（`npm run build && npx cf deploy --prebuilt`）、非 `main` ブランチ push で Preview デプロイ（`npx cf previews deploy`）を行う構成を推奨します。
-  - Preview 環境では本番と分離した D1 データベース（`sujimia-db-preview`）を使用します。Preview URL は既定でパブリック公開されるため、必要に応じて Cloudflare Access で保護してください。
+- **CD（Cloudflare Workers Builds 連携済）**:
+  - 本プロジェクトは `cf` CLI（`cloudflare.config.ts`）を採用し、Cloudflare Worker **`sujimia`** と GitHub リポジトリ **`murozono-aiki/train-simulator`** を Workers Builds で連携しています。
+  - **本番環境**: `main` ブランチへのマージをトリガーに `npm run build` → `npx cf deploy --prebuilt` を自動実行し、`https://sujimia.riyoddoo.com` へデプロイします。
+  - **Preview 環境**: 非 `main` ブランチへの push / PR をトリガーに `npm run typecheck` → `npx cf previews deploy` を自動実行し、`*-sujimia.murozono-aiki.workers.dev` へデプロイします。
+  - Preview 環境では本番と完全分離した D1 データベース（`sujimia-db-preview`）を使用します。Preview URL は既定でパブリック公開されるため、必要に応じて Cloudflare Access で保護してください。
 - **本番デプロイの自動実行禁止**:
   - ユーザーから特段の指定がない限り、手動での本番デプロイコマンド（`cf deploy`, `wrangler deploy` 等）の自動実行、および本番自動デプロイを発火させる `main` ブランチへの直接プッシュは絶対に行いません。

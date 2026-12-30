@@ -1,6 +1,6 @@
 {
   "name": "sujimia",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "スジミア（Sujimia）— 路線・ダイヤ・運行整理シミュレーター",
@@ -12,7 +12,7 @@
     "test:unit": "vitest run --config vitest.config.ts",
     "test:integration": "vitest run --config vitest.worker.config.ts",
     "test:e2e": "playwright test",
-    "db:migrate:local": "cf d1 migrations apply sujimia-db --local"
+    "db:migrate:local": "cf d1 migrations apply 41c9afda-b432-4256-8cf8-b22b77037f6a --local"
   },
   "dependencies": {
     "@simplewebauthn/server": "^14.2.1"

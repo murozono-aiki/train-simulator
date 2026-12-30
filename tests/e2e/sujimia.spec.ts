@@ -22,8 +22,10 @@ test.describe("スジミア（Sujimia）E2E 検証", () => {
     const webApp = jsonLd["@graph"].find((g) => g["@type"] === "WebApplication");
     expect(webSite?.name).toBe("スジミア");
     expect(webSite?.alternateName).toContain("Sujimia");
+    expect(webSite?.url).toBe("https://sujimia.riyoddoo.com/");
     expect(webApp?.name).toBe("スジミア");
     expect(webApp?.alternateName).toContain("Sujimia");
+    expect(webApp?.url).toBe("https://sujimia.riyoddoo.com/");
   });
 
   test("自動生成〜ダイヤ目標達成〜運行再生〜トラブル発生〜運行整理完了", async ({ page }) => {

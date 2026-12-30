@@ -3,6 +3,9 @@
 需要分布に基づいた**路線設計・3次ベジェ曲線（曲率半径可視化）・ダイヤ作成・運行観察・トラブル対応（運行整理）**を軽量な 2D Web アプリケーションとして統合した、鉄道運行シミュレーターです。
 
 > 名称「**スジミア / Sujimia**」は、鉄道ダイヤグラム（列車運行図表）を指す実務用語「**スジ（suji）**」に落ち着いた接尾辞「**-mia**」を組み合わせた造語です。既存Webサービス・商標・固有作品との重複を避け、短く覚えやすく、今後も競合しにくいシンプルな名称として選定しました。
+>
+> - 本番URL: `https://sujimia.riyoddoo.com`（Cloudflare Worker: `sujimia`）
+> - CD: GitHub（`murozono-aiki/train-simulator`）連携 Cloudflare Workers Builds（`main` マージで本番自動デプロイ、非 `main` ブランチ push で Preview 自動生成）
 
 ## 主な特徴
 
