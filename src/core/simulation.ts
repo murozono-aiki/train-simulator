@@ -617,7 +617,33 @@ export function stepSimulation(
     if (!leg || leg.length === 0) return false;
     const firstStep = leg[0];
     const nextEdge = edgeById.get(firstStep.edgeId);
-    if (!nextEdge || nextEdge.edgeRole !== "platform") return false;
+    const arrStopForTurn = train.effectiveStops[legIdx];
+    const arrNodeForTurn = arrStopForTurn ? nodeById.get(arrStopForTurn.nodeId) : undefined;
+    const allowNonPlatformTurn = Boolean(arrStopForTurn?.switchback || arrNodeForTurn?.kind === "stop_marker");
+    if (!nextEdge) return false;
+    if (nextEdge.edgeRole !== "platform" && !allowNonPlatformTurn) return false;
+    // スイッチバック・停止目標: 別エッジへ逆向きで退出（Z型）
+    if (
+      allowNonPlatformTurn &&
+      nextEdge.id !== arrivedEdge.id &&
+      firstStep.fromNodeId === arrStopForTurn?.nodeId &&
+      nextEdge.edgeRole !== "platform"
+    ) {
+      train.edgeId = nextEdge.id;
+      train.edgeReversed = firstStep.reversed;
+      train.distanceOnEdgeM = firstStep.reversed ? nextEdge.lengthM : 0;
+      train.currentLegStepIndex = 0;
+      train.traveledEdges = [];
+      const lutZ = getCachedArcLengthTable(nextEdge);
+      const sampZ = sampleByDistance(lutZ, train.distanceOnEdgeM);
+      train.edgeT = sampZ.t;
+      train.position = sampZ.point;
+      train.headingRad = Math.atan2(
+        train.edgeReversed ? -sampZ.tangent.y : sampZ.tangent.y,
+        train.edgeReversed ? -sampZ.tangent.x : sampZ.tangent.x,
+      );
+      return true;
+    }
     // 同一ホーム半エッジ・同一方向への続行発車（例: 出庫回送→始発列車）
     if (nextEdge.id === arrivedEdge.id && firstStep.reversed === arrivedReversed) {
       train.edgeId = arrivedEdge.id;
@@ -835,6 +861,58 @@ export function stepSimulation(
     return true;
   };
 
+  const groupIdOfNode = (nodeId: string): string => {
+    const n = nodeById.get(nodeId);
+    return n?.stationGroupId ?? n?.depotGroupId ?? nodeId;
+  };
+  const nonPlatformEdgeKeysOfLeg = (tr: TrainRuntimeState, stopIdx: number): Set<string> | null => {
+    const leg = tr.legPaths?.[stopIdx];
+    if (!leg || leg.length === 0) return null;
+    const keys = new Set<string>();
+    for (const st of leg) {
+      const e = edgeById.get(st.edgeId);
+      if (e && e.edgeRole !== "platform") keys.add(`${st.edgeId}|${st.reversed ? 1 : 0}`);
+    }
+    return keys.size > 0 ? keys : null;
+  };
+  /**
+   * この列車より先に同じ駅を発車・通過する予定で、同一の合流線路へ向かう未通過列車を返す。
+   */
+  const findPendingScheduledOvertaker = (train: TrainRuntimeState, stop: TrainStop): TrainRuntimeState | null => {
+    const myKeys = nonPlatformEdgeKeysOfLeg(train, train.currentStopIndex);
+    if (!myKeys) return null;
+    const gId = groupIdOfNode(stop.nodeId);
+    for (let i = 0; i < state.trains.length; i++) {
+      const x = trainById.get(state.trains[i].trainId) ?? state.trains[i];
+      if (x.trainId === train.trainId || x.cancelled || x.status === "returned") continue;
+      if (x.heldByUser || x.faulted || x.status === "held" || x.status === "faulted") continue;
+      if (x.trainsetId && x.trainsetId === train.trainsetId) continue;
+      const xs = x.effectiveStops;
+      for (let sxIdx = 0; sxIdx < xs.length - 1; sxIdx++) {
+        const sx = xs[sxIdx];
+        if (groupIdOfNode(sx.nodeId) !== gId) continue;
+        const txSec = sx.departureSec;
+        if (!(txSec >= stop.arrivalSec && txSec < stop.departureSec)) continue;
+        const passed =
+          x.currentStopIndex > sxIdx || (x.currentStopIndex === sxIdx && x.status === "running");
+        if (passed) continue;
+        const xLeg = x.legPaths?.[sxIdx];
+        if (!xLeg || xLeg.length === 0) continue;
+        let sharesMerge = false;
+        for (let k = 0; k < xLeg.length; k++) {
+          const st = xLeg[k];
+          if (myKeys.has(`${st.edgeId}|${st.reversed ? 1 : 0}`)) {
+            sharesMerge = true;
+            break;
+          }
+        }
+        if (!sharesMerge) continue;
+        return x;
+      }
+    }
+    return null;
+  };
+
   let remaining = Math.min(dtSec, 600);
   while (remaining > 1e-6) {
     const step = Math.min(remaining, 1.0);
@@ -1008,6 +1086,22 @@ export function stepSimulation(
                   : "停車取扱中";
         } else {
           train.limitReason = surgeInc ? "乗降遅延（旅客集中）" : "停車取扱中";
+        }
+
+        // 時刻表と合流線路に基づく自動追抜き待ち（複数本の通過待ちにも対応。手動先発指示で解除可）
+        if (
+          state.timeSec >= earliestDepartSec &&
+          !emgActive &&
+          !train.heldByUser &&
+          train.currentStopIndex < stops.length - 1 &&
+          !(train.autoOvertakeBypassUntilSec && state.timeSec < train.autoOvertakeBypassUntilSec) &&
+          state.timeSec < stop.departureSec + 300
+        ) {
+          const waitFor = findPendingScheduledOvertaker(train, stop);
+          if (waitFor) {
+            train.limitReason = `追抜き待ち（${waitFor.number}）`;
+            continue;
+          }
         }
 
         if (state.timeSec >= earliestDepartSec && !emgActive) {
@@ -1430,7 +1524,7 @@ export function stepSimulation(
         } else {
           // 途中駅折返しなら到着した瞬間に前照灯・向きを反転し、最後尾＝ホーム端に据え置く
           let turnedBack = false;
-          if (edge.edgeRole === "platform" || arrivedStop.switchback) {
+          if (edge.edgeRole === "platform" || arrivedStop.switchback || arrivedNode?.kind === "stop_marker") {
             const arrProg = train.edgeReversed
               ? edge.lengthM - train.distanceOnEdgeM
               : train.distanceOnEdgeM;
@@ -1780,6 +1874,7 @@ export function applyDispatchAction(
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       if (tr && !tr.cancelled && tr.status !== "returned") {
         tr.heldByUser = false;
+        tr.autoOvertakeBypassUntilSec = state.timeSec + 600;
         if (!tr.faulted && tr.status === "held") {
           tr.status = tr.edgeId ? "running" : "scheduled";
         }
@@ -1822,6 +1917,7 @@ export function applyDispatchAction(
       const yieldTr = state.trains.find((t) => t.trainId === action.yieldTrainId);
       if (lead && yieldTr) {
         lead.heldByUser = false;
+        lead.autoOvertakeBypassUntilSec = state.timeSec + 600;
         if (lead.status === "held" && !lead.faulted) lead.status = "running";
         yieldTr.heldByUser = true;
         yieldTr.status = "held";

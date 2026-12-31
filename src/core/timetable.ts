@@ -1802,6 +1802,8 @@ export function createCustomTrainSchedule(
     dutyOrder?: number;
     classPreset?: TrainClassPreset;
     existingTrains?: TrainSchedule[];
+    /** 入換・スイッチバック・停止目標での停車時分（秒。未指定時は自動） */
+    switchbackDwellSec?: number;
   },
 ): TrainSchedule | null {
   const startCandidate = resolveStationEndpoint(graph, params.startNodeId);
@@ -1851,7 +1853,11 @@ export function createCustomTrainSchedule(
     if (!toNode) continue;
     const isLast = i === path.length - 1;
     const gId = getNodeGroupId(graph, toNode.id);
-    if (isLast || (toNode.kind === "station" && gId !== lastGroupId)) {
+    const isSbMarkerStop =
+      toNode.kind === "stop_marker" &&
+      !isLast &&
+      (Boolean(path[i + 1]?.switchbackAtStart) || wps.some((w) => w.kind === "node" && w.refId === toNode.id));
+    if (isLast || isSbMarkerStop || (toNode.kind === "station" && gId !== lastGroupId)) {
       let picked = toNode;
       if (!isLast) {
         const rule = preset.stationRules[gId];
@@ -1895,8 +1901,9 @@ export function createCustomTrainSchedule(
       }
     }
 
+    const isMarker = node.kind === "stop_marker";
     const pass =
-      isStart || isEnd || isSwitchbackHere
+      isStart || isEnd || isSwitchbackHere || isMarker
         ? false
         : rule
           ? !rule.stop
@@ -1925,7 +1932,15 @@ export function createCustomTrainSchedule(
           isDepot: node.kind === "depot",
           isOvertake: false,
         });
-    const dwell = isSwitchbackHere ? Math.max(90, baseDwell) : baseDwell;
+    const customSb =
+      params.switchbackDwellSec !== undefined
+        ? Math.max(5, Math.round(params.switchbackDwellSec))
+        : undefined;
+    const dwell = isSwitchbackHere
+      ? (customSb ?? (isMarker || isDeadhead ? 30 : Math.max(90, baseDwell)))
+      : isMarker
+        ? (customSb ?? 20)
+        : baseDwell;
 
     if (occ && !pass && node.kind === "station" && node.stationGroupId) {
       const prevNodeId = !isStart ? stops[i - 1].nodeId : undefined;

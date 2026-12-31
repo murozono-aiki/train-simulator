@@ -48,6 +48,7 @@ export type CanvasTool =
   | "place-station"
   | "place-depot"
   | "place-signal"
+  | "place-stop-marker"
   | "pick-waypoint"
   | "edit-demand"
   | "delete";
@@ -101,6 +102,7 @@ export interface MapCanvasOptions {
   onPlaceStation: (point: Point2D, snap: SnapTarget | null) => void;
   onPlaceDepot: (point: Point2D, snap: SnapTarget | null) => void;
   onPlaceSignal: (edgeId: string, t: number, dir: "forward" | "backward" | "both") => void;
+  onPlaceStopMarker?: (edgeId: string, t: number) => void;
   onPickWaypoint: (wp: Omit<RouteWaypoint, "id">) => void;
   onEditDemandClick?: (worldPos: Point2D) => void;
   onDeleteTarget: (kind: "edge" | "node" | "signal", id: string) => void;
@@ -534,6 +536,15 @@ export class MapCanvasRenderer {
         return;
       }
 
+      // 停止目標設置モード（信号設置と同様に線路上をクリック）
+      if (this.opts.tool === "place-stop-marker") {
+        const snapSm = snapConnectionToExistingEdge(this.latestGraph, world, Math.max(220, 22 / this.zoom));
+        if (snapSm?.kind === "edge" && snapSm.edgeId && snapSm.t !== undefined) {
+          this.opts.onPlaceStopMarker?.(snapSm.edgeId, Math.max(0.05, Math.min(0.95, snapSm.t)));
+        }
+        return;
+      }
+
       // 信号設置モード
       if (this.opts.tool === "place-signal") {
         const snap = snapConnectionToExistingEdge(this.latestGraph, world, Math.max(220, 22 / this.zoom));
@@ -708,6 +719,7 @@ export class MapCanvasRenderer {
             (filter === "station" || filter === "non-track") &&
             node.kind !== "station" &&
             node.kind !== "depot" &&
+            node.kind !== "stop_marker" &&
             !node.stationGroupId &&
             !node.depotGroupId
           ) {
@@ -1466,6 +1478,37 @@ export class MapCanvasRenderer {
       const isSelected = this.opts.selectedNodeId === node.id;
       const deg = degree.get(node.id) ?? 0;
 
+      // 停止目標（先頭車両の停止位置のみを示す標識）
+      if (node.kind === "stop_marker") {
+        const r = Math.max(16, 5 / this.zoom);
+        ctx.save();
+        ctx.translate(node.position.x, node.position.y);
+        ctx.rotate(node.orientationRad ?? 0);
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = isSelected ? "#26466d" : "#b91c1c";
+        ctx.lineWidth = (isSelected ? 2.6 : 1.8) / this.zoom;
+        ctx.beginPath();
+        ctx.rect(-r, -r, r * 2, r * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-r * 0.6, -r * 0.6);
+        ctx.lineTo(r * 0.6, r * 0.6);
+        ctx.moveTo(r * 0.6, -r * 0.6);
+        ctx.lineTo(-r * 0.6, r * 0.6);
+        ctx.stroke();
+        ctx.restore();
+        if (isSelected || this.zoom >= 0.16) {
+          ctx.save();
+          ctx.fillStyle = "#7f1d1d";
+          ctx.font = `bold ${Math.max(9 / this.zoom, 58)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.fillText(node.name, node.position.x, node.position.y - r * 1.6);
+          ctx.restore();
+        }
+        continue;
+      }
+
       // 車止め（車庫終端・bumper）
       if (node.kind === "depot" || node.kind === "bumper") {
         const ang = node.orientationRad ?? 0;
@@ -2123,6 +2166,20 @@ export class MapCanvasRenderer {
         ctx.lineTo(STATION_PLATFORM_LEN_M / 2, ty);
         ctx.stroke();
       }
+      ctx.restore();
+    }
+
+    if (this.opts.tool === "place-stop-marker") {
+      const r = Math.max(16, 5 / this.zoom);
+      ctx.save();
+      ctx.translate(snapPt.x, snapPt.y);
+      ctx.strokeStyle = "#b91c1c";
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = 1.8 / this.zoom;
+      ctx.setLineDash([20, 14]);
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.strokeRect(-r, -r, r * 2, r * 2);
+      ctx.setLineDash([]);
       ctx.restore();
     }
 

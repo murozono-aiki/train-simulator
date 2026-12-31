@@ -37,16 +37,16 @@ export class PopoutManager {
     const entry = this.entries.get(view);
     if (!entry) return false;
     if (entry.win.closed) {
-      this.entries.delete(view);
+      // 閉じるイベントを取り逃した場合も自己修復して親へ戻す
+      this.returnPopout(view, false);
       return false;
     }
     return true;
   }
 
   public getPopoutWindow(view: string): Window | null {
-    const entry = this.entries.get(view);
-    if (!entry || entry.win.closed) return null;
-    return entry.win;
+    if (!this.isPoppedOut(view)) return null;
+    return this.entries.get(view)?.win ?? null;
   }
 
   public focusPopout(view: string): boolean {
@@ -60,21 +60,43 @@ export class PopoutManager {
     }
   }
 
-  public closePopout(view: string) {
+  /**
+   * 子ウィンドウの要素を親ドキュメントへ戻し、必要なら子ウィンドウを閉じる（冪等）。
+   */
+  private returnPopout(view: string, closeWin: boolean) {
     const entry = this.entries.get(view);
     if (!entry) return;
     this.entries.delete(view);
-    entry.onReturn();
     try {
-      if (!entry.win.closed) entry.win.close();
-    } catch {
-      // ignore
+      try {
+        document.adoptNode(entry.element);
+      } catch {
+        // 子ウィンドウが既に破棄済みの場合は無視
+      }
+      entry.element.style.flex = "";
+      entry.element.style.minHeight = "";
+    } finally {
+      try {
+        entry.onReturn();
+      } finally {
+        if (closeWin) {
+          try {
+            if (!entry.win.closed) entry.win.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
+  }
+
+  public closePopout(view: string) {
+    this.returnPopout(view, true);
   }
 
   public closeAll() {
     for (const view of Array.from(this.entries.keys())) {
-      this.closePopout(view);
+      this.returnPopout(view, true);
     }
   }
 
@@ -125,7 +147,7 @@ export class PopoutManager {
     if (!childWin) {
       childWin = window.open(
         "about:blank",
-        `sujimia-popout-${view}`,
+        `sujimia-popout-${view}-${Date.now().toString(36)}`,
         "popup,width=1100,height=760,resizable=yes,scrollbars=yes",
       );
     }
@@ -147,15 +169,14 @@ export class PopoutManager {
     const entry: PopoutEntry = { view, win: childWin, element, onReturn, mode: modeUsed };
     this.entries.set(view, entry);
 
-    let returned = false;
     const handleClose = () => {
-      if (returned) return;
-      returned = true;
-      this.entries.delete(view);
-      onReturn();
+      // 現在の登録がこのウィンドウの場合のみ戻す（再オープン後の古いイベントを無視）
+      if (this.entries.get(view)?.win !== childWin) return;
+      this.returnPopout(view, false);
     };
     childWin.addEventListener("pagehide", handleClose);
     childWin.addEventListener("beforeunload", handleClose);
+    childWin.addEventListener("unload", handleClose);
     if (onResize) {
       childWin.addEventListener("resize", onResize);
     }

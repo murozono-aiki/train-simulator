@@ -1382,10 +1382,18 @@ export function computeRoutePath(
     const canReverseHere = Boolean(
       options.allowSwitchback &&
       curNode &&
-      (curNode.canTurnback || curNode.kind === "depot" || curNode.kind === "bumper"),
+      (curNode.canTurnback ||
+        curNode.kind === "depot" ||
+        curNode.kind === "bumper" ||
+        curNode.kind === "stop_marker"),
     );
     const resetAtStation = Boolean(
-      inEdgeId && curNode && (curNode.kind === "station" || curNode.kind === "depot" || curNode.canTurnback),
+      inEdgeId &&
+        curNode &&
+        (curNode.kind === "station" ||
+          curNode.kind === "depot" ||
+          curNode.kind === "stop_marker" ||
+          curNode.canTurnback),
     );
 
     for (let i = 0; i < inc.length; i++) {
@@ -1467,6 +1475,45 @@ function candidateNodesForStationRef(graph: TrackGraph, refId: string): string[]
   return exact ? [exact.id] : [];
 }
 
+const routePathCache = new WeakMap<TrackGraph, { sig: string; map: Map<string, RoutePathEdge[] | null> }>();
+
+function routeCacheSignature(graph: TrackGraph): string {
+  return `${graph.nodes.length}|${graph.edges.length}|${graph.signals?.length ?? 0}`;
+}
+
+/**
+ * 経由地の指定がない経路探索をグラフ参照単位でキャッシュする（戻り値は読み取り専用として扱うこと）。
+ */
+function computeRoutePathDirectCached(
+  graph: TrackGraph,
+  fromNodeId: string,
+  toNodeId: string,
+  options: ComputeRouteOptions,
+): RoutePathEdge[] | null {
+  const cacheable = !options.excludedEdgeIds?.size && !options.penalizedEdgeIds?.size;
+  const compute = (): RoutePathEdge[] | null => {
+    const direct = computeRoutePath(graph, fromNodeId, toNodeId, options);
+    if (direct !== null) return direct;
+    if (options.allowSwitchback === undefined) {
+      return computeRoutePath(graph, fromNodeId, toNodeId, { ...options, allowSwitchback: true });
+    }
+    return null;
+  };
+  if (!cacheable) return compute();
+
+  const sig = routeCacheSignature(graph);
+  let entry = routePathCache.get(graph);
+  if (!entry || entry.sig !== sig) {
+    entry = { sig, map: new Map() };
+    routePathCache.set(graph, entry);
+  }
+  const key = `${fromNodeId}|${toNodeId}|${options.ignoreSignals ? 1 : 0}|${options.ignoreUnprotectedTurnouts ? 1 : 0}|${options.enforceContinuity === false ? 0 : 1}|${options.allowSwitchback === undefined ? "u" : options.allowSwitchback ? "1" : "0"}`;
+  if (entry.map.has(key)) return entry.map.get(key) ?? null;
+  const res = compute();
+  entry.map.set(key, res);
+  return res;
+}
+
 /**
  * 経由地（駅 / 信号 / ノード / 線路エッジ）を順に通過する一意経路を探索する。
  * 環状線（fromNodeId === toNodeId）でも経由地が1つ以上あれば周回経路を返す。
@@ -1479,16 +1526,34 @@ export function computeRoutePathWithWaypoints(
   options: ComputeRouteOptions = {},
 ): RoutePathEdge[] | null {
   if (waypoints.length === 0) {
-    const direct = computeRoutePath(graph, fromNodeId, toNodeId, options);
-    if (direct !== null) return direct;
-    if (options.allowSwitchback === undefined) {
-      return computeRoutePath(graph, fromNodeId, toNodeId, { ...options, allowSwitchback: true });
-    }
-    return null;
+    return computeRoutePathDirectCached(graph, fromNodeId, toNodeId, options);
   }
 
   let curNodeId = fromNodeId;
   const fullPath: RoutePathEdge[] = [];
+
+  const appendSegment = (seg: RoutePathEdge[]) => {
+    if (seg.length === 0) return;
+    if (fullPath.length > 0) {
+      const prev = fullPath[fullPath.length - 1];
+      const next = seg[0];
+      let reversedAtJoin = prev.edge.id === next.edge.id && prev.reversed !== next.reversed;
+      if (!reversedAtJoin) {
+        const inRaw = curvatureAt(prev.edge.p0, prev.edge.p1, prev.edge.p2, prev.edge.p3, prev.reversed ? 0 : 1).tangent;
+        const inTan = prev.reversed ? { x: -inRaw.x, y: -inRaw.y } : inRaw;
+        const outRaw = curvatureAt(next.edge.p0, next.edge.p1, next.edge.p2, next.edge.p3, next.reversed ? 1 : 0).tangent;
+        const outTan = next.reversed ? { x: -outRaw.x, y: -outRaw.y } : outRaw;
+        if (inTan.x * outTan.x + inTan.y * outTan.y < -0.15) {
+          reversedAtJoin = true;
+        }
+      }
+      if (reversedAtJoin) {
+        fullPath.push({ ...next, switchbackAtStart: true }, ...seg.slice(1));
+        return;
+      }
+    }
+    fullPath.push(...seg);
+  };
 
   for (const wp of waypoints) {
     if (wp.kind === "signal") {
@@ -1501,7 +1566,7 @@ export function computeRoutePathWithWaypoints(
       const exitNodeId = rev ? edge.fromNodeId : edge.toNodeId;
       const seg = computeRoutePath(graph, curNodeId, enterNodeId, options);
       if (seg === null) return null;
-      fullPath.push(...seg, { edge, reversed: rev, fromNodeId: enterNodeId, toNodeId: exitNodeId });
+      appendSegment([...seg, { edge, reversed: rev, fromNodeId: enterNodeId, toNodeId: exitNodeId }]);
       curNodeId = exitNodeId;
     } else if (wp.kind === "edge") {
       const edge = graph.edges.find((e) => e.id === wp.refId);
@@ -1528,7 +1593,7 @@ export function computeRoutePathWithWaypoints(
         }
       }
       if (!bestSeg) return null;
-      fullPath.push(...bestSeg);
+      appendSegment(bestSeg);
       curNodeId = bestSeg[bestSeg.length - 1].toNodeId;
     } else if (wp.kind === "station") {
       const candidates = candidateNodesForStationRef(graph, wp.refId);
@@ -1547,20 +1612,20 @@ export function computeRoutePathWithWaypoints(
         }
       }
       if (!bestSeg || !pickedNodeId) return null;
-      fullPath.push(...bestSeg);
+      appendSegment(bestSeg);
       curNodeId = pickedNodeId;
     } else {
       // node
       const seg = computeRoutePath(graph, curNodeId, wp.refId, options);
       if (seg === null) return null;
-      fullPath.push(...seg);
+      appendSegment(seg);
       curNodeId = wp.refId;
     }
   }
 
   const tail = computeRoutePath(graph, curNodeId, toNodeId, options);
   if (tail === null) return null;
-  fullPath.push(...tail);
+  appendSegment(tail);
   return fullPath;
 }
 
@@ -2383,9 +2448,17 @@ export function splitEdgeAtPoint(
         : newNode.km,
   };
 
+  const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
+  let idA = `${edge.id}-a`;
+  let idB = `${edge.id}-b`;
+  for (let n = 1; existingEdgeIds.has(idA) || existingEdgeIds.has(idB); n++) {
+    idA = `${edge.id}-s${n}a`;
+    idB = `${edge.id}-s${n}b`;
+  }
+
   const edgeA: TrackEdge = refreshEdgeGeometry({
     ...edge,
-    id: `${edge.id}-a`,
+    id: idA,
     toNodeId: insertedNode.id,
     p0: edge.p0,
     p1: p01,
@@ -2395,7 +2468,7 @@ export function splitEdgeAtPoint(
 
   const edgeB: TrackEdge = refreshEdgeGeometry({
     ...edge,
-    id: `${edge.id}-b`,
+    id: idB,
     fromNodeId: insertedNode.id,
     p0: mid,
     p1: p123,
@@ -2417,6 +2490,109 @@ export function splitEdgeAtPoint(
     nodes: [...graph.nodes, insertedNode],
     edges: [...graph.edges.filter((e) => e.id !== edgeId), edgeA, edgeB],
     signals: graph.signals ? remappedSignals : undefined,
+  };
+}
+
+/**
+ * 線路エッジ上の指定位置に「停止位置目標（先頭車両の停止位置のみを示すノード）」を設置する。
+ * 信号機と同様に線路上をクリックして追加し、入換・スイッチバック・引上線の停止点として使う。
+ */
+export function placeStopMarkerOnEdge(
+  graph: TrackGraph,
+  edgeId: string,
+  t: number,
+  options?: { name?: string; canTurnback?: boolean },
+): { graph: TrackGraph; node: TrackNode } | null {
+  const edge = graph.edges.find((e) => e.id === edgeId);
+  if (!edge) return null;
+  const existingMarkers = graph.nodes.filter((n) => n.kind === "stop_marker");
+  let seq = existingMarkers.length + 1;
+  const ids = new Set(graph.nodes.map((n) => n.id));
+  while (ids.has(`sm-${seq}`)) seq++;
+  const node: TrackNode = {
+    id: `sm-${seq}`,
+    name: options?.name?.trim() || `停目${seq}`,
+    kind: "stop_marker",
+    position: { x: 0, y: 0 },
+    tracks: 1,
+    hasPassingSiding: false,
+    canTurnback: options?.canTurnback ?? true,
+    km: 0,
+  };
+  const next = splitEdgeAtPoint(graph, edgeId, t, node);
+  const placed = next.nodes.find((n) => n.id === node.id);
+  if (!placed) return null;
+  return { graph: next, node: placed };
+}
+
+/**
+ * 停止位置目標ノードを削除し、分割されていた前後の線路を 1 本のエッジへ復元する。
+ */
+export function deleteStopMarkerNode(graph: TrackGraph, nodeId: string): TrackGraph {
+  const node = graph.nodes.find((n) => n.id === nodeId);
+  if (!node || node.kind !== "stop_marker") return graph;
+  const incident = graph.edges.filter((e) => e.fromNodeId === nodeId || e.toNodeId === nodeId);
+  const remainingNodes = graph.nodes.filter((n) => n.id !== nodeId);
+
+  let e1: TrackEdge | undefined;
+  let e2: TrackEdge | undefined;
+  if (incident.length === 2) {
+    const a = incident[0];
+    const b = incident[1];
+    if (a.toNodeId === nodeId && b.fromNodeId === nodeId) {
+      e1 = a;
+      e2 = b;
+    } else if (b.toNodeId === nodeId && a.fromNodeId === nodeId) {
+      e1 = b;
+      e2 = a;
+    }
+  }
+
+  if (!e1 || !e2) {
+    const incidentIds = new Set(incident.map((e) => e.id));
+    return {
+      ...graph,
+      nodes: remainingNodes,
+      edges: graph.edges.filter((e) => !incidentIds.has(e.id)),
+      signals: graph.signals?.filter((s) => !incidentIds.has(s.edgeId)),
+    };
+  }
+
+  const total = Math.max(1, e1.lengthM + e2.lengthM);
+  const tSplit = Math.max(0.05, Math.min(0.95, e1.lengthM / total));
+  const p0 = e1.p0;
+  const p3 = e2.p3;
+  const p1 = { x: p0.x + (e1.p1.x - p0.x) / tSplit, y: p0.y + (e1.p1.y - p0.y) / tSplit };
+  const p2 = { x: p3.x + (e2.p2.x - p3.x) / (1 - tSplit), y: p3.y + (e2.p2.y - p3.y) / (1 - tSplit) };
+  const baseId = e1.id.replace(/-(s\d+)?a$/, "");
+  const usedIds = new Set(graph.edges.map((e) => e.id));
+  usedIds.delete(e1.id);
+  usedIds.delete(e2.id);
+  let mergedId = baseId;
+  for (let n = 1; usedIds.has(mergedId); n++) mergedId = `${baseId}-m${n}`;
+
+  const merged: TrackEdge = refreshEdgeGeometry({
+    ...e1,
+    id: mergedId,
+    fromNodeId: e1.fromNodeId,
+    toNodeId: e2.toNodeId,
+    p0,
+    p1,
+    p2,
+    p3,
+  });
+  const signals = graph.signals?.map((s) => {
+    if (s.edgeId === e1!.id) return { ...s, edgeId: mergedId, t: Math.max(0.05, Math.min(0.95, s.t * tSplit)) };
+    if (s.edgeId === e2!.id) {
+      return { ...s, edgeId: mergedId, t: Math.max(0.05, Math.min(0.95, tSplit + s.t * (1 - tSplit))) };
+    }
+    return s;
+  });
+  return {
+    ...graph,
+    nodes: remainingNodes,
+    edges: [...graph.edges.filter((e) => e.id !== e1!.id && e.id !== e2!.id), merged],
+    signals,
   };
 }
 

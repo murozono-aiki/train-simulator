@@ -57,6 +57,10 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.getByRole("button", { name: "信号設置" }).click();
     await expect(page.locator("#chk-signal-back-entry")).toBeVisible();
     await expect(page.locator("#canvas-hint")).toContainText("信号設置");
+
+    // 停止目標ツール切替
+    await page.getByRole("button", { name: "停止目標" }).click();
+    await expect(page.locator("#canvas-hint")).toContainText("停止目標");
     await page.getByRole("button", { name: "選択・編集" }).click();
 
     // 広域新規マップ生成
@@ -441,6 +445,7 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     // 2) 列車ダイヤ: 複数選択 → 一括シフト → 間隔複製、テンキー入力+Enter移動、余裕列確認
     await page.locator("#btn-subtab-trains").click();
     await expect(page.locator("#section-train-stops th", { hasText: "余裕" })).toBeVisible();
+    await expect(page.locator("#section-train-stops th", { hasText: "待避" })).toHaveCount(0);
     const initialCount = await page.locator("[data-pick-train]").count();
     await page.locator("[data-batch-check]").first().check();
     await expect(page.locator("#btn-batch-shift-plus")).toBeVisible();
@@ -472,9 +477,20 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.setViewportSize({ width: 1280, height: 820 });
     await page.goto("/");
 
-    // 1) 別窓ボタン表示確認（Phase 4）
+    // 1) 別窓ボタン表示＆開閉・再表示確認（Phase 4 + v1.4.0 Popout復帰修正）
     await expect(page.locator("#btn-popout-primary")).toBeVisible();
     await expect(page.locator("#btn-popout-secondary")).toBeVisible();
+    const popupPromise = page.waitForEvent("popup");
+    await page.locator("#btn-popout-secondary").click();
+    const popup = await popupPromise;
+    await popup.close();
+    // 閉じた後に親側へパネルが復帰し、再度開けること
+    await expect(page.locator("#bottom-body")).not.toContainText("別ウィンドウで表示中");
+    const popup2Promise = page.waitForEvent("popup");
+    await page.locator("#btn-popout-secondary").click();
+    const popup2 = await popup2Promise;
+    await popup2.close();
+    await expect(page.locator("#bottom-body")).not.toContainText("別ウィンドウで表示中");
 
     // 2) マップ設定モーダル & 白紙生成 & 需要編集ツール表示（Phase 5）
     await page.locator("#btn-map-setup").click();

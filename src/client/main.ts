@@ -69,11 +69,13 @@ import {
   computeNodeOrientation,
   computeRoutePathWithWaypoints,
   deleteStationOrDepotGroup,
+  deleteStopMarkerNode,
   detectRouteAmbiguity,
   formatNodeDisplayName,
   getNodeGroupId,
   getStationDisplayGroups,
   makeScurveEdge,
+  placeStopMarkerOnEdge,
   renameStationOrDepot,
   resizeDepotTracks,
   resizeStationTracks,
@@ -552,10 +554,17 @@ class SujimiaApp {
     }
   }
 
+  private viewElements = new Map<WorkspaceView, HTMLElement>();
+
   private getViewEl(view: WorkspaceView): HTMLElement | null {
-    return view === "map"
-      ? (this.root.querySelector("#view-map") as HTMLElement | null)
-      : (this.root.querySelector(`#panel-${view}`) as HTMLElement | null);
+    const cached = this.viewElements.get(view);
+    if (cached) return cached;
+    const found =
+      view === "map"
+        ? (this.root.querySelector("#view-map") as HTMLElement | null)
+        : (this.root.querySelector(`#panel-${view}`) as HTMLElement | null);
+    if (found) this.viewElements.set(view, found);
+    return found;
   }
 
   private isViewVisible(view: WorkspaceView): boolean {
@@ -691,7 +700,7 @@ class SujimiaApp {
     this.syncWorkspaceLayout();
     this.invalidateAnalysisCache();
     this.saveUiPrefs();
-    this.renderVisibleViews();
+    this.renderVisibleViews(false, true);
   }
 
   private setSecondaryView(view: WorkspaceView) {
@@ -704,7 +713,7 @@ class SujimiaApp {
     this.syncWorkspaceLayout();
     this.invalidateAnalysisCache();
     this.saveUiPrefs();
-    this.renderVisibleViews();
+    this.renderVisibleViews(false, true);
   }
 
   private swapPanes() {
@@ -747,18 +756,43 @@ class SujimiaApp {
     this.renderVisibleViews();
   }
 
-  private renderVisibleViews(force = false) {
+  private deferredRenderRafs = new Map<BottomTab, number>();
+
+  private renderSinglePanel(v: BottomTab) {
+    if (v === "diagram") this.renderDiagramPane();
+    else if (v === "timetable") this.renderTimetablePane();
+    else if (v === "dispatch") this.renderDispatchPane();
+    else this.renderTrackEditorPane();
+    this.dirtyPanels[v] = false;
+  }
+
+  private renderVisibleViews(force = false, allowDefer = false) {
     if (this.isViewVisible("map")) {
       this.renderCanvas();
     }
+    const heavy = allowDefer && this.timetable.trains.length >= 25;
     for (const v of ["diagram", "timetable", "dispatch", "track"] as BottomTab[]) {
       if (!this.isViewVisible(v)) continue;
       if (!force && !this.dirtyPanels[v]) continue;
-      if (v === "diagram") this.renderDiagramPane();
-      else if (v === "timetable") this.renderTimetablePane();
-      else if (v === "dispatch") this.renderDispatchPane();
-      else this.renderTrackEditorPane();
-      this.dirtyPanels[v] = false;
+      const prevRaf = this.deferredRenderRafs.get(v);
+      if (prevRaf !== undefined) {
+        cancelAnimationFrame(prevRaf);
+        this.deferredRenderRafs.delete(v);
+      }
+      if (heavy && (v === "diagram" || v === "timetable" || v === "dispatch")) {
+        const panel = this.getPanelEl(v);
+        if (panel) {
+          panel.innerHTML = `<div class="panel-section" style="padding:24px;text-align:center;color:var(--ink-muted)">読み込み中…（${this.timetable.trains.length}本を描画しています）</div>`;
+        }
+        const rafId = requestAnimationFrame(() => {
+          this.deferredRenderRafs.delete(v);
+          if (!this.isViewVisible(v)) return;
+          this.renderSinglePanel(v);
+        });
+        this.deferredRenderRafs.set(v, rafId);
+      } else {
+        this.renderSinglePanel(v);
+      }
     }
   }
 
@@ -817,6 +851,8 @@ class SujimiaApp {
       this.getViewTitle(view),
       el,
       () => {
+        const parking = this.root.querySelector("#view-parking") as HTMLElement | null;
+        if (parking && !el.isConnected) parking.appendChild(el);
         this.syncWorkspaceLayout();
         this.markPanelsDirty(view === "map" ? undefined : [view]);
         this.renderVisibleViews(true);
@@ -974,7 +1010,7 @@ class SujimiaApp {
   }
 
   private getPanelEl(tab: BottomTab): HTMLElement {
-    return this.root.querySelector(`#panel-${tab}`) as HTMLElement;
+    return (this.getViewEl(tab) ?? this.root.querySelector(`#panel-${tab}`)) as HTMLElement;
   }
 
   private preservePanelScrollAndFocus(panelEl: HTMLElement, renderFn: () => void) {
@@ -1399,6 +1435,7 @@ class SujimiaApp {
                 <button type="button" data-tool="place-station">駅設置</button>
                 <button type="button" data-tool="place-depot">車庫設置</button>
                 <button type="button" data-tool="place-signal">信号設置</button>
+                <button type="button" data-tool="place-stop-marker" title="先頭車両の停止位置目標を線路上に設置（入換・スイッチバック用）">停止目標</button>
                 <button type="button" data-tool="edit-demand">需要編集</button>
                 <button type="button" data-tool="delete">削除</button>
 
@@ -1639,6 +1676,10 @@ class SujimiaApp {
     `;
 
     // 工具バーイベント
+    this.viewElements.clear();
+    for (const v of ["map", "diagram", "timetable", "dispatch", "track"] as WorkspaceView[]) {
+      this.getViewEl(v);
+    }
     this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.tool = btn.dataset.tool as CanvasTool;
@@ -2105,6 +2146,7 @@ class SujimiaApp {
         "place-station": `駅設置: 任意位置をクリックして実番線・ホーム生成 / ${panNote}`,
         "place-depot": `車庫設置: 任意位置をクリックして梯子分岐・留置線生成 / ${panNote}`,
         "place-signal": `信号設置: 線路エッジ上をクリック（双方向は両半円表示） / ${panNote}`,
+        "place-stop-marker": `停止目標: 線路上をクリックして先頭車両の停止位置目標を設置（入換・折返し・スイッチバック用） / ${panNote}`,
         "pick-waypoint": `経由地選択: 駅・信号・線路をクリック / Escで終了 / ${panNote}`,
         "edit-demand": `需要編集: 地図をクリックして都市核配置・河川/丘陵ペイント・削除 / ${panNote}`,
         delete: `削除: 対象をクリック / ${panNote}`,
@@ -2220,6 +2262,7 @@ class SujimiaApp {
       onPlaceStation: (pt, snap) => this.handlePlaceStation(pt, snap),
       onPlaceDepot: (pt, snap) => this.handlePlaceDepot(pt, snap),
       onPlaceSignal: (edgeId, t, dir) => this.handlePlaceSignal(edgeId, t, dir),
+      onPlaceStopMarker: (edgeId, t) => this.handlePlaceStopMarker(edgeId, t),
       onPickWaypoint: (wp) => this.handlePickWaypoint(wp),
       onEditDemandClick: (pt) => this.handleEditDemandClick(pt),
       onDeleteTarget: (kind, id) => this.handleDeleteTarget(kind, id),
@@ -2404,6 +2447,21 @@ class SujimiaApp {
     this.setBanner(`車庫「${name}（実留置${this.buildDepotCapacity}線・梯子分岐）」を設置しました。`, "ok");
   }
 
+  private handlePlaceStopMarker(edgeId: string, t: number) {
+    this.pushUndoSnapshot("停止目標設置");
+    const placed = placeStopMarkerOnEdge(this.trackGraph, edgeId, t);
+    if (!placed) {
+      this.setBanner("停止目標を設置できる線路エッジが見つかりません。", "warn");
+      return;
+    }
+    this.trackGraph = placed.graph;
+    this.selectedNodeId = placed.node.id;
+    this.selectedEdgeId = null;
+    this.selectedSignalId = null;
+    this.resetSimulation();
+    this.setBanner(`停止目標「${placed.node.name}」を設置しました（入換・折返し経由地として利用可能）。`, "ok");
+  }
+
   private handlePlaceSignal(edgeId: string, t: number, dir: "forward" | "backward" | "both") {
     this.pushUndoSnapshot("信号設置");
     const signals = [...(this.trackGraph.signals ?? [])];
@@ -2535,6 +2593,14 @@ class SujimiaApp {
     }
 
     const node = this.trackGraph.nodes.find((n) => n.id === id);
+    if (node?.kind === "stop_marker") {
+      this.pushUndoSnapshot("停止目標削除");
+      this.trackGraph = deleteStopMarkerNode(this.trackGraph, id);
+      if (this.selectedNodeId === id) this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
+      this.resetSimulation();
+      this.setBanner(`停止目標「${node.name}」を削除し線路を復元しました。`, "info");
+      return;
+    }
     if (node?.stationGroupId) {
       this.handleDeleteGroup(node.stationGroupId);
       return;
@@ -3252,7 +3318,6 @@ class SujimiaApp {
                 <td style="text-align:center">${marginCell}</td>
                 <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="pass" ${s.pass ? "checked" : ""} ${isStart || isEnd || s.switchback ? "disabled" : ""}/></td>
                 <td><input type="number" min="1" max="${maxPlat}" value="${s.platform}" data-stop-idx="${idx}" data-field="platform" style="width:46px;min-height:24px;padding:1px 4px" title="${node?.kind === "depot" ? "留置線番線" : "駅番線"}"/></td>
-                <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="overtake" ${s.overtakeWait ? "checked" : ""} ${s.pass || isStart || isEnd ? "disabled" : ""}/></td>
                 <td style="text-align:center">${isEnd ? "-" : `<button type="button" data-autofill-from="${idx}" style="min-height:22px;padding:1px 5px;font-size:0.68rem" title="この駅の時刻を起点に以降の時刻と空きホームを自動入力">以降自動</button>`}</td>
               </tr>`;
             })
@@ -3266,8 +3331,14 @@ class SujimiaApp {
         )
         .join("");
 
+      const stopMarkers = this.trackGraph.nodes.filter((n) => n.kind === "stop_marker");
       const wpOptionsHtml = [
         `<optgroup label="駅">${groups.filter((g) => g.kind === "station").map((g) => `<option value="station:${escapeHtml(g.id)}:${escapeHtml(`駅 ${g.name}`)}">${escapeHtml(g.name)}</option>`).join("")}</optgroup>`,
+        ...(stopMarkers.length > 0
+          ? [
+              `<optgroup label="停止目標（入換・折返し）">${stopMarkers.map((m) => `<option value="node:${escapeHtml(m.id)}:${escapeHtml(`停目 ${m.name}`)}">${escapeHtml(m.name)} [停目]</option>`).join("")}</optgroup>`,
+            ]
+          : []),
         `<optgroup label="信号">${(this.trackGraph.signals ?? []).map((s) => `<option value="signal:${escapeHtml(s.id)}:${escapeHtml(`信号 ${s.name}`)}">${escapeHtml(s.name)}（${s.direction === "forward" ? "順" : "逆"}）</option>`).join("")}</optgroup>`,
         `<optgroup label="線路区間">${this.trackGraph.edges.filter((e) => e.edgeRole === "mainline" || e.edgeRole === "crossover").slice(0, 40).map((e) => `<option value="edge:${escapeHtml(e.id)}:${escapeHtml(`線路 ${e.id}`)}">${escapeHtml(e.id)}${e.edgeRole === "crossover" ? " [渡り]" : ""}</option>`).join("")}</optgroup>`,
       ].join("");
@@ -3410,8 +3481,11 @@ class SujimiaApp {
                   <div class="field"><label for="ct-start">始発駅・車庫</label><select id="ct-start">${groupOptions}</select></div>
                   <div class="field"><label for="ct-end">終着駅・車庫</label><select id="ct-end">${groupOptions}</select></div>
                   <div class="field"><label for="ct-set">割当編成（任意・両数連動）</label><select id="ct-set">${assignOptions}</select></div>
-                  <div class="field"><label for="ct-wp">経由地（任意・環状/支線用）</label>
+                  <div class="field"><label for="ct-wp">経由地（任意・環状/支線/停目用）</label>
                     <select id="ct-wp"><option value="">指定なし</option>${wpOptionsHtml}</select>
+                  </div>
+                  <div class="field"><label for="ct-sb-dwell">入換・SB停車秒（任意）</label>
+                    <input id="ct-sb-dwell" type="number" min="5" max="600" placeholder="自動(停目30/駅90)" style="min-height:26px"/>
                   </div>
                 </div>
                 <div style="font-size:0.69rem;color:var(--ink-muted);margin-bottom:4px">※両数は割当編成で自動決定。出庫・入庫は車庫を選んで回送スジを追加してください。</div>
@@ -3446,7 +3520,7 @@ class SujimiaApp {
                    </div>
                    <div data-scroll-key="stop-table" class="panel-scroll-box">
                      <table class="ledger-table">
-                       <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発／通過時刻</th><th>余裕</th><th>通過</th><th>番線</th><th>待避</th><th>自動</th></tr></thead>
+                       <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発／通過時刻</th><th>余裕</th><th>通過</th><th>番線</th><th>自動</th></tr></thead>
                        <tbody>${stopRows}</tbody>
                      </table>
                    </div>
@@ -3862,6 +3936,8 @@ class SujimiaApp {
         );
         const classPreset = ensureClassPresets(this.trackGraph, this.timetable)[trainClass];
 
+        const sbDwellRaw = (this.getPanelEl("timetable").querySelector("#ct-sb-dwell") as HTMLInputElement | null)?.value?.trim();
+        const switchbackDwellSec = sbDwellRaw ? Math.max(5, Math.min(600, Number(sbDwellRaw))) : undefined;
         const sched = createCustomTrainSchedule(this.trackGraph, {
           number: num,
           trainClass,
@@ -3872,6 +3948,9 @@ class SujimiaApp {
           waypoints: initWp ? [initWp] : undefined,
           classPreset,
           existingTrains: this.timetable.trains,
+          ...(switchbackDwellSec !== undefined && Number.isFinite(switchbackDwellSec)
+            ? { switchbackDwellSec }
+            : {}),
         });
         if (!sched) {
           const fg = getNodeGroupId(this.trackGraph, startNodeId);

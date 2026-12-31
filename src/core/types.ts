@@ -88,7 +88,7 @@ export interface DemandMap {
 export type ControlSystem = "ATS" | "ATC" | "CBTC";
 export type TurnoutNumber = 8 | 10 | 12 | 16;
 export type CrossoverKind = "single" | "scissors";
-export type TrackNodeKind = "station" | "junction" | "depot" | "crossover" | "bumper";
+export type TrackNodeKind = "station" | "junction" | "depot" | "crossover" | "bumper" | "stop_marker";
 export type TrackCount = number;
 export type StationLayout = "1p1t" | "2p2t" | "1p2t" | "2p4t" | "3p6t";
 export type EdgeRole = "mainline" | "platform" | "turnout" | "crossover" | "depot_lead" | "stabling";
@@ -384,6 +384,8 @@ export interface TrainRuntimeState {
   dwellRemainingSec: number;
   pacingActive: boolean;
   heldByUser: boolean;
+  /** 手動運転整理（先発指示・抑止解除）により、この時刻まで自動追抜き待ちを無効化する */
+  autoOvertakeBypassUntilSec?: number;
   faulted: boolean;
   cancelled: boolean;
   shortTurnNodeId?: string;
