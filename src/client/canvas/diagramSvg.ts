@@ -2,7 +2,7 @@ import {
   getNodeGroupId,
   getStationDisplayGroups,
 } from "../../core/topology";
-import type { NetworkConflict, SimulationState, Timetable, TrackGraph, TrainRuntimeState } from "../../core/types";
+import type { NetworkConflict, SimulationState, Timetable, TrackGraph, TrainRuntimeState, TrainSchedule } from "../../core/types";
 import { escapeHtml, formatHm, trainClassColor } from "../format";
 
 export type StationDisplayGroup = ReturnType<typeof getStationDisplayGroups>[number];
@@ -135,6 +135,8 @@ export interface DiagramRenderParams {
   lineMode?: string;
   /** 任意の時間帯フィルタ（未指定時は timetable.startSec〜endSec） */
   viewRange?: { minT: number; maxT: number };
+  /** パターンダイヤプレビュー用の仮想列車群（半透明破線で重ね描き） */
+  previewTrains?: TrainSchedule[];
 }
 
 interface PlacedRow {
@@ -402,7 +404,7 @@ export function renderDiagramDynamicLayerHtml(params: DiagramRenderParams): stri
  * - 静的計画層（#diagram-static-layer）と動的実績層（#diagram-dynamic-layer）を分離し、時間窓外をカリング
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
-  const { timetable, sim, selectedTrainId, lineMode = "all" } = params;
+  const { timetable, sim, selectedTrainId, lineMode = "all", previewTrains } = params;
   const ctx = buildDiagramLayoutContext(params);
   if (!ctx) {
     return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
@@ -623,6 +625,54 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   parts.push(`<g id="diagram-dynamic-layer">`);
   parts.push(...buildDynamicLayerParts(ctx, timetable));
   parts.push(`</g>`);
+
+  // パターンダイヤプレビュー層（半透明破線）
+  if (previewTrains && previewTrains.length > 0) {
+    parts.push(`<g id="diagram-preview-layer" data-preview-count="${previewTrains.length}">`);
+    for (const pTr of previewTrains) {
+      if (pTr.stops.length < 2) continue;
+      const firstStop = pTr.stops[0];
+      const lastStop = pTr.stops[pTr.stops.length - 1];
+      if (lastStop.departureSec < cullMin || firstStop.arrivalSec > cullMax) continue;
+      const pts: string[] = [];
+      let prevSecId: string | null = null;
+      const segs: string[][] = [];
+      for (let i = 0; i < pTr.stops.length - 1; i++) {
+        const sA = pTr.stops[i];
+        const sB = pTr.stops[i + 1];
+        const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+        const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          prevSecId = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          prevSecId = null;
+          continue;
+        }
+        if (prevSecId !== secId) {
+          segs.push([`${tx(sA.arrivalSec).toFixed(1)},${yA.toFixed(1)}`]);
+          prevSecId = secId;
+        }
+        segs[segs.length - 1].push(`${tx(sB.arrivalSec).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const seg of segs) {
+        if (seg.length >= 2) {
+          parts.push(
+            `<polyline points="${seg.join(" ")}" fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="5,3" opacity="0.72"/>`,
+          );
+          if (pts.length === 0) pts.push(seg[0]);
+        }
+      }
+    }
+    parts.push(
+      `<text x="${margin.left + 8}" y="${margin.top + (conflictEdgeIds.size > 0 ? 27 : 13)}" font-size="10.5" font-weight="bold" fill="#0f766e">パターンプレビュー表示中（${previewTrains.length}本・半透明破線）</text>`,
+    );
+    parts.push(`</g>`);
+  }
 
   // 現在時刻カーソル線
   if (sim) {

@@ -1158,6 +1158,129 @@ table.ledger-table tr.row-cancelled {
   text-align: right;
 }
 
+/* Phase 3: リアルタイム診断バー・駅時刻表発車標・印刷CSS */
+.diag-bar {
+  margin: 0 0 6px;
+  padding: 4px 7px;
+  border: 1px solid var(--border-strong);
+  font-size: 0.74rem;
+}
+
+.diag-bar.is-warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.diag-bar.is-error {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.diag-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  max-height: 120px;
+  overflow-y: auto;
+  font-size: 0.72rem;
+}
+
+.diag-list li.diag-err {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.diag-list li.diag-warn {
+  color: var(--warn);
+}
+
+.dep-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 5px;
+  padding: 5px;
+  background: #1f2328;
+  color: #f8fafc;
+  border: 1px solid #111827;
+}
+
+.dep-board-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  background: #2b313a;
+  font-size: 0.74rem;
+  border-radius: 2px;
+}
+
+.stt-chip {
+  min-height: 22px;
+  padding: 1px 5px;
+  margin: 1px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  border-width: 1px;
+  border-style: solid;
+  background: var(--surface);
+}
+
+.stt-table td {
+  line-height: 1.7;
+}
+
+@media print {
+  html,
+  body,
+  .app-shell,
+  .workspace,
+  .pane,
+  .pane-body,
+  .primary-slot,
+  #panel-timetable,
+  .printable-station-tt {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    width: 100% !important;
+    overflow: visible !important;
+    display: block !important;
+    flex: none !important;
+    border: none !important;
+    background: #ffffff !important;
+  }
+
+  .topbar,
+  .banner-area,
+  .mobile-tabs,
+  .pane-header,
+  #pane-resizer,
+  .subtab-bar,
+  .no-print,
+  .footer-note,
+  #view-map,
+  #panel-diagram,
+  #panel-dispatch,
+  #panel-track,
+  #view-parking,
+  #shortcuts-modal {
+    display: none !important;
+  }
+
+  .dep-board {
+    background: #f5f5f5 !important;
+    color: #111 !important;
+  }
+
+  .dep-board-item {
+    background: #ffffff !important;
+    border: 1px solid #999 !important;
+  }
+}
+
 .shortcut-list {
   width: 100%;
   border-collapse: collapse;

@@ -412,6 +412,62 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.locator("#btn-fps")).toHaveText("30fps");
   });
 
+  test("Phase 3: パターンダイヤ・一括操作・テンキー連続入力・余裕列・駅時刻表CSV・箱ダイヤ", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // ワークフロー「ダイヤ」で主=スジ図 / 副=時刻表・運用
+    await page.locator("#btn-wf-timetable").click();
+    await expect(page.locator("#primary-slot #panel-diagram")).toBeVisible();
+    await expect(page.locator("#bottom-body #panel-timetable")).toBeVisible();
+
+    // 1) パターンダイヤ: プレビュー → スジ図にプレビュー層表示 → 一括展開 → グループ削除 → Undo復元
+    await page.locator("#btn-subtab-pattern").click();
+    await page.locator("#pat-id").fill("pat-e2e");
+    await page.locator("#pat-name").fill("E2E日中");
+    await page.locator("#pat-first").fill("11:00");
+    await page.locator("#pat-last").fill("11:20");
+    await page.locator("#pat-headway").fill("10");
+    await page.locator("#btn-pat-preview").click();
+    await expect(page.locator("#diagram-preview-layer")).toBeAttached();
+    await page.locator("#btn-pat-apply").click();
+    await expect(page.getByTestId("status-banner")).toContainText("E2E日中");
+    await expect(page.locator('button[data-pat-del="pat-e2e"]')).toBeVisible();
+    await page.locator('button[data-pat-del="pat-e2e"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("削除");
+    await page.locator("#btn-undo").click();
+    await expect(page.locator('button[data-pat-del="pat-e2e"]')).toBeVisible();
+
+    // 2) 列車ダイヤ: 複数選択 → 一括シフト → 間隔複製、テンキー入力+Enter移動、余裕列確認
+    await page.locator("#btn-subtab-trains").click();
+    await expect(page.locator("#section-train-stops th", { hasText: "余裕" })).toBeVisible();
+    const initialCount = await page.locator("[data-pick-train]").count();
+    await page.locator("[data-batch-check]").first().check();
+    await expect(page.locator("#btn-batch-shift-plus")).toBeVisible();
+    await page.locator("#btn-batch-shift-plus").click();
+    await expect(page.getByTestId("status-banner")).toContainText("シフト");
+    await page.locator("#inp-batch-dup-cnt").fill("1");
+    await page.locator("#btn-batch-dup").click();
+    await expect(page.locator("[data-pick-train]")).toHaveCount(initialCount + 1);
+
+    const firstDep = page.locator('input[data-field="dep"]').first();
+    await firstDep.fill("0735");
+    await firstDep.press("Enter");
+    await expect(page.getByTestId("status-banner")).toContainText("時刻・停車設定を更新");
+
+    // 3) 箱ダイヤサブタブ表示確認
+    await page.locator("#btn-subtab-box-duty").click();
+    await expect(page.locator("#box-duty-svg")).toBeVisible();
+
+    // 4) 駅時刻表サブタブ表示・CSV 出力確認
+    await page.locator("#btn-subtab-station-tt").click();
+    await expect(page.locator(".printable-station-tt")).toBeVisible();
+    const dlPromise = page.waitForEvent("download");
+    await page.locator("#btn-stt-csv").click();
+    const dl = await dlPromise;
+    expect(dl.suggestedFilename()).toContain(".csv");
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

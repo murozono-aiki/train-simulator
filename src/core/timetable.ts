@@ -1,5 +1,10 @@
 import { sampleDemandField } from "./demand";
-import { computePhysicsLegTravelSec, computeRecommendedDwellSec } from "./scheduleModel";
+import {
+  computePhysicsLegTravelSec,
+  computeRecommendedDwellSec,
+  TIMETABLE_MAX_SEC,
+  TIMETABLE_MIN_SEC,
+} from "./scheduleModel";
 import {
   computeBestStationRoute,
   computeRoutePathWithWaypoints,
@@ -11,14 +16,19 @@ import {
 import type {
   DemandMap,
   DemandZone,
+  PatternTimetableRule,
   RouteWaypoint,
+  StationTimetableEntry,
+  StationTimetableView,
   Timetable,
+  TimetableDiagnostic,
   TimetableEvaluation,
   TrackGraph,
   TrackNode,
   TrainClass,
   TrainClassPreset,
   TrainClassStationRule,
+  TrainLegMargin,
   TrainSchedule,
   TrainsetSpec,
   TrainStop,
@@ -1952,4 +1962,550 @@ export function createCustomTrainSchedule(
     dutyNumber: params.dutyNumber,
     dutyOrder: params.dutyOrder,
   };
+}
+
+// ============================================================
+// Phase 3: パターンダイヤ・一括編集・リアルタイム警告・駅時刻表・余裕時分
+// ============================================================
+
+function shiftStopsClamped(stops: TrainStop[], deltaSec: number): TrainStop[] {
+  return stops.map((s) => ({
+    ...s,
+    arrivalSec: Math.max(TIMETABLE_MIN_SEC, Math.min(TIMETABLE_MAX_SEC, s.arrivalSec + deltaSec)),
+    departureSec: Math.max(TIMETABLE_MIN_SEC, Math.min(TIMETABLE_MAX_SEC, s.departureSec + deltaSec)),
+  }));
+}
+
+function nextUniqueTrainNumber(
+  used: Set<string>,
+  trainClass: TrainClass,
+  direction: "outbound" | "inbound",
+  seedIdx: number,
+): string {
+  const base =
+    trainClass === "express" ? 50 : trainClass === "rapid" ? 300 : trainClass === "deadhead" ? 900 : 100;
+  const prefix = trainClass === "deadhead" ? "回" : "";
+  for (let offset = 0; offset < 5000; offset++) {
+    let n = base + seedIdx * 2 + offset * 2;
+    if (direction === "outbound" && n % 2 === 0) n += 1;
+    if (direction === "inbound" && n % 2 === 1) n += 1;
+    const cand = `${prefix}${n}M`;
+    if (!used.has(cand)) {
+      used.add(cand);
+      return cand;
+    }
+  }
+  const fallback = `${prefix}${base + seedIdx}M`;
+  used.add(fallback);
+  return fallback;
+}
+
+/**
+ * パターンダイヤルールから展開されるプレビュー列車群・必要編成数を生成する（既存ダイヤは変更しない）。
+ */
+export function generatePatternPreviewTrains(
+  graph: TrackGraph,
+  timetable: Timetable,
+  rule: PatternTimetableRule,
+): { trains: TrainSchedule[]; requiredFleetCount: number; warnings: string[] } {
+  const warnings: string[] = [];
+  const headwaySec = Math.max(120, Math.round(rule.headwaySec));
+  const firstDep = Math.max(TIMETABLE_MIN_SEC, Math.min(TIMETABLE_MAX_SEC, Math.round(rule.firstDepSec)));
+  const lastDep = Math.max(firstDep, Math.min(TIMETABLE_MAX_SEC, Math.round(rule.lastDepSec)));
+  const turnbackDwell = Math.max(60, Math.round(rule.turnbackDwellSec ?? 240));
+  const classPreset = ensureClassPresets(graph)[rule.trainClass];
+
+  const baseOut = createCustomTrainSchedule(graph, {
+    id: `${rule.id}-tpl-out`,
+    number: "001M",
+    name: rule.name || "パターン",
+    trainClass: rule.trainClass,
+    startNodeId: rule.startNodeId,
+    endNodeId: rule.endNodeId,
+    departSec: firstDep,
+    waypoints: rule.waypoints,
+    classPreset,
+  });
+  if (!baseOut || baseOut.stops.length < 2) {
+    return { trains: [], requiredFleetCount: 0, warnings: ["指定した始発・終着間に到達可能な経路がありません。"] };
+  }
+
+  let baseIn: TrainSchedule | null = null;
+  if (rule.roundTrip) {
+    const outArr = baseOut.stops[baseOut.stops.length - 1].arrivalSec;
+    baseIn = createCustomTrainSchedule(graph, {
+      id: `${rule.id}-tpl-in`,
+      number: "002M",
+      name: rule.name || "パターン",
+      trainClass: rule.trainClass,
+      startNodeId: rule.endNodeId,
+      endNodeId: rule.startNodeId,
+      departSec: outArr + turnbackDwell,
+      waypoints: rule.waypoints ? [...rule.waypoints].reverse() : undefined,
+      classPreset,
+    });
+    if (!baseIn || baseIn.stops.length < 2) {
+      warnings.push("復路の到達経路が見つからないため、片道のみで展開します。");
+      baseIn = null;
+    }
+  }
+
+  const outDur = baseOut.stops[baseOut.stops.length - 1].arrivalSec - baseOut.stops[0].departureSec;
+  const inDur = baseIn
+    ? baseIn.stops[baseIn.stops.length - 1].arrivalSec - baseIn.stops[0].departureSec
+    : 0;
+  const cycleSec = baseIn ? outDur + turnbackDwell + inDur + turnbackDwell : outDur + turnbackDwell;
+  const requiredFleetCount = Math.max(1, Math.ceil(cycleSec / headwaySec));
+
+  const usedNumbers = new Set(
+    timetable.trains.filter((t) => t.patternGroupId !== rule.id).map((t) => t.number),
+  );
+  const trains: TrainSchedule[] = [];
+  let seq = 1;
+
+  for (let dep = firstDep; dep <= lastDep && trains.length < 240; dep += headwaySec) {
+    const delta = dep - firstDep;
+    const outStops = shiftStopsClamped(baseOut.stops, delta);
+    const outNum = nextUniqueTrainNumber(usedNumbers, baseOut.trainClass, baseOut.direction, seq);
+    trains.push({
+      ...baseOut,
+      id: `${rule.id}-o-${seq}`,
+      number: outNum,
+      name: rule.name || outNum,
+      stops: outStops,
+      patternGroupId: rule.id,
+      trainsetId: undefined,
+      dutyNumber: undefined,
+      dutyOrder: undefined,
+    });
+
+    if (baseIn) {
+      const inStops = shiftStopsClamped(baseIn.stops, delta);
+      if (inStops[0].departureSec <= TIMETABLE_MAX_SEC) {
+        const inNum = nextUniqueTrainNumber(usedNumbers, baseIn.trainClass, baseIn.direction, seq);
+        trains.push({
+          ...baseIn,
+          id: `${rule.id}-i-${seq}`,
+          number: inNum,
+          name: rule.name || inNum,
+          stops: inStops,
+          patternGroupId: rule.id,
+          trainsetId: undefined,
+          dutyNumber: undefined,
+          dutyOrder: undefined,
+        });
+      }
+    }
+    seq++;
+  }
+
+  return { trains, requiredFleetCount, warnings };
+}
+
+/**
+ * パターンルールをダイヤへ一括展開する（同一 rule.id が既存にある場合は差し替えて一括修正）。
+ */
+export function applyPatternToTimetable(
+  graph: TrackGraph,
+  timetable: Timetable,
+  rule: PatternTimetableRule,
+): { timetable: Timetable; addedCount: number; requiredFleetCount: number; warnings: string[] } {
+  const gen = generatePatternPreviewTrains(graph, timetable, rule);
+  if (gen.trains.length === 0) {
+    return { timetable, addedCount: 0, requiredFleetCount: 0, warnings: gen.warnings };
+  }
+  const kept = timetable.trains.filter((t) => t.patternGroupId !== rule.id);
+  const nextTrains = [...kept, ...gen.trains].sort(
+    (a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0),
+  );
+  return {
+    timetable: { ...timetable, trains: nextTrains },
+    addedCount: gen.trains.length,
+    requiredFleetCount: gen.requiredFleetCount,
+    warnings: gen.warnings,
+  };
+}
+
+/**
+ * パターンダイヤグループに属する列車を一括削除する。
+ */
+export function deletePatternGroup(timetable: Timetable, patternGroupId: string): Timetable {
+  const nextTrains = timetable.trains.filter((t) => t.patternGroupId !== patternGroupId);
+  return { ...timetable, trains: nextTrains };
+}
+
+/**
+ * 複数列車の全駅時刻を一括シフトする。
+ */
+export function shiftTrainsBatch(
+  timetable: Timetable,
+  trainIds: string[],
+  deltaSec: number,
+): Timetable {
+  if (trainIds.length === 0 || deltaSec === 0) return timetable;
+  const target = new Set(trainIds);
+  return {
+    ...timetable,
+    trains: timetable.trains.map((t) =>
+      target.has(t.id) ? { ...t, stops: shiftStopsClamped(t.stops, deltaSec) } : t,
+    ),
+  };
+}
+
+/**
+ * 選択列車群を指定間隔・回数で複製する（物理衝突を避けるため編成は未割当とする）。
+ */
+export function duplicateTrainsWithInterval(
+  _graph: TrackGraph,
+  timetable: Timetable,
+  trainIds: string[],
+  intervalSec: number,
+  repeatCount = 1,
+): { timetable: Timetable; createdIds: string[] } {
+  if (trainIds.length === 0 || repeatCount <= 0) {
+    return { timetable, createdIds: [] };
+  }
+  const target = new Set(trainIds);
+  const templates = timetable.trains.filter((t) => target.has(t.id));
+  if (templates.length === 0) {
+    return { timetable, createdIds: [] };
+  }
+  const usedNumbers = new Set(timetable.trains.map((t) => t.number));
+  const created: TrainSchedule[] = [];
+  const createdIds: string[] = [];
+  const stamp = Date.now().toString(36);
+  let seq = 1;
+  const reps = Math.max(1, Math.min(30, Math.round(repeatCount)));
+
+  for (let r = 1; r <= reps; r++) {
+    const delta = intervalSec * r;
+    for (const tpl of templates) {
+      const id = `tr-dup-${stamp}-${seq}`;
+      const num = nextUniqueTrainNumber(usedNumbers, tpl.trainClass, tpl.direction, seq + timetable.trains.length);
+      created.push({
+        ...tpl,
+        id,
+        number: num,
+        stops: shiftStopsClamped(tpl.stops, delta),
+        trainsetId: undefined,
+        dutyNumber: undefined,
+        dutyOrder: undefined,
+        patternGroupId: undefined,
+      });
+      createdIds.push(id);
+      seq++;
+    }
+  }
+
+  return {
+    timetable: { ...timetable, trains: [...timetable.trains, ...created] },
+    createdIds,
+  };
+}
+
+/**
+ * 選択列車群を一括削除する。
+ */
+export function deleteTrainsBatch(timetable: Timetable, trainIds: string[]): Timetable {
+  if (trainIds.length === 0) return timetable;
+  const target = new Set(trainIds);
+  return {
+    ...timetable,
+    trains: timetable.trains.filter((t) => !target.has(t.id)),
+  };
+}
+
+/**
+ * 列車の各駅間について、設定所要時間と物理基準運転時分（余裕係数なし）を比較する。
+ */
+export function computeTrainLegMargins(graph: TrackGraph, train: TrainSchedule): TrainLegMargin[] {
+  const margins: TrainLegMargin[] = [];
+  for (let i = 0; i < train.stops.length - 1; i++) {
+    const a = train.stops[i];
+    const b = train.stops[i + 1];
+    const scheduledSec = Math.max(0, b.arrivalSec - a.departureSec);
+    const wps = a.viaWaypoints ?? (i === 0 && train.stops.length === 2 ? train.waypoints : undefined);
+    const path = computeRoutePathWithWaypoints(graph, a.nodeId, b.nodeId, wps ?? []);
+    if (!path || path.length === 0) {
+      margins.push({
+        fromStopIndex: i,
+        toStopIndex: i + 1,
+        scheduledSec,
+        basePhysicsSec: scheduledSec,
+        marginSec: 0,
+        marginPct: 0,
+      });
+      continue;
+    }
+    const withMarginSec = computePhysicsLegTravelSec(path, train.trainClass, !a.pass, !b.pass, a.departureSec);
+    const basePhysicsSec = Math.max(30, Math.round(withMarginSec / 1.1));
+    const marginSec = scheduledSec - basePhysicsSec;
+    const marginPct = basePhysicsSec > 0 ? Math.round((marginSec / basePhysicsSec) * 100) : 0;
+    margins.push({
+      fromStopIndex: i,
+      toStopIndex: i + 1,
+      scheduledSec,
+      basePhysicsSec,
+      marginSec,
+      marginPct,
+    });
+  }
+  return margins;
+}
+
+/**
+ * ダイヤ編集中のリアルタイム警告（運転時隔・番線競合・最小折返し・物理所要超過・運用不整合）を O(N log N) で診断する。
+ */
+export function auditTimetableWarnings(
+  graph: TrackGraph,
+  timetable: Timetable,
+): TimetableDiagnostic[] {
+  const diags: TimetableDiagnostic[] = [];
+  const nodeGroupById = new Map<string, string>();
+  const groupNameById = new Map<string, string>();
+  for (const n of graph.nodes) {
+    const gid = n.stationGroupId ?? n.depotGroupId ?? n.id;
+    nodeGroupById.set(n.id, gid);
+    if (!groupNameById.has(gid)) groupNameById.set(gid, n.name);
+  }
+  for (const g of graph.stationGroups ?? []) {
+    groupNameById.set(g.id, g.name);
+  }
+
+  let seq = 1;
+  const pushDiag = (d: Omit<TimetableDiagnostic, "id">) => {
+    if (diags.length >= 120) return;
+    diags.push({ ...d, id: `diag-${seq++}` });
+  };
+
+  // 1) 同一駅グループ・同方向の発車間隔（< 120s） / 同一番線の停車時間重複
+  const depsByStationDir = new Map<string, Array<{ train: TrainSchedule; sec: number; gId: string }>>();
+  const staysByPlatform = new Map<string, Array<{ train: TrainSchedule; arr: number; dep: number; gId: string; plat: number }>>();
+
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    for (let i = 0; i < tr.stops.length; i++) {
+      const s = tr.stops[i];
+      if (s.pass) continue;
+      const gId = nodeGroupById.get(s.nodeId) ?? s.nodeId;
+      if (i < tr.stops.length - 1) {
+        const key = `${gId}:${tr.direction}`;
+        const list = depsByStationDir.get(key);
+        if (list) list.push({ train: tr, sec: s.departureSec, gId });
+        else depsByStationDir.set(key, [{ train: tr, sec: s.departureSec, gId }]);
+      }
+      const pKey = `${gId}:${s.platform}`;
+      const pList = staysByPlatform.get(pKey);
+      const item = { train: tr, arr: s.arrivalSec, dep: Math.max(s.arrivalSec + 10, s.departureSec), gId, plat: s.platform };
+      if (pList) pList.push(item);
+      else staysByPlatform.set(pKey, [item]);
+    }
+  }
+
+  for (const list of depsByStationDir.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => a.sec - b.sec);
+    for (let i = 0; i < list.length - 1; i++) {
+      const cur = list[i];
+      const nxt = list[i + 1];
+      if (cur.train.id === nxt.train.id) continue;
+      const gap = nxt.sec - cur.sec;
+      if (gap < 120) {
+        pushDiag({
+          kind: "headway",
+          severity: gap < 60 ? "error" : "warn",
+          trainIds: [cur.train.id, nxt.train.id],
+          stationGroupId: cur.gId,
+          message: `時隔不足（${Math.round(gap)}秒）: ${groupNameById.get(cur.gId) ?? cur.gId} で ${cur.train.number} → ${nxt.train.number}`,
+        });
+      }
+    }
+  }
+
+  for (const list of staysByPlatform.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => a.arr - b.arr);
+    for (let i = 0; i < list.length - 1; i++) {
+      const cur = list[i];
+      const nxt = list[i + 1];
+      if (cur.train.id === nxt.train.id) continue;
+      if (cur.train.trainsetId && cur.train.trainsetId === nxt.train.trainsetId) continue;
+      if (nxt.arr < cur.dep) {
+        pushDiag({
+          kind: "platform",
+          severity: "error",
+          trainIds: [cur.train.id, nxt.train.id],
+          stationGroupId: cur.gId,
+          message: `番線競合: ${groupNameById.get(cur.gId) ?? cur.gId} ${cur.plat}番線で ${cur.train.number} と ${nxt.train.number} が重複`,
+        });
+      }
+    }
+  }
+
+  // 2) 同一編成の折返し時間不足・駅/番線不一致
+  const bySet = new Map<string, TrainSchedule[]>();
+  for (const tr of timetable.trains) {
+    if (!tr.trainsetId || tr.isSpare || tr.stops.length < 2) continue;
+    const list = bySet.get(tr.trainsetId);
+    if (list) list.push(tr);
+    else bySet.set(tr.trainsetId, [tr]);
+  }
+  for (const [setId, list] of bySet.entries()) {
+    list.sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+    for (let i = 0; i < list.length - 1; i++) {
+      const prevTr = list[i];
+      const nextTr = list[i + 1];
+      const prevLast = prevTr.stops[prevTr.stops.length - 1];
+      const nextFirst = nextTr.stops[0];
+      const gap = nextFirst.departureSec - prevLast.arrivalSec;
+      const gA = nodeGroupById.get(prevLast.nodeId) ?? prevLast.nodeId;
+      const gB = nodeGroupById.get(nextFirst.nodeId) ?? nextFirst.nodeId;
+      if (prevLast.nodeId !== nextFirst.nodeId) {
+        pushDiag({
+          kind: "duty_continuity",
+          severity: gA === gB ? "warn" : "error",
+          trainIds: [prevTr.id, nextTr.id],
+          stationGroupId: gA,
+          message:
+            gA === gB
+              ? `折返し番線不一致（${setId}）: ${prevTr.number}(${prevLast.platform}番) → ${nextTr.number}(${nextFirst.platform}番)`
+              : `運用駅不一致（${setId}）: ${prevTr.number}終着(${groupNameById.get(gA) ?? gA}) ≠ ${nextTr.number}始発(${groupNameById.get(gB) ?? gB})`,
+        });
+      }
+      if (gap < 120) {
+        pushDiag({
+          kind: "turnback",
+          severity: gap < 0 ? "error" : "warn",
+          trainIds: [prevTr.id, nextTr.id],
+          stationGroupId: gA,
+          message:
+            gap < 0
+              ? `折返し時刻逆転（${setId}）: ${prevTr.number} → ${nextTr.number}（${Math.round(gap)}秒）`
+              : `折返し時間不足（${setId}）: ${prevTr.number} → ${nextTr.number}（${Math.round(gap)}秒）`,
+        });
+      }
+    }
+  }
+
+  // 3) 物理所要時間超過（設定所要時間が基準時分を下回る区間）
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    if (diags.length >= 120) break;
+    const margins = computeTrainLegMargins(graph, tr);
+    const bad = margins.find((m) => m.marginSec < -5);
+    if (bad) {
+      pushDiag({
+        kind: "physics_speed",
+        severity: "warn",
+        trainIds: [tr.id],
+        message: `所要時間不足: ${tr.number} 第${bad.fromStopIndex + 1}区間（設定 ${bad.scheduledSec}秒 < 基準 ${bad.basePhysicsSec}秒）`,
+      });
+    }
+  }
+
+  return diags;
+}
+
+/**
+ * 指定駅グループの発着時刻表（方面別・時間帯別）を構築する。
+ */
+export function buildStationTimetable(
+  graph: TrackGraph,
+  timetable: Timetable,
+  stationGroupId: string,
+  options?: { includeDeadhead?: boolean },
+): StationTimetableView {
+  const nodeGroupById = new Map<string, string>();
+  const groupNameById = new Map<string, string>();
+  for (const n of graph.nodes) {
+    const gid = n.stationGroupId ?? n.depotGroupId ?? n.id;
+    nodeGroupById.set(n.id, gid);
+    if (!groupNameById.has(gid)) groupNameById.set(gid, n.name);
+  }
+  for (const g of graph.stationGroups ?? []) {
+    groupNameById.set(g.id, g.name);
+  }
+
+  const outboundByHour: Record<number, StationTimetableEntry[]> = {};
+  const inboundByHour: Record<number, StationTimetableEntry[]> = {};
+  const allEntries: StationTimetableEntry[] = [];
+  const includeDh = Boolean(options?.includeDeadhead);
+
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    const isDh = Boolean(tr.isDeadhead || tr.trainClass === "deadhead");
+    if (isDh && !includeDh) continue;
+    const lastStop = tr.stops[tr.stops.length - 1];
+    const destGid = nodeGroupById.get(lastStop.nodeId) ?? lastStop.nodeId;
+    const destName = groupNameById.get(destGid) ?? destGid;
+
+    for (let i = 0; i < tr.stops.length - 1; i++) {
+      const s = tr.stops[i];
+      if (s.pass) continue;
+      const gId = nodeGroupById.get(s.nodeId) ?? s.nodeId;
+      if (gId !== stationGroupId) continue;
+      const depSec = Math.max(0, Math.floor(s.departureSec));
+      const hour = Math.floor(depSec / 3600);
+      const minute = Math.floor((depSec % 3600) / 60);
+      const second = depSec % 60;
+      const entry: StationTimetableEntry = {
+        trainId: tr.id,
+        number: tr.number,
+        trainClass: tr.trainClass,
+        direction: tr.direction,
+        departureSec: depSec,
+        hour,
+        minute,
+        second,
+        destinationName: destName,
+        platform: s.platform,
+        isDeadhead: isDh,
+      };
+      allEntries.push(entry);
+      const bucket = tr.direction === "outbound" ? outboundByHour : inboundByHour;
+      if (!bucket[hour]) bucket[hour] = [];
+      bucket[hour].push(entry);
+    }
+  }
+
+  allEntries.sort((a, b) => a.departureSec - b.departureSec);
+  for (const bucket of [outboundByHour, inboundByHour]) {
+    for (const h of Object.keys(bucket)) {
+      bucket[Number(h)].sort((a, b) => a.departureSec - b.departureSec);
+    }
+  }
+
+  return {
+    stationGroupId,
+    stationName: groupNameById.get(stationGroupId) ?? stationGroupId,
+    outboundByHour,
+    inboundByHour,
+    allEntries,
+  };
+}
+
+/**
+ * 駅時刻表を UTF-8 BOM 付き CSV 形式で出力する。
+ */
+export function exportStationTimetableCsv(
+  graph: TrackGraph,
+  timetable: Timetable,
+  stationGroupId: string,
+  options?: { includeDeadhead?: boolean },
+): string {
+  const view = buildStationTimetable(graph, timetable, stationGroupId, options);
+  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const lines = ["駅名,方面,発車時刻,種別,列車番号,行先,番線"];
+  for (const e of view.allEntries) {
+    const dirLbl = e.direction === "outbound" ? "下り" : "上り";
+    const hhmmss = `${String(e.hour).padStart(2, "0")}:${String(e.minute).padStart(2, "0")}:${String(e.second).padStart(2, "0")}`;
+    const clsLbl =
+      e.trainClass === "express" ? "特急" : e.trainClass === "rapid" ? "快速" : e.trainClass === "deadhead" ? "回送" : "普通";
+    lines.push(
+      [view.stationName, dirLbl, hhmmss, clsLbl, e.number, e.destinationName, `${e.platform}番線`]
+        .map(esc)
+        .join(","),
+    );
+  }
+  return `\uFEFF${lines.join("\r\n")}`;
 }

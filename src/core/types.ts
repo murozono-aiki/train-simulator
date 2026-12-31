@@ -242,6 +242,8 @@ export interface TrainSchedule {
   dutyNumber?: string;
   /** 同一編成内での運用順序（1始まり） */
   dutyOrder?: number;
+  /** パターンダイヤ展開由来のグループ識別子（一括修正・削除用） */
+  patternGroupId?: string;
 }
 
 /**
@@ -525,4 +527,67 @@ export interface TnetSummary {
   trainCount: number;
   totalLengthKm: number;
   scenarioName: string;
+}
+
+/** パターンダイヤ作成ルール */
+export interface PatternTimetableRule {
+  id: string;
+  name: string;
+  trainClass: TrainClass;
+  startNodeId: string;
+  endNodeId: string;
+  waypoints?: RouteWaypoint[];
+  firstDepSec: number;
+  lastDepSec: number;
+  headwaySec: number;
+  roundTrip?: boolean;
+  turnbackDwellSec?: number;
+}
+
+/** ダイヤ編集中のリアルタイム診断結果（編集は阻害しない） */
+export type TimetableDiagnosticKind =
+  | "headway"
+  | "platform"
+  | "turnback"
+  | "physics_speed"
+  | "duty_continuity";
+
+export interface TimetableDiagnostic {
+  id: string;
+  kind: TimetableDiagnosticKind;
+  severity: "warn" | "error";
+  trainIds: string[];
+  stationGroupId?: string;
+  message: string;
+}
+
+export interface StationTimetableEntry {
+  trainId: string;
+  number: string;
+  trainClass: TrainClass;
+  direction: "outbound" | "inbound";
+  departureSec: number;
+  hour: number;
+  minute: number;
+  second: number;
+  destinationName: string;
+  platform: number;
+  isDeadhead: boolean;
+}
+
+export interface StationTimetableView {
+  stationGroupId: string;
+  stationName: string;
+  outboundByHour: Record<number, StationTimetableEntry[]>;
+  inboundByHour: Record<number, StationTimetableEntry[]>;
+  allEntries: StationTimetableEntry[];
+}
+
+export interface TrainLegMargin {
+  fromStopIndex: number;
+  toStopIndex: number;
+  scheduledSec: number;
+  basePhysicsSec: number;
+  marginSec: number;
+  marginPct: number;
 }
