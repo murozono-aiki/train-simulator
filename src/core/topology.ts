@@ -1254,6 +1254,8 @@ export interface RoutePathEdge {
   reversed: boolean;
   fromNodeId: string;
   toNodeId: string;
+  /** このステップの開始ノードでスイッチバック（進行方向反転）を行うか */
+  switchbackAtStart?: boolean;
 }
 
 export interface ComputeRouteOptions {
@@ -1263,6 +1265,8 @@ export interface ComputeRouteOptions {
   /** true の場合、手前信号未設置の対向分岐も通過可能とみなす（到達診断の要因分類用） */
   ignoreUnprotectedTurnouts?: boolean;
   enforceContinuity?: boolean;
+  /** true の場合、折返し可能ノードでのスイッチバック（方向転換）をペナルティ付きで許可 */
+  allowSwitchback?: boolean;
 }
 
 function hasSignalInDirection(
@@ -1375,8 +1379,13 @@ export function computeRoutePath(
     }
 
     const curNode = nodeById.get(curNodeId);
+    const canReverseHere = Boolean(
+      options.allowSwitchback &&
+      curNode &&
+      (curNode.canTurnback || curNode.kind === "depot" || curNode.kind === "bumper"),
+    );
     const resetAtStation = Boolean(
-      inEdgeId && curNode && (curNode.kind === "station" || curNode.kind === "depot"),
+      inEdgeId && curNode && (curNode.kind === "station" || curNode.kind === "depot" || curNode.canTurnback),
     );
 
     for (let i = 0; i < inc.length; i++) {
@@ -1396,32 +1405,42 @@ export function computeRoutePath(
         reversed = true;
       }
       if (!nextId) continue;
-      // 同一エッジ即座折り返しは禁止
-      if (edge.id === inEdgeId) continue;
 
-      if (inTangent) {
+      let isSwitchback = false;
+      if (edge.id === inEdgeId) {
+        if (!canReverseHere) continue;
+        isSwitchback = true;
+      } else if (inTangent) {
         const outTanRaw = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, reversed ? 1 : 0).tangent;
         const outTangent = reversed ? { x: -outTanRaw.x, y: -outTanRaw.y } : outTanRaw;
         if (inTangent.x * outTangent.x + inTangent.y * outTangent.y < -0.15) {
-          continue;
+          if (!canReverseHere) continue;
+          isSwitchback = true;
         }
       }
 
       const dir: "forward" | "backward" = reversed ? "backward" : "forward";
       const nextProt = hasSignalInDirection(sigByEdge, edge.id, dir)
         ? "1"
-        : resetAtStation
+        : resetAtStation || isSwitchback
           ? "0"
           : protBit;
       const nextKey = `${nextId}|${edge.id}|${nextProt}`;
       if (visited.has(nextKey)) continue;
       const penalty = options.penalizedEdgeIds?.has(edge.id) ? 4.0 : 1.0;
-      const alt = curDist + Math.max(1, edge.lengthM) * penalty;
+      const sbPenalty = isSwitchback ? 2500 : 0;
+      const alt = curDist + Math.max(1, edge.lengthM) * penalty + sbPenalty;
       if (alt < (dist.get(nextKey) ?? Number.POSITIVE_INFINITY)) {
         dist.set(nextKey, alt);
         prev.set(nextKey, {
           prevKey: curKey,
-          step: { edge, reversed, fromNodeId: curNodeId, toNodeId: nextId },
+          step: {
+            edge,
+            reversed,
+            fromNodeId: curNodeId,
+            toNodeId: nextId,
+            ...(isSwitchback ? { switchbackAtStart: true } : {}),
+          },
         });
       }
     }
@@ -1460,7 +1479,12 @@ export function computeRoutePathWithWaypoints(
   options: ComputeRouteOptions = {},
 ): RoutePathEdge[] | null {
   if (waypoints.length === 0) {
-    return computeRoutePath(graph, fromNodeId, toNodeId, options);
+    const direct = computeRoutePath(graph, fromNodeId, toNodeId, options);
+    if (direct !== null) return direct;
+    if (options.allowSwitchback === undefined) {
+      return computeRoutePath(graph, fromNodeId, toNodeId, { ...options, allowSwitchback: true });
+    }
+    return null;
   }
 
   let curNodeId = fromNodeId;
@@ -1584,22 +1608,33 @@ export function computeBestStationRoute(
 ): StationRouteMatch | null {
   const fromCandidates = resolveRouteNodeCandidates(graph, fromRefId, Boolean(options.pinFromNode));
   const toCandidates = resolveRouteNodeCandidates(graph, toRefId, Boolean(options.pinToNode));
-  let best: StationRouteMatch | null = null;
-
-  for (const fId of fromCandidates) {
-    for (const tId of toCandidates) {
-      if (fId === tId && waypoints.length === 0) continue;
-      const path = computeRoutePathWithWaypoints(graph, fId, tId, waypoints, options);
-      if (!path || path.length === 0) continue;
-      let distM = 0;
-      for (const s of path) distM += Math.max(1, s.edge.lengthM);
-      if (!best || distM < best.distanceM) {
-        best = { fromNodeId: fId, toNodeId: tId, path, distanceM: distM };
+  const runPass = (passOpts: ComputeRouteOptions): StationRouteMatch | null => {
+    let found: StationRouteMatch | null = null;
+    for (const fId of fromCandidates) {
+      for (const tId of toCandidates) {
+        if (fId === tId && waypoints.length === 0) continue;
+        const path = computeRoutePathWithWaypoints(graph, fId, tId, waypoints, passOpts);
+        if (!path || path.length === 0) continue;
+        let distM = 0;
+        for (const s of path) {
+          distM += Math.max(1, s.edge.lengthM) + (s.switchbackAtStart ? 2500 : 0);
+        }
+        if (!found || distM < found.distanceM) {
+          found = { fromNodeId: fId, toNodeId: tId, path, distanceM: distM };
+        }
       }
     }
-  }
+    return found;
+  };
 
-  return best;
+  if (options.allowSwitchback === true) {
+    return runPass(options);
+  }
+  const direct = runPass({ ...options, allowSwitchback: false });
+  if (direct || options.allowSwitchback === false) {
+    return direct;
+  }
+  return runPass({ ...options, allowSwitchback: true });
 }
 
 export interface ReachableNodeResult {

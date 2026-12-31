@@ -49,6 +49,7 @@ export type CanvasTool =
   | "place-depot"
   | "place-signal"
   | "pick-waypoint"
+  | "edit-demand"
   | "delete";
 
 export type SelectTargetFilter = "all" | "non-track" | "track" | "station" | "signal" | "train";
@@ -101,6 +102,7 @@ export interface MapCanvasOptions {
   onPlaceDepot: (point: Point2D, snap: SnapTarget | null) => void;
   onPlaceSignal: (edgeId: string, t: number, dir: "forward" | "backward" | "both") => void;
   onPickWaypoint: (wp: Omit<RouteWaypoint, "id">) => void;
+  onEditDemandClick?: (worldPos: Point2D) => void;
   onDeleteTarget: (kind: "edge" | "node" | "signal", id: string) => void;
 }
 
@@ -135,7 +137,10 @@ export class MapCanvasRenderer {
   private latestSim: SimulationState | null = null;
 
   private fieldCanvas: HTMLCanvasElement | null = null;
-  private cachedFieldSeed: number | null = null;
+  private cachedFieldRef: DemandField | null = null;
+  private cachedFieldShowDemand: boolean | null = null;
+  private fieldIdMap = new WeakMap<DemandField, number>();
+  private nextFieldId = 1;
 
   // 静的背景・軌道レイヤ用オフスクリーンキャッシュ
   private staticLayerCanvas: HTMLCanvasElement | null = null;
@@ -312,7 +317,8 @@ export class MapCanvasRenderer {
     }
     fctx.putImageData(img, 0, 0);
     this.fieldCanvas = c;
-    this.cachedFieldSeed = field.seed * 10 + (this.opts.showDemand ? 1 : 0);
+    this.cachedFieldRef = field;
+    this.cachedFieldShowDemand = this.opts.showDemand;
   }
 
   private getSignalScreenPos(
@@ -473,6 +479,12 @@ export class MapCanvasRenderer {
       }
 
       if (!this.latestGraph) return;
+
+      // 需要・地形編集モード
+      if (this.opts.tool === "edit-demand") {
+        this.opts.onEditDemandClick?.(world);
+        return;
+      }
 
       // 経由地ピックモード
       if (this.opts.tool === "pick-waypoint") {
@@ -886,6 +898,16 @@ export class MapCanvasRenderer {
     return id;
   }
 
+  private getFieldId(field: DemandField | undefined): number {
+    if (!field) return 0;
+    let id = this.fieldIdMap.get(field);
+    if (!id) {
+      id = this.nextFieldId++;
+      this.fieldIdMap.set(field, id);
+    }
+    return id;
+  }
+
   private buildStaticLayerKey(
     graph: TrackGraph,
     width: number,
@@ -908,6 +930,7 @@ export class MapCanvasRenderer {
       : "";
     return [
       this.getGraphId(graph),
+      this.getFieldId(this.latestDemand?.demandField),
       this.latestDemand?.demandField?.seed ?? 0,
       width,
       height,
@@ -1072,8 +1095,11 @@ export class MapCanvasRenderer {
 
   private drawTerrainAndDemand(ctx: CanvasRenderingContext2D, demand: DemandMap) {
     if (demand.demandField) {
-      const cacheKey = demand.demandField.seed * 10 + (this.opts.showDemand ? 1 : 0);
-      if (!this.fieldCanvas || this.cachedFieldSeed !== cacheKey) {
+      if (
+        !this.fieldCanvas ||
+        this.cachedFieldRef !== demand.demandField ||
+        this.cachedFieldShowDemand !== this.opts.showDemand
+      ) {
         this.buildFieldCache(demand.demandField);
       }
       if (this.fieldCanvas) {
@@ -1226,7 +1252,7 @@ export class MapCanvasRenderer {
     // 同色の連続サンプル区間を1回の stroke にバッチ化して高速描画
     ctx.lineWidth = (isSelected ? 2.4 : isCrossover ? 2.1 : 1.55) / this.zoom;
     const fixedColor = hasSuspension
-      ? "#9b2c2c"
+      ? "#be185d"
       : hasSignalFault
         ? "#b45309"
         : isCrossover
@@ -1765,7 +1791,8 @@ export class MapCanvasRenderer {
         ctx.font = `bold ${fs}px monospace`;
         const delayMin = Math.floor(tr.delaySec / 60);
         const paceTag = tr.pacingActive ? " 調整" : "";
-        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}`;
+        const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
+        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${congTag}`;
         const tw = ctx.measureText(label).width;
         const lx = tr.position.x - tw / 2 - 20;
         const ly = tr.position.y - Math.max(120, 14 / this.zoom);

@@ -8,6 +8,42 @@
 
 ---
 
+## [1.3.0] - 2026-12-31
+
+### 変更内容
+- **スイッチバック（特殊運行形態）対応**:
+  - `TrainStop.switchback?`・`RoutePathEdge.switchbackAtStart?`・`computeRoutePathWithWaypoints` での折返しペナルティ付き自動フォールバック（`allowSwitchback: true`）を実装。
+  - `createCustomTrainSchedule` でスイッチバック駅を自動検出し、`pass: false, turnback: true, switchback: true`・最小停車 `90s` を設定。`updateTrainStopTimes` でも通過化を防止。
+  - `applyInPlacePlatformTurnback` で同一エッジ逆走退出（単線・Z型スイッチバック）に対応し、スジ図に `⇄` マーカー、時刻表に `[SB⇄]` バッジ、`配線・設備` に `折返し／スイッチバック可能駅` トグルを追加。
+- **Phase 4（ウィンドウ分離・マルチディスプレイ）**:
+  - `src/client/popoutManager.ts`（新規）: DOM ポータル方式による別ウィンドウ分離（`popup`）および Document Picture-in-Picture（`pip`・対応ブラウザのみ）を実装。親子連動クローズ、子ウィンドウのリサイズ追従、戻す／前面へプレースホルダー表示、クロスレルム安全な `tagName` 判定を導入。
+- **Phase 5（カスタム需要・大規模・過密化・圧縮保存）**:
+  - `DemandField` にパラメトリック表現（`nuclei?`, `terrainStrength?`, `terrainEdits?`, `parametricOnly?`）を追加し、`createBlankDemandMap` / `addOrUpdateDemandNucleus` / `removeDemandNucleus` / `applyTerrainBrush` を実装。`mapCanvas.ts` の `fieldCanvas` キャッシュをオブジェクト参照/`WeakMap` ベースへ刷新。
+  - `#btn-map-setup` / `#map-setup-modal`（42×26 / 70×44 / 100×62.5km / カスタム、ランダム・カスタム・白紙、駅数 0/8/16/24/30＋複々線、標準/都市部高頻度日中8分ダイヤ）と `需要編集` ツールを追加。
+  - `.tnet` のパラメトリック省略保存（`TNET_MAX_BYTES = 4MB` / 圧縮上限 `512KB`）および `worker/routes/routes.ts` での D1 `gz:`（gzip + base64）透過圧縮・展開を実装。
+- **Phase 6（運転整理・スジ図3色・評価レポート・乗務員・OuDia互換）**:
+  - スジ図 `#diagram-dynamic-layer` に遅延（`>20s`）・抑止・故障列車の予測スジ（橙破線 `#d97706`）を描画し、マップの線区不通ハイライトを `#be185d` へ強化。
+  - 運行整理アクション 4 種（`EXTRA_STOP` / `SKIP_STOP` / `DELAY_DEPARTURE` / `CHANGE_PLATFORM_LIVE` + 不可理由ツールチップ `canChangePlatformLive`）、接続待ち（`connectionWait`）、混雑率推定・ラベル表示、支障シード再現、時刻ジャンプ（`fastForwardSimulationTo`）とスナップショット巻戻し（最大20件）、運行評価レポート（`#report-modal`）を追加。
+  - `src/core/crew.ts`（新規・既定 OFF 警告専用）および `src/core/oudia.ts`（新規・`.oud`/`.oud2` インポート・エクスポート）を実装。
+- `tests/unit/switchback.test.ts`・`tests/unit/phase5.test.ts`・`tests/unit/phase6.test.ts`（新規）、`tests/integration/routes.test.ts`（D1 `gz:` 往復）、`tests/e2e/sujimia.spec.ts`（Phase 4–6）を追加。
+- `package.json`・`worker/index.ts`・`docs/records/ROADMAP.md` を `1.3.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-026: スイッチバック折返しの明示フラグと通過禁止保証
+- **背景**: 折返し可能駅や単線・Z型配線で進行方向反転を伴う運行経路に対応するため、経路探索と物理シミュレーション・時刻表編集の整合を保つ必要があった。
+- **決定**: 探索時に `+2500m` の折返しペナルティ付きフォールバック（`allowSwitchback`）でスイッチバック経路を自動検出し、`TrainStop.switchback` で通過不可・最小停車90秒を強制する。
+
+#### ADR-027: 大規模カスタム需要のパラメトリック `.tnet` と D1 `gz:` 透過圧縮
+- **背景**: Phase 0 ベンチマークで 30駅・300本時の非圧縮 JSON が `1367.7 KB`（gzip `108.9 KB`）と旧 `512 KB` 上限を超過した。
+- **決定**: `.tnet` JSON 保存時に `nuclei` を持つ `demandField` の 3 グリッド配列を省略して読込時に再構築する。加えて Workers API（D1 保存時）で 200 KB 超のペイロードを `gz:<base64>` として gzip 圧縮保存（上限: 圧縮後 512 KB / 展開後 4 MB）し、互換性と容量余裕を両立する。
+
+#### ADR-028: 予測スジ3色化・Phase 6 運行整理拡張・乗務員警告モード（既定OFF）・OuDia 互換
+- **背景**: 現実の運転整理に近い体験と既存ダイヤ作成ソフト（OuDia 系）との相互運用を提供しつつ、スジミアの「警告と禁止を分ける」「ゼロ依存軽量」原則を維持する必要がある。
+- **決定**: 予測スジは動的層へ橙破線で追加描画し、乗務員運用は抑止せず警告のみ（既定 OFF）、`.oud`/`.oud2` は追加依存なしの純粋 TypeScript パーサ／エクスポータとして実装する。
+
+---
+
 ## [1.2.0] - 2026-12-31
 
 ### 変更内容

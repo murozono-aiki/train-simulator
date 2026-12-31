@@ -762,7 +762,11 @@ export function updateTrainStopTimes(
       const oldStop = tr.stops[stopIndex];
       if (!oldStop) return tr;
 
-      const nextPass = patch.pass !== undefined ? patch.pass : oldStop.pass;
+      const nextPass = oldStop.switchback
+        ? false
+        : patch.pass !== undefined
+          ? patch.pass
+          : oldStop.pass;
       let nextPassSpec = patch.passTimeSpecified !== undefined ? patch.passTimeSpecified : oldStop.passTimeSpecified;
       let nextArr = patch.arrivalSec ?? oldStop.arrivalSec;
       let nextDep = patch.departureSec ?? oldStop.departureSec;
@@ -1881,8 +1885,18 @@ export function createCustomTrainSchedule(
     const isEnd = i === stopNodes.length - 1;
     const gId = getNodeGroupId(graph, node.id);
     const rule = preset.stationRules[gId];
+
+    // 経路上でこの途中駅ノードにスイッチバック（方向転換）があるか判定
+    let isSwitchbackHere = false;
+    if (!isStart && !isEnd) {
+      const idxInPath = path.findIndex((st) => st.fromNodeId === node.id && st.switchbackAtStart);
+      if (idxInPath >= 0) {
+        isSwitchbackHere = true;
+      }
+    }
+
     const pass =
-      isStart || isEnd
+      isStart || isEnd || isSwitchbackHere
         ? false
         : rule
           ? !rule.stop
@@ -1900,7 +1914,7 @@ export function createCustomTrainSchedule(
     }
 
     const isMajor = (node.platformCount ?? 1) >= 2 || Boolean(node.hasPassingSiding);
-    const dwell = pass
+    const baseDwell = pass
       ? 0
       : computeRecommendedDwellSec({
           timeSec: cursorSec,
@@ -1911,6 +1925,7 @@ export function createCustomTrainSchedule(
           isDepot: node.kind === "depot",
           isOvertake: false,
         });
+    const dwell = isSwitchbackHere ? Math.max(90, baseDwell) : baseDwell;
 
     if (occ && !pass && node.kind === "station" && node.stationGroupId) {
       const prevNodeId = !isStart ? stops[i - 1].nodeId : undefined;
@@ -1940,7 +1955,8 @@ export function createCustomTrainSchedule(
       pass,
       passTimeSpecified: pass ? false : undefined,
       platform: node.stablingSlot ?? node.platformNumber ?? (direction === "outbound" ? 2 : 3),
-      turnback: isEnd && stops.length > 0,
+      turnback: (isEnd && stops.length > 0) || isSwitchbackHere,
+      ...(isSwitchbackHere ? { switchback: true } : {}),
     });
     cursorSec += dwell;
   }

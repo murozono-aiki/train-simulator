@@ -1,11 +1,12 @@
-import { synthesizeDemandFieldFromZones } from "./demand";
+import { rebuildDemandFieldGrids, synthesizeDemandFieldFromZones } from "./demand";
 import type { TnetDocument, TnetSummary } from "./types";
 
 export const TNET_MAGIC = new Uint8Array([0x54, 0x4e, 0x45, 0x54]); // "TNET"
 export const TNET_VERSION = 1;
 export const TNET_FLAG_RAW_JSON = 0;
 export const TNET_FLAG_GZIP_JSON = 1;
-export const TNET_MAX_BYTES = 512 * 1024; // 512 KB
+export const TNET_MAX_BYTES = 4 * 1024 * 1024; // 4 MB（非圧縮JSON上限）
+export const TNET_MAX_COMPRESSED_BYTES = 512 * 1024; // 512 KB（gzip後上限）
 
 export type TnetParseResult =
   | { ok: true; document: TnetDocument; formatDetected: "tnet-gzip" | "tnet-raw" | "json" }
@@ -163,12 +164,21 @@ export function validateTnetDocument(raw: unknown): TnetParseResult {
     }
   }
 
-  // 旧 v1 互換: demandField が無ければ zones から滑らかな連続場を補完
+  // 旧 v1 互換: demandField が無ければ zones から補完 / parametricOnly なら nuclei から再構築
   const doc = raw as TnetDocument;
   if (!doc.demandMap.demandField) {
     doc.demandMap = {
       ...doc.demandMap,
       demandField: synthesizeDemandFieldFromZones(doc.demandMap),
+    };
+  } else if (
+    doc.demandMap.demandField.parametricOnly ||
+    (doc.demandMap.demandField.nuclei &&
+      doc.demandMap.demandField.originGrid.length === 0)
+  ) {
+    doc.demandMap = {
+      ...doc.demandMap,
+      demandField: rebuildDemandFieldGrids(doc.demandMap.demandField),
     };
   }
 
@@ -180,7 +190,25 @@ export function validateTnetDocument(raw: unknown): TnetParseResult {
 }
 
 export function serializeTnetJson(doc: TnetDocument): string {
-  return JSON.stringify(doc, (_key, value) => {
+  // パラメトリック情報（nuclei）がある場合は巨大な 3 配列を省略して軽量保存する
+  const field = doc.demandMap.demandField;
+  const compactDoc: TnetDocument =
+    field && field.nuclei
+      ? {
+          ...doc,
+          demandMap: {
+            ...doc.demandMap,
+            demandField: {
+              ...field,
+              originGrid: [],
+              destGrid: [],
+              elevationGrid: [],
+              parametricOnly: true,
+            },
+          },
+        }
+      : doc;
+  return JSON.stringify(compactDoc, (_key, value) => {
     // JSON で表現できない Infinity（直線区間の曲率半径）を安全に正規化
     if (typeof value === "number" && !Number.isFinite(value)) {
       return 999999;

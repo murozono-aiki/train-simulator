@@ -1,5 +1,9 @@
 import { getCachedArcLengthTable, sampleByDistance } from "./bezier";
-import { computeDynamicBoardingDwellSec, TIMETABLE_MIN_SEC } from "./scheduleModel";
+import {
+  computeDynamicBoardingDwellSec,
+  getTimeOfDayDemandFactor,
+  TIMETABLE_MIN_SEC,
+} from "./scheduleModel";
 import {
   buildBlockOccupancies,
   computeEffectiveSpeedLimitKmh,
@@ -594,6 +598,7 @@ export function stepSimulation(
   let fleetTopologyChanged = !prev.parkedTrainsets || !prev.depots;
   const activeForSignal: TrainRuntimeState[] = [];
   const workingInitialStatuses = workingTrains.map((wt) => wt.status);
+  const substepPrevStatuses = [...workingInitialStatuses];
 
   let signalAspects = state.signalAspects ?? computeSignalAspects(graph, state.trains, state.incidents);
 
@@ -630,6 +635,25 @@ export function stepSimulation(
       train.traveledEdges = opp
         ? [{ edgeId: opp.id, reversed: opp.fromNodeId === firstStep.fromNodeId, lengthM: opp.lengthM }]
         : [];
+      const lut = getCachedArcLengthTable(arrivedEdge);
+      const samp = sampleByDistance(lut, train.distanceOnEdgeM);
+      train.edgeT = samp.t;
+      train.position = samp.point;
+      train.headingRad = Math.atan2(
+        train.edgeReversed ? -samp.tangent.y : samp.tangent.y,
+        train.edgeReversed ? -samp.tangent.x : samp.tangent.x,
+      );
+      return true;
+    }
+    // 同一エッジ逆向き退出（単一ホーム・頭端式引上線・Z型スイッチバック）
+    if (nextEdge.id === arrivedEdge.id && firstStep.reversed === !arrivedReversed) {
+      const trainLenM = computeTrainLengthM(train.cars);
+      const newHeadProgRev = Math.max(0, Math.min(arrivedEdge.lengthM - 1, arrivedEdge.lengthM - Math.max(0, arrivedProgM - trainLenM)));
+      train.edgeId = arrivedEdge.id;
+      train.edgeReversed = firstStep.reversed;
+      train.distanceOnEdgeM = train.edgeReversed ? arrivedEdge.lengthM - newHeadProgRev : newHeadProgRev;
+      train.currentLegStepIndex = 0;
+      train.traveledEdges = [];
       const lut = getCachedArcLengthTable(arrivedEdge);
       const samp = sampleByDistance(lut, train.distanceOnEdgeM);
       train.edgeT = samp.t;
@@ -938,13 +962,38 @@ export function stepSimulation(
         const baseDwell = train.requiredDwellSec ?? 20;
         const minDwellSec = surgeInc ? Math.max(baseDwell, 60) : baseDwell;
         const arrivedAt = train.arrivedAtSec ?? state.timeSec;
-        const earliestDepartSec = Math.max(arrivedAt + minDwellSec, stop.departureSec);
+        let earliestDepartSec = Math.max(arrivedAt + minDwellSec, stop.departureSec);
+
+        // 接続待ち判定（Phase 6: 指定列車到着まで最大 maxWaitSec 待機）
+        if (stop.connectionWait && !emgActive) {
+          const targetTr = trainById.get(stop.connectionWait.waitForTrainId);
+          const maxWait = Math.max(0, Math.min(900, stop.connectionWait.maxWaitSec));
+          if (targetTr && !targetTr.cancelled && targetTr.status !== "returned") {
+            const targetArrHere = targetTr.actualTrail.some((pt) => pt.nodeId === stop.nodeId);
+            const limitWaitSec = stop.departureSec + maxWait;
+            if (!targetArrHere && state.timeSec < limitWaitSec) {
+              earliestDepartSec = Math.max(earliestDepartSec, limitWaitSec);
+              train.limitReason = `接続待ち（${targetTr.number}）`;
+            }
+            if (targetArrHere && Math.abs(state.timeSec - earliestDepartSec) <= 2) {
+              state.connectionStats = {
+                met: (state.connectionStats?.met ?? 0) + 1,
+                missed: state.connectionStats?.missed ?? 0,
+              };
+            } else if (!targetArrHere && state.timeSec >= limitWaitSec && Math.abs(state.timeSec - limitWaitSec) <= 2) {
+              state.connectionStats = {
+                met: state.connectionStats?.met ?? 0,
+                missed: (state.connectionStats?.missed ?? 0) + 1,
+              };
+            }
+          }
+        }
 
         train.dwellRemainingSec = Math.max(0, earliestDepartSec - state.timeSec);
         train.delaySec = Math.max(0, state.timeSec - stop.departureSec);
 
         if (state.timeSec < stop.departureSec && !emgActive) {
-          train.limitReason = "発車時刻待ち";
+          train.limitReason = stop.switchback ? "スイッチバック折返し中" : "発車時刻待ち";
         } else if (emgActive) {
           train.limitReason = "防護無線抑止";
         } else if (state.timeSec > stop.departureSec && state.timeSec < earliestDepartSec) {
@@ -1248,7 +1297,7 @@ export function stepSimulation(
           const targetStopIdx = train.currentStopIndex + 1;
           const targetStop = stops[targetStopIdx];
           const isIntermediatePass =
-            targetStopIdx < stops.length - 1 && Boolean(targetStop?.pass);
+            targetStopIdx < stops.length - 1 && Boolean(targetStop?.pass) && !targetStop?.switchback;
           if (isIntermediatePass && targetStop) {
             // 通過駅は停止・座標スナップ・残り距離破棄を行わず、そのまま次区間の走行へシームレスに接続する
             train.traveledEdges = [
@@ -1381,7 +1430,7 @@ export function stepSimulation(
         } else {
           // 途中駅折返しなら到着した瞬間に前照灯・向きを反転し、最後尾＝ホーム端に据え置く
           let turnedBack = false;
-          if (edge.edgeRole === "platform") {
+          if (edge.edgeRole === "platform" || arrivedStop.switchback) {
             const arrProg = train.edgeReversed
               ? edge.lengthM - train.distanceOnEdgeM
               : train.distanceOnEdgeM;
@@ -1422,6 +1471,10 @@ export function stepSimulation(
             });
             train.requiredDwellSec = dyn.minDwellSec;
             train.dwellDelayReason = dyn.reason;
+            const demand = getTimeOfDayDemandFactor(state.timeSec, train.direction, (arrivedNode.platformCount ?? 1) >= 2);
+            const hwMult = dyn.headwayRatio > 1 ? Math.min(1.8, dyn.headwayRatio) : 1;
+            const capFactor = Math.max(0.5, 4 / Math.max(1, train.cars));
+            train.congestionPct = Math.max(15, Math.min(220, Math.round(demand * 68 * hwMult * capFactor)));
           } else {
             train.requiredDwellSec = 20;
             train.dwellDelayReason = "normal";
@@ -1432,6 +1485,23 @@ export function stepSimulation(
           train.dwellRemainingSec = Math.max(20, arrivedStop.departureSec - state.timeSec);
         }
       }
+    }
+
+    // サブステップ内の出庫・帰着遷移を即時反映し、1秒×N回と一括ステップで computeSignalAspects の参照状態を完全一致させる
+    let substepFleetChanged = false;
+    for (let wi = 0; wi < workingTrains.length; wi++) {
+      const wt = workingTrains[wi];
+      const prevSt = substepPrevStatuses[wi];
+      if (wt.status !== prevSt) {
+        if (prevSt === "scheduled" || wt.status === "returned") {
+          substepFleetChanged = true;
+        }
+        substepPrevStatuses[wi] = wt.status;
+      }
+    }
+    if (substepFleetChanged) {
+      state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
+      fleetTopologyChanged = true;
     }
 
     // フェーズ2完了の軽量判定（サブステップ内では KPI/閉塞全体の再構築は行わない）
@@ -1512,12 +1582,15 @@ export function triggerRandomIncident(
   prev: SimulationState,
   graph: TrackGraph,
   forcedType?: IncidentType,
+  seedOverride?: number,
 ): SimulationState {
   const state: SimulationState = {
     ...prev,
     incidents: [...prev.incidents],
     trains: prev.trains.map((t) => ({ ...t })),
     logs: prev.logs,
+    incidentSeed: seedOverride !== undefined ? (seedOverride >>> 0) : prev.incidentSeed,
+    rngState: seedOverride !== undefined ? (seedOverride >>> 0) : prev.rngState,
   };
 
   let pick: IncidentType;
@@ -1871,6 +1944,77 @@ export function applyDispatchAction(
       }
       break;
     }
+
+    case "EXTRA_STOP": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      const st = tr?.effectiveStops[action.stopIndex];
+      if (tr && st && st.pass) {
+        st.pass = false;
+        st.departureSec = Math.max(st.arrivalSec + (action.dwellSec ?? 35), st.departureSec);
+        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const nm = getNodeById(graph, st.nodeId)?.name ?? st.nodeId;
+        state.logs = appendLog(state.logs, state.timeSec, "info", `臨時停車指令: ${tr.number} を「${nm}」に停車。`);
+      }
+      break;
+    }
+
+    case "SKIP_STOP": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      const st = tr?.effectiveStops[action.stopIndex];
+      if (
+        tr &&
+        st &&
+        !st.pass &&
+        !st.switchback &&
+        action.stopIndex > 0 &&
+        action.stopIndex < tr.effectiveStops.length - 1
+      ) {
+        st.pass = true;
+        st.departureSec = st.arrivalSec;
+        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const nm = getNodeById(graph, st.nodeId)?.name ?? st.nodeId;
+        state.logs = appendLog(state.logs, state.timeSec, "info", `臨時通過指令: ${tr.number} が「${nm}」を通過。`);
+      }
+      break;
+    }
+
+    case "DELAY_DEPARTURE": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      const st = tr?.effectiveStops[action.stopIndex];
+      if (tr && st && action.delaySec > 0) {
+        const d = Math.min(3600, Math.round(action.delaySec));
+        st.departureSec += d;
+        for (let i = action.stopIndex + 1; i < tr.effectiveStops.length; i++) {
+          tr.effectiveStops[i].arrivalSec += d;
+          tr.effectiveStops[i].departureSec += d;
+        }
+        const nm = getNodeById(graph, st.nodeId)?.name ?? st.nodeId;
+        state.logs = appendLog(state.logs, state.timeSec, "warn", `延発指令: ${tr.number} 「${nm}」発を +${Math.round(d / 60)}分 繰下げ。`);
+      }
+      break;
+    }
+
+    case "CHANGE_PLATFORM_LIVE": {
+      const check = canChangePlatformLive(state, graph, action.trainId, action.stopIndex, action.platform);
+      if (!check.ok) {
+        state.logs = appendLog(state.logs, state.timeSec, "warn", `番線変更不可: ${check.reason ?? "条件未達"}`);
+        break;
+      }
+      const tr = state.trains.find((t) => t.trainId === action.trainId)!;
+      const curStop = tr.effectiveStops[action.stopIndex];
+      const curNode = getNodeById(graph, curStop.nodeId);
+      const gId = curNode?.stationGroupId ?? curNode?.depotGroupId ?? curStop.nodeId;
+      const targetNode = graph.nodes.find(
+        (n) => (n.stationGroupId === gId || n.depotGroupId === gId) && (n.platformNumber === action.platform || n.stablingSlot === action.platform),
+      );
+      if (targetNode) {
+        curStop.nodeId = targetNode.id;
+        curStop.platform = action.platform;
+        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        state.logs = appendLog(state.logs, state.timeSec, "info", `番線変更: ${tr.number} を ${targetNode.name} ${action.platform}番線 へ変更。`);
+      }
+      break;
+    }
   }
 
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
@@ -1894,4 +2038,112 @@ export function applyDispatchAction(
   }
 
   return state;
+}
+
+/**
+ * 運行中の駅前番線変更が可能か判定し、不可の場合は理由を返す。
+ */
+export function canChangePlatformLive(
+  sim: SimulationState,
+  graph: TrackGraph,
+  trainId: string,
+  stopIndex: number,
+  platform: number,
+): { ok: boolean; reason?: string } {
+  const tr = sim.trains.find((t) => t.trainId === trainId);
+  if (!tr) return { ok: false, reason: "対象列車が存在しません。" };
+  if (tr.cancelled || tr.status === "returned") return { ok: false, reason: "終了・運休済みの列車です。" };
+  const stop = tr.effectiveStops[stopIndex];
+  if (!stop) return { ok: false, reason: "指定の停車駅が存在しません。" };
+  if (stopIndex < tr.currentStopIndex) return { ok: false, reason: "すでに通過・発車済みの駅です。" };
+  if (stopIndex === tr.currentStopIndex && tr.status === "stopped") {
+    return { ok: false, reason: "すでにホームへ入線・停車中です。" };
+  }
+  const curNode = getNodeById(graph, stop.nodeId);
+  const gId = curNode?.stationGroupId ?? curNode?.depotGroupId ?? stop.nodeId;
+  const targetNode = graph.nodes.find(
+    (n) => (n.stationGroupId === gId || n.depotGroupId === gId) && (n.platformNumber === platform || n.stablingSlot === platform),
+  );
+  if (!targetNode) return { ok: false, reason: `${platform}番線が存在しません。` };
+  if (stopIndex > 0) {
+    const prevNodeId = tr.effectiveStops[stopIndex - 1].nodeId;
+    const p = computeRoutePathWithWaypoints(graph, prevNodeId, targetNode.id, []);
+    if (!p || p.length === 0) return { ok: false, reason: `直前駅から ${platform}番線 への開通経路がありません。` };
+  }
+  return { ok: true };
+}
+
+/**
+ * 任意時刻までシミュレーションをチャンク進行させる（時刻ジャンプ用）。
+ */
+export function fastForwardSimulationTo(
+  state: SimulationState,
+  graph: TrackGraph,
+  targetTimeSec: number,
+): SimulationState {
+  let cur = state;
+  while (cur.timeSec < targetTimeSec - 0.5) {
+    const step = Math.min(300, targetTimeSec - cur.timeSec);
+    cur = stepSimulation(cur, graph, step);
+  }
+  return cur;
+}
+
+export interface OperationReport {
+  onTimeRate: number;
+  avgDelaySec: number;
+  maxDelaySec: number;
+  delayedTrainCount: number;
+  cancelledCount: number;
+  shortTurnCount: number;
+  activeIncidentCount: number;
+  estimatedPassengers: number;
+  connectionMet: number;
+  connectionMissed: number;
+  fleetUtilizationPct: number;
+}
+
+/**
+ * 運行終了後・または任意時点の評価レポートを集計する。
+ */
+export function computeOperationReport(
+  sim: SimulationState,
+  timetable: Timetable,
+): OperationReport {
+  let maxDelay = 0;
+  let delayedCount = 0;
+  let cancelledCount = 0;
+  let shortTurnCount = 0;
+  let estPassengers = 0;
+  const usedSets = new Set<string>();
+
+  for (const t of sim.trains) {
+    if (t.cancelled) {
+      cancelledCount++;
+      continue;
+    }
+    if (t.shortTurnNodeId) shortTurnCount++;
+    if (t.delaySec > maxDelay) maxDelay = t.delaySec;
+    if (t.delaySec >= 120) delayedCount++;
+    if (t.status !== "scheduled" && !t.isDeadhead) {
+      const loadFactor = Math.max(0.25, (t.congestionPct ?? 65) / 100);
+      estPassengers += Math.round(t.cars * 145 * loadFactor);
+      if (t.trainsetId) usedSets.add(t.trainsetId);
+    }
+  }
+
+  const totalSets = Math.max(1, timetable.trainsets?.length ?? usedSets.size);
+  return {
+    onTimeRate: sim.kpi.onTimeRate,
+    avgDelaySec: Math.round(sim.kpi.avgDelaySec),
+    maxDelaySec: Math.round(maxDelay),
+    delayedTrainCount: delayedCount,
+    cancelledCount,
+    shortTurnCount,
+    activeIncidentCount: sim.kpi.activeIncidentCount,
+    estimatedPassengers: estPassengers,
+    connectionMet: sim.connectionStats?.met ?? 0,
+    connectionMissed: sim.connectionStats?.missed ?? 0,
+    fleetUtilizationPct: Math.min(100, Math.round((usedSets.size / totalSets) * 100)),
+  };
 }

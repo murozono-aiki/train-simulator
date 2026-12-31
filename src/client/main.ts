@@ -6,10 +6,21 @@ import {
   type SnapTarget,
 } from "../core/bezier";
 import { createSignalAspectConfig, isSignalBackEntryAllowed } from "../core/control";
-import { generateProceduralDemandMap } from "../core/demand";
+import { buildCrewRosters, evaluateCrewWarnings } from "../core/crew";
+import {
+  addOrUpdateDemandNucleus,
+  applyTerrainBrush,
+  createBlankDemandMap,
+  generateProceduralDemandMap,
+  removeDemandNucleus,
+} from "../core/demand";
+import { exportOudiaText, parseOudiaText } from "../core/oudia";
 import {
   applyDispatchAction,
+  canChangePlatformLive,
+  computeOperationReport,
   createInitialSimulationState,
+  fastForwardSimulationTo,
   stepSimulation,
   triggerRandomIncident,
 } from "../core/simulation";
@@ -116,6 +127,7 @@ import {
   tryParseTimeToSec,
   waypointKindLabel,
 } from "./format";
+import { PopoutManager } from "./popoutManager";
 import "./styles/main.css";
 
 const DRAFT_STORAGE_KEY = "sujimia_local_draft_v4";
@@ -208,6 +220,25 @@ class SujimiaApp {
   private bottomPanePct = 44;
   private cascadeTimeEdit = true;
   private shortcutsModalOpen = false;
+  private mapSetupModalOpen = false;
+  private reportModalOpen = false;
+
+  // Phase 4: マルチディスプレイ別窓ポータル管理
+  private popoutManager = new PopoutManager();
+  private popoutPlaceholders = new Map<WorkspaceView, HTMLElement>();
+
+  // Phase 5: 需要・地形カスタム編集状態
+  private demandEditMode: "add-nucleus" | "remove-nucleus" | "river" | "hill" = "add-nucleus";
+  private demandNucleusKind: "cbd" | "city" | "suburb" | "port" | "resort" = "suburb";
+  private demandNucleusName = "新都心";
+
+  // Phase 6: 運行整理・スナップショット・乗務員モード
+  private incidentSeedInput = "";
+  private crewModeEnabled = false;
+  private simSnapshots: Array<{ id: string; label: string; timeSec: number; state: SimulationState }> = [];
+  private lastSnapshotMinute = -1;
+  private lastActionSnapshotWallMs = 0;
+  private jumpTimeInput = "07:30";
 
   // タブごとの DOM 維持・差分再描画管理
   private dirtyPanels: Record<BottomTab, boolean> = {
@@ -528,6 +559,7 @@ class SujimiaApp {
   }
 
   private isViewVisible(view: WorkspaceView): boolean {
+    if (this.popoutManager.isPoppedOut(view)) return true;
     if (window.innerWidth < 960) {
       return this.mobileTab === view;
     }
@@ -609,6 +641,15 @@ class SujimiaApp {
     const allViews: WorkspaceView[] = ["map", "diagram", "timetable", "dispatch", "track"];
     if (primarySlot && secondarySlot && parking) {
       for (const v of allViews) {
+        if (this.popoutManager.isPoppedOut(v)) {
+          const ph = this.ensurePopoutPlaceholder(v);
+          if (v === this.primaryView) primarySlot.appendChild(ph);
+          else if (v === this.secondaryView) secondarySlot.appendChild(ph);
+          else parking.appendChild(ph);
+          continue;
+        }
+        const ph = this.popoutPlaceholders.get(v);
+        if (ph && ph.parentNode) ph.parentNode.removeChild(ph);
         const el = this.getViewEl(v);
         if (!el) continue;
         el.classList.remove("hidden");
@@ -728,6 +769,200 @@ class SujimiaApp {
     modal.classList.toggle("hidden", !this.shortcutsModalOpen);
   }
 
+  private getViewTitle(view: WorkspaceView): string {
+    const labels: Record<WorkspaceView, string> = {
+      map: "路線マップ",
+      diagram: "スジ図",
+      timetable: "時刻表・運用",
+      dispatch: "運行整理",
+      track: "配線・設備",
+    };
+    return labels[view];
+  }
+
+  private ensurePopoutPlaceholder(view: WorkspaceView): HTMLElement {
+    let ph = this.popoutPlaceholders.get(view);
+    if (!ph) {
+      ph = document.createElement("div");
+      ph.className = "popout-placeholder";
+      ph.innerHTML = `
+        <div class="popout-placeholder-box">
+          <strong>${escapeHtml(this.getViewTitle(view))}</strong> は別ウィンドウで表示中です。
+          <div class="btn-row" style="justify-content:center;margin-top:8px">
+            <button type="button" data-popout-focus="${view}">前面へ</button>
+            <button type="button" class="primary" data-popout-restore="${view}">戻す</button>
+          </div>
+        </div>
+      `;
+      ph.querySelector(`[data-popout-focus="${view}"]`)?.addEventListener("click", () => {
+        this.popoutManager.focusPopout(view);
+      });
+      ph.querySelector(`[data-popout-restore="${view}"]`)?.addEventListener("click", () => {
+        this.popoutManager.closePopout(view);
+      });
+      this.popoutPlaceholders.set(view, ph);
+    }
+    return ph;
+  }
+
+  private async openPopoutForView(view: WorkspaceView, mode: "popup" | "pip" = "popup") {
+    const el = this.getViewEl(view);
+    if (!el) return;
+    if (this.popoutManager.isPoppedOut(view)) {
+      this.popoutManager.focusPopout(view);
+      return;
+    }
+    const res = await this.popoutManager.openPopout(
+      view,
+      this.getViewTitle(view),
+      el,
+      () => {
+        this.syncWorkspaceLayout();
+        this.markPanelsDirty(view === "map" ? undefined : [view]);
+        this.renderVisibleViews(true);
+      },
+      mode,
+      () => {
+        if (view === "map") this.renderCanvas();
+        else if (view === "diagram") this.renderDiagramPane();
+      },
+    );
+    if (!res.ok) {
+      this.setBanner(res.error ?? "別ウィンドウを開けませんでした。", "warn");
+      return;
+    }
+    this.syncWorkspaceLayout();
+    if (view === "map") this.renderCanvas();
+    else {
+      this.markPanelsDirty([view]);
+      this.renderVisibleViews();
+    }
+    this.setBanner(
+      `${this.getViewTitle(view)}を${res.modeUsed === "pip" ? "常時手前(PiP)" : "別ウィンドウ"}で開きました。`,
+      "ok",
+    );
+  }
+
+  private captureSimSnapshot(label: string) {
+    if (!this.simState) return;
+    const min = Math.floor(this.simState.timeSec / 60);
+    const id = `snap-${Date.now().toString(36)}-${this.seqCounter++}`;
+    this.simSnapshots.push({
+      id,
+      label: `${formatHm(this.simState.timeSec)} ${label}`,
+      timeSec: this.simState.timeSec,
+      state: structuredClone(this.simState),
+    });
+    if (this.simSnapshots.length > 20) {
+      this.simSnapshots.shift();
+    }
+    this.lastSnapshotMinute = min;
+  }
+
+  private rewindToSnapshot(snapshotId: string) {
+    const snap = this.simSnapshots.find((s) => s.id === snapshotId);
+    if (!snap) return;
+    this.playing = false;
+    this.simState = structuredClone(snap.state);
+    this.markPanelsDirty(["dispatch", "diagram"]);
+    this.renderAll();
+    this.setBanner(`スナップショット「${snap.label}」へ巻き戻しました。`, "ok");
+  }
+
+  private toggleMapSetupModal(open?: boolean) {
+    this.mapSetupModalOpen = open ?? !this.mapSetupModalOpen;
+    const modal = this.root.querySelector("#map-setup-modal") as HTMLElement | null;
+    if (!modal) return;
+    modal.classList.toggle("hidden", !this.mapSetupModalOpen);
+  }
+
+  private toggleReportModal(open?: boolean) {
+    this.reportModalOpen = open ?? !this.reportModalOpen;
+    const modal = this.root.querySelector("#report-modal") as HTMLElement | null;
+    if (!modal) return;
+    if (this.reportModalOpen) {
+      this.renderReportModalBody();
+    }
+    modal.classList.toggle("hidden", !this.reportModalOpen);
+  }
+
+  private renderReportModalBody() {
+    const body = this.root.querySelector("#report-modal-body") as HTMLElement | null;
+    if (!body || !this.simState) return;
+    const rep = computeOperationReport(this.simState, this.timetable);
+    body.innerHTML = `
+      <div class="kpi-strip" style="margin-bottom:8px">
+        <span class="kpi-chip">定時率 <strong class="num">${Math.round(rep.onTimeRate * 100)}%</strong></span>
+        <span class="kpi-chip">平均遅延 <strong class="num">${rep.avgDelaySec}秒</strong></span>
+        <span class="kpi-chip">最大遅延 <strong class="num">${rep.maxDelaySec}秒</strong></span>
+        <span class="kpi-chip">遅延列車(2分+) <strong class="num">${rep.delayedTrainCount}</strong></span>
+        <span class="kpi-chip">運休本数 <strong class="num">${rep.cancelledCount}</strong></span>
+        <span class="kpi-chip">山切り <strong class="num">${rep.shortTurnCount}</strong></span>
+        <span class="kpi-chip">有効支障 <strong class="num">${rep.activeIncidentCount}</strong></span>
+        <span class="kpi-chip">推定輸送人員 <strong class="num">${rep.estimatedPassengers.toLocaleString()}</strong></span>
+        <span class="kpi-chip">接続達成 <strong class="num">${rep.connectionMet}</strong></span>
+        <span class="kpi-chip">接続打切り <strong class="num">${rep.connectionMissed}</strong></span>
+        <span class="kpi-chip">車両稼働率 <strong class="num">${rep.fleetUtilizationPct}%</strong></span>
+      </div>
+      <div class="info-box">評価時刻: ${formatClock(this.simState.timeSec)}</div>
+    `;
+  }
+
+  private handleEditDemandClick(worldPos: Point2D) {
+    if (!this.demandMap.demandField) {
+      this.setBanner("需要グリッドがありません。", "warn");
+      return;
+    }
+    this.pushUndoSnapshot("需要・地形編集");
+    if (this.demandEditMode === "add-nucleus") {
+      const k = this.demandNucleusKind;
+      const next = addOrUpdateDemandNucleus(this.demandMap, {
+        id: `nuc-${Date.now().toString(36)}-${this.seqCounter++}`,
+        name: this.demandNucleusName.trim() || "新都心",
+        kind: k,
+        x: Math.round(worldPos.x),
+        y: Math.round(worldPos.y),
+        sigmaO: 2200,
+        sigmaD: 2100,
+        ampO: k === "suburb" ? 85 : k === "city" ? 68 : 48,
+        ampD: k === "cbd" ? 95 : k === "city" ? 72 : 35,
+      });
+      this.demandMap = next;
+      this.setBanner(`都市核「${this.demandNucleusName.trim() || "新都心"}」を配置しました。`, "ok");
+    } else if (this.demandEditMode === "remove-nucleus") {
+      const nuclei = this.demandMap.demandField.nuclei ?? [];
+      let bestId: string | null = null;
+      let bestDist = 4500;
+      for (const n of nuclei) {
+        const d = Math.hypot(n.x - worldPos.x, n.y - worldPos.y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = n.id;
+        }
+      }
+      if (!bestId) {
+        this.setBanner("削除対象の都市核が近くに見つかりません。", "warn");
+        return;
+      }
+      this.demandMap = removeDemandNucleus(this.demandMap, bestId);
+      this.setBanner("都市核を削除しました。", "info");
+    } else if (this.demandEditMode === "river" || this.demandEditMode === "hill") {
+      this.demandMap = applyTerrainBrush(
+        this.demandMap,
+        worldPos.x,
+        worldPos.y,
+        2800,
+        this.demandEditMode === "river" ? -28 : 28,
+      );
+      this.setBanner(
+        this.demandEditMode === "river" ? "河川・低地をペイントしました。" : "丘陵・高地をペイントしました。",
+        "ok",
+      );
+    }
+    this.saveLocalDraft();
+    this.renderCanvas();
+  }
+
   private setBottomCollapsed(collapsed: boolean) {
     this.bottomCollapsed = collapsed;
     const bp = this.root.querySelector("#bottom-pane") as HTMLElement | null;
@@ -777,8 +1012,8 @@ class SujimiaApp {
       const nextEl = panelEl.querySelector<HTMLElement>(targetFocusSel);
       if (nextEl) {
         nextEl.focus({ preventScroll: true });
-        if (nextEl instanceof HTMLInputElement && nextEl.type === "text") {
-          nextEl.select();
+        if (nextEl.tagName === "INPUT" && (nextEl as HTMLInputElement).type === "text") {
+          (nextEl as HTMLInputElement).select();
         }
       }
     }
@@ -991,6 +1226,10 @@ class SujimiaApp {
       const dtSim = Math.min(elapsedMs / 1000, 0.2) * this.speedMultiplier;
       if (this.simState) {
         this.simState = stepSimulation(this.simState, this.trackGraph, dtSim);
+        const curMin = Math.floor(this.simState.timeSec / 60);
+        if (this.lastSnapshotMinute < 0 || curMin - this.lastSnapshotMinute >= 10) {
+          this.captureSimSnapshot("定期");
+        }
       }
       this.updateTopbarLiveValues();
       if (this.isViewVisible("map")) {
@@ -1146,6 +1385,8 @@ class SujimiaApp {
                 <button type="button" data-primary-view="track" aria-pressed="false">配線・設備</button>
               </div>
               <div class="btn-row">
+                <button type="button" id="btn-popout-primary" title="主ペインを別ウィンドウで開く">↗ 別窓</button>
+                ${this.popoutManager.isPipSupported() ? `<button type="button" id="btn-pip-primary" title="常時手前ウィンドウ（PiP）で開く">📌</button>` : ""}
                 <button type="button" id="btn-swap-panes" title="主ペインと副ペインを入れ替え">⇄ 入替</button>
               </div>
             </div>
@@ -1158,6 +1399,7 @@ class SujimiaApp {
                 <button type="button" data-tool="place-station">駅設置</button>
                 <button type="button" data-tool="place-depot">車庫設置</button>
                 <button type="button" data-tool="place-signal">信号設置</button>
+                <button type="button" data-tool="edit-demand">需要編集</button>
                 <button type="button" data-tool="delete">削除</button>
 
                 <span class="tool-opts" data-tool-opts="select">
@@ -1216,6 +1458,23 @@ class SujimiaApp {
                   </select>
                   <label class="tool-label" title="背面側からの進入を許可（地図上に両方向矢印を表示）"><input type="checkbox" id="chk-signal-back-entry"/>背面進入可</label>
                 </span>
+
+                <span class="tool-opts hidden" data-tool-opts="edit-demand">
+                  <select id="sel-demand-edit-mode" aria-label="需要編集モード">
+                    <option value="add-nucleus">都市核配置</option>
+                    <option value="river">河川</option>
+                    <option value="hill">丘陵</option>
+                    <option value="remove-nucleus">都市核削除</option>
+                  </select>
+                  <select id="sel-demand-nucleus-kind" aria-label="都市核種別">
+                    <option value="suburb">住宅郊外</option>
+                    <option value="cbd">都心業務</option>
+                    <option value="city">拠点都市</option>
+                    <option value="port">港湾工業</option>
+                    <option value="resort">観光</option>
+                  </select>
+                  <input id="inp-demand-nucleus-name" type="text" value="${escapeHtml(this.demandNucleusName)}" placeholder="都市名" aria-label="都市核名称" style="width:92px" />
+                </span>
               </div>
               <div class="tool-group">
                 <label class="tool-label"><input type="checkbox" id="chk-demand" checked/>需要</label>
@@ -1262,6 +1521,8 @@ class SujimiaApp {
                   <option value="LINE_SUSPENSION">線区不通（強風規制）</option>
                 </select>
                 <button type="button" id="btn-trigger-incident" class="danger">トラブル発生</button>
+                <button type="button" id="btn-popout-secondary" title="副ペインを別ウィンドウで開く">↗ 別窓</button>
+                ${this.popoutManager.isPipSupported() ? `<button type="button" id="btn-pip-secondary" title="常時手前ウィンドウ（PiP）で開く">📌</button>` : ""}
                 <button type="button" id="btn-expand-bottom">拡大</button>
                 <button type="button" id="btn-toggle-bottom">折りたたむ</button>
               </div>
@@ -1298,7 +1559,79 @@ class SujimiaApp {
           </div>
         </div>
 
+        <div id="map-setup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="map-setup-modal-title">
+          <div class="modal-dialog" style="max-width:460px">
+            <div class="modal-header">
+              <h2 id="map-setup-modal-title">新規マップ設定（サイズ・都市・需要・規模）</h2>
+              <button type="button" id="btn-close-map-setup" aria-label="閉じる">閉じる</button>
+            </div>
+            <form id="form-map-setup" class="modal-body" style="display:flex;flex-direction:column;gap:8px">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="ms-size-preset">マップサイズ</label>
+                  <select id="ms-size-preset">
+                    <option value="42x26">標準 42×26.25 km</option>
+                    <option value="70x44">広域 70×44 km</option>
+                    <option value="100x62">大都市圏 100×62.5 km</option>
+                    <option value="custom">カスタム指定</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ms-mode">地形・需要生成</label>
+                  <select id="ms-mode">
+                    <option value="random">ランダム生成</option>
+                    <option value="custom">カスタム（初期核少）</option>
+                    <option value="blank">白紙から配置</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ms-width-km">幅 (km)</label>
+                  <input id="ms-width-km" type="number" min="15" max="150" step="1" value="42" />
+                </div>
+                <div class="field">
+                  <label for="ms-height-km">高さ (km)</label>
+                  <input id="ms-height-km" type="number" min="10" max="100" step="1" value="26" />
+                </div>
+                <div class="field">
+                  <label for="ms-stations">自動生成駅数</label>
+                  <select id="ms-stations">
+                    <option value="0">なし（手動敷設）</option>
+                    <option value="8" selected>8駅（標準）</option>
+                    <option value="16">16駅（郊外長大）</option>
+                    <option value="24">24駅（都市近郊）</option>
+                    <option value="30">30駅（大都市圏）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ms-timetable">初期ダイヤ</label>
+                  <select id="ms-timetable">
+                    <option value="none">なし（手動作成）</option>
+                    <option value="standard" selected>標準ダイヤ</option>
+                    <option value="urban-dense">都市部高頻度（日中8分）</option>
+                  </select>
+                </div>
+              </div>
+              <label class="tool-label"><input type="checkbox" id="ms-quad-track" /> 都心区間を複々線化</label>
+              <div class="btn-row" style="justify-content:flex-end;margin-top:4px">
+                <button type="button" id="btn-cancel-map-setup">キャンセル</button>
+                <button type="submit" class="primary">この条件で生成</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div id="report-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="report-modal-title">
+          <div class="modal-dialog" style="max-width:540px">
+            <div class="modal-header">
+              <h2 id="report-modal-title">運行評価レポート</h2>
+              <button type="button" id="btn-close-report" aria-label="閉じる">閉じる</button>
+            </div>
+            <div id="report-modal-body" class="modal-body"></div>
+          </div>
+        </div>
+
         <input id="tnet-file-input" type="file" accept=".tnet,.json,application/json,application/octet-stream" class="sr-only" />
+        <input id="oud-file-input" type="file" accept=".oud,.oud2,.txt,text/plain" class="sr-only" />
         <footer class="footer-note">
           スジミア（Sujimia）— 広域連続需要（42.0×26.25km）・物理配線・自由信号・経路指定シミュレーター
         </footer>
@@ -1375,6 +1708,15 @@ class SujimiaApp {
     this.root.querySelector("#sel-signal-preset")?.addEventListener("change", (e) => {
       this.buildSignalPreset = (e.target as HTMLSelectElement).value as SignalAspectPreset;
     });
+    this.root.querySelector("#sel-demand-edit-mode")?.addEventListener("change", (e) => {
+      this.demandEditMode = (e.target as HTMLSelectElement).value as "add-nucleus" | "remove-nucleus" | "river" | "hill";
+    });
+    this.root.querySelector("#sel-demand-nucleus-kind")?.addEventListener("change", (e) => {
+      this.demandNucleusKind = (e.target as HTMLSelectElement).value as "cbd" | "city" | "suburb" | "port" | "resort";
+    });
+    this.root.querySelector("#inp-demand-nucleus-name")?.addEventListener("input", (e) => {
+      this.demandNucleusName = (e.target as HTMLInputElement).value;
+    });
 
     this.root.querySelector("#chk-demand")?.addEventListener("change", (e) => {
       this.showDemand = (e.target as HTMLInputElement).checked;
@@ -1441,6 +1783,122 @@ class SujimiaApp {
     });
     this.root.querySelector("#btn-swap-panes")?.addEventListener("click", () => {
       this.swapPanes();
+    });
+    this.root.querySelector("#btn-popout-primary")?.addEventListener("click", () => {
+      void this.openPopoutForView(this.primaryView, "popup");
+    });
+    this.root.querySelector("#btn-pip-primary")?.addEventListener("click", () => {
+      void this.openPopoutForView(this.primaryView, "pip");
+    });
+    this.root.querySelector("#btn-popout-secondary")?.addEventListener("click", () => {
+      void this.openPopoutForView(this.secondaryView, "popup");
+    });
+    this.root.querySelector("#btn-pip-secondary")?.addEventListener("click", () => {
+      void this.openPopoutForView(this.secondaryView, "pip");
+    });
+
+    // マップ設定モーダル
+    const msPreset = this.root.querySelector("#ms-size-preset") as HTMLSelectElement | null;
+    const msW = this.root.querySelector("#ms-width-km") as HTMLInputElement | null;
+    const msH = this.root.querySelector("#ms-height-km") as HTMLInputElement | null;
+    msPreset?.addEventListener("change", () => {
+      if (!msW || !msH) return;
+      if (msPreset.value === "42x26") { msW.value = "42"; msH.value = "26"; }
+      else if (msPreset.value === "70x44") { msW.value = "70"; msH.value = "44"; }
+      else if (msPreset.value === "100x62") { msW.value = "100"; msH.value = "62.5"; }
+    });
+    this.root.querySelector("#btn-close-map-setup")?.addEventListener("click", () => this.toggleMapSetupModal(false));
+    this.root.querySelector("#btn-cancel-map-setup")?.addEventListener("click", () => this.toggleMapSetupModal(false));
+    this.root.querySelector("#map-setup-modal")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.toggleMapSetupModal(false);
+    });
+    this.root.querySelector("#form-map-setup")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const widthKm = Math.max(15, Math.min(150, Number(msW?.value || 42)));
+      const heightKm = Math.max(10, Math.min(100, Number(msH?.value || 26)));
+      const mode = (this.root.querySelector("#ms-mode") as HTMLSelectElement).value as "random" | "custom" | "blank";
+      const stationCount = Number((this.root.querySelector("#ms-stations") as HTMLSelectElement).value);
+      const ttMode = (this.root.querySelector("#ms-timetable") as HTMLSelectElement).value as "none" | "standard" | "urban-dense";
+      const quadTrack = (this.root.querySelector("#ms-quad-track") as HTMLInputElement).checked;
+      const seed = Math.floor(Date.now() % 100000000);
+
+      this.pushUndoSnapshot("条件指定マップ生成");
+      if (mode === "blank") {
+        this.demandMap = createBlankDemandMap(widthKm * 1000, heightKm * 1000, "カスタム地域");
+      } else {
+        this.demandMap = generateProceduralDemandMap(seed, {
+          widthMeters: widthKm * 1000,
+          heightMeters: heightKm * 1000,
+        });
+      }
+
+      if (stationCount <= 0) {
+        this.trackGraph = { nodes: [], edges: [], crossovers: [], stationGroups: [], platforms: [], signals: [] };
+        this.timetable = { startSec: 3 * 3600, endSec: 26 * 3600, trains: [] };
+      } else if (stationCount <= 8 && !quadTrack) {
+        this.trackGraph = autoGenerateTrackNetwork(this.demandMap);
+        if (ttMode === "none") {
+          this.timetable = { startSec: 3 * 3600, endSec: 26 * 3600, trains: [] };
+        } else if (ttMode === "urban-dense") {
+          this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph, {
+            density: "urban-dense",
+            daytimeHeadwayMin: 8,
+          });
+        } else {
+          this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph);
+        }
+      } else {
+        this.trackGraph = autoGenerateTrackNetwork(this.demandMap, {
+          stationCount,
+          includeQuadTrackCore: quadTrack,
+        });
+        if (ttMode === "none") {
+          this.timetable = { startSec: 3 * 3600, endSec: 26 * 3600, trains: [] };
+        } else {
+          this.timetable = autoGenerateTimetable(this.demandMap, this.trackGraph, {
+            density: ttMode === "urban-dense" ? "urban-dense" : "standard",
+            daytimeHeadwayMin: ttMode === "urban-dense" ? 8 : 10,
+          });
+        }
+      }
+      this.resetUiDraftsForNewDocument();
+      this.selectDefaults();
+      this.canvasRenderer?.fitToDemand(this.demandMap);
+      this.simSnapshots = [];
+      this.resetSimulation();
+      this.toggleMapSetupModal(false);
+      this.setBanner(`新規マップ（${widthKm}×${heightKm}km / 駅${stationCount} / ${ttMode}）を生成しました。`, "ok");
+    });
+
+    // 運行評価レポートモーダル
+    this.root.querySelector("#btn-close-report")?.addEventListener("click", () => this.toggleReportModal(false));
+    this.root.querySelector("#report-modal")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.toggleReportModal(false);
+    });
+
+    // OuDia .oud/.oud2 インポート
+    const oudFileInput = this.root.querySelector("#oud-file-input") as HTMLInputElement;
+    oudFileInput.addEventListener("change", async () => {
+      const file = oudFileInput.files?.[0];
+      oudFileInput.value = "";
+      if (!file) return;
+      const text = await file.text();
+      const res = parseOudiaText(text, this.trackGraph, this.timetable);
+      if (!res.ok) {
+        this.setBanner(`OuDia読込失敗: ${res.error}`, "danger");
+        return;
+      }
+      if (res.importedCount === 0) {
+        this.setBanner(`OuDia読込: 取り込める列車がありませんでした（${res.warnings[0] ?? ""}）。`, "warn");
+        return;
+      }
+      this.pushUndoSnapshot(`.oud読込（${file.name}）`);
+      this.timetable = res.timetable;
+      this.resetSimulation();
+      this.setBanner(
+        `.oud読込完了: ${res.importedCount}本追加${res.warnings.length > 0 ? `（警告${res.warnings.length}件）` : ""}。`,
+        res.warnings.length > 0 ? "warn" : "ok",
+      );
     });
 
     // ショートカット一覧モーダル
@@ -1527,8 +1985,11 @@ class SujimiaApp {
     });
     this.root.querySelector("#btn-trigger-incident")?.addEventListener("click", () => {
       if (!this.simState) return;
+      this.captureSimSnapshot("支障発生前");
       const forced = this.selectedIncidentChoice === "RANDOM" ? undefined : this.selectedIncidentChoice;
-      this.simState = triggerRandomIncident(this.simState, this.trackGraph, forced);
+      const seedVal = this.incidentSeedInput.trim();
+      const seedOverride = seedVal && Number.isFinite(Number(seedVal)) ? Number(seedVal) : undefined;
+      this.simState = triggerRandomIncident(this.simState, this.trackGraph, forced, seedOverride);
       const last = this.simState.incidents[this.simState.incidents.length - 1];
       this.bottomTab = "dispatch";
       this.setSecondaryView("dispatch");
@@ -1588,6 +2049,14 @@ class SujimiaApp {
           this.toggleShortcutsModal(false);
           return;
         }
+        if (this.mapSetupModalOpen) {
+          this.toggleMapSetupModal(false);
+          return;
+        }
+        if (this.reportModalOpen) {
+          this.toggleReportModal(false);
+          return;
+        }
         const wasPickWp = this.tool === "pick-waypoint";
         this.tool = "select";
         this.syncToolStrip();
@@ -1637,6 +2106,7 @@ class SujimiaApp {
         "place-depot": `車庫設置: 任意位置をクリックして梯子分岐・留置線生成 / ${panNote}`,
         "place-signal": `信号設置: 線路エッジ上をクリック（双方向は両半円表示） / ${panNote}`,
         "pick-waypoint": `経由地選択: 駅・信号・線路をクリック / Escで終了 / ${panNote}`,
+        "edit-demand": `需要編集: 地図をクリックして都市核配置・河川/丘陵ペイント・削除 / ${panNote}`,
         delete: `削除: 対象をクリック / ${panNote}`,
       };
       hint.textContent = hints[this.tool];
@@ -1751,6 +2221,7 @@ class SujimiaApp {
       onPlaceDepot: (pt, snap) => this.handlePlaceDepot(pt, snap),
       onPlaceSignal: (edgeId, t, dir) => this.handlePlaceSignal(edgeId, t, dir),
       onPickWaypoint: (wp) => this.handlePickWaypoint(wp),
+      onEditDemandClick: (pt) => this.handleEditDemandClick(pt),
       onDeleteTarget: (kind, id) => this.handleDeleteTarget(kind, id),
     });
   }
@@ -2229,6 +2700,7 @@ class SujimiaApp {
         <button type="button" id="btn-redo" ${this.redoStack.length === 0 ? "disabled" : ""} title="元に戻した変更をやり直す（Ctrl+Y）">やり直し</button>
         <span class="sep"></span>
         <button type="button" id="btn-new-map" title="新しい広域連続需要マップ（42.0×26.25km）を生成">新規マップ</button>
+        <button type="button" id="btn-map-setup" title="サイズ・都市核・駅数・高頻度ダイヤを指定して新規マップを生成">マップ設定</button>
         <button type="button" id="btn-play" class="${this.playing ? "active" : "primary"}">${this.playing ? "一時停止" : "運行再生"}</button>
         <select id="sel-speed" aria-label="再生倍率">
           ${[1, 5, 15, 30, 60, 120].map((v) => `<option value="${v}" ${this.speedMultiplier === v ? "selected" : ""}>${v}x</option>`).join("")}
@@ -2268,6 +2740,9 @@ class SujimiaApp {
       this.canvasRenderer?.fitToDemand(this.demandMap);
       this.resetSimulation();
       this.setBanner(`新規連続需要マップ（シード ${seed} / 42.0×26.25km）を生成しました。`, "info");
+    });
+    el.querySelector("#btn-map-setup")?.addEventListener("click", () => {
+      this.toggleMapSetupModal(true);
     });
 
     el.querySelector("#btn-play")?.addEventListener("click", () => this.togglePlay());
@@ -2771,11 +3246,11 @@ class SujimiaApp {
                 marginCell = `<span class="num" style="color:${col};font-size:0.7rem" title="前駅からの設定所要 ${m.scheduledSec}秒 / 物理基準 ${m.basePhysicsSec}秒">${sign}${m.marginSec}s (${sign}${m.marginPct}%)</span>`;
               }
               return `<tr>
-                <td>${escapeHtml(node?.name ?? s.nodeId)}${node?.kind === "depot" ? ` [車庫${node.stablingSlot ? ` ${node.stablingSlot}番` : ""}]` : ""}</td>
+                <td>${escapeHtml(node?.name ?? s.nodeId)}${s.switchback ? ` <span class="status-tag warn" title="スイッチバック折返し停車（通過不可）">[SB⇄]</span>` : ""}${node?.kind === "depot" ? ` [車庫${node.stablingSlot ? ` ${node.stablingSlot}番` : ""}]` : ""}</td>
                 <td>${arrCell}</td>
                 <td>${depCell}</td>
                 <td style="text-align:center">${marginCell}</td>
-                <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="pass" ${s.pass ? "checked" : ""} ${isStart || isEnd ? "disabled" : ""}/></td>
+                <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="pass" ${s.pass ? "checked" : ""} ${isStart || isEnd || s.switchback ? "disabled" : ""}/></td>
                 <td><input type="number" min="1" max="${maxPlat}" value="${s.platform}" data-stop-idx="${idx}" data-field="platform" style="width:46px;min-height:24px;padding:1px 4px" title="${node?.kind === "depot" ? "留置線番線" : "駅番線"}"/></td>
                 <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="overtake" ${s.overtakeWait ? "checked" : ""} ${s.pass || isStart || isEnd ? "disabled" : ""}/></td>
                 <td style="text-align:center">${isEnd ? "-" : `<button type="button" data-autofill-from="${idx}" style="min-height:22px;padding:1px 5px;font-size:0.68rem" title="この駅の時刻を起点に以降の時刻と空きホームを自動入力">以降自動</button>`}</td>
@@ -2944,6 +3419,8 @@ class SujimiaApp {
                 <div class="btn-row">
                   <button type="submit" class="primary">列車を追加（種別停車自動適用）</button>
                   <button type="button" id="btn-auto-tt-mini">ダイヤ自動生成</button>
+                  <button type="button" id="btn-import-oud" title="OuDia(.oud/.oud2)テキストから列車時刻表を取込">.oud読込</button>
+                  <button type="button" id="btn-export-oud" title="現在のダイヤをOuDia(.oud)形式で出力">.oud出力</button>
                 </div>
               </form>
             </div>
@@ -3295,6 +3772,22 @@ class SujimiaApp {
         this.resetSimulation();
         this.setBanner("ダイヤを自動生成しました（支線・途中始発・回送含む）。", "ok");
       });
+      el.querySelector("#btn-import-oud")?.addEventListener("click", () => {
+        (this.root.querySelector("#oud-file-input") as HTMLInputElement | null)?.click();
+      });
+      el.querySelector("#btn-export-oud")?.addEventListener("click", () => {
+        const text = exportOudiaText(this.trackGraph, this.timetable);
+        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${this.demandMap.id}.oud`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        this.setBanner(`OuDia形式（${this.demandMap.id}.oud）を出力しました。`, "ok");
+      });
 
       el.querySelector("#btn-del-train")?.addEventListener("click", () => {
         if (!selectedTrain) return;
@@ -3426,7 +3919,9 @@ class SujimiaApp {
                 const target = el.querySelector<HTMLElement>(this.pendingFocusSelector);
                 if (target) {
                   target.focus();
-                  if (target instanceof HTMLInputElement && target.type === "text") target.select();
+                  if (target.tagName === "INPUT" && (target as HTMLInputElement).type === "text") {
+                    (target as HTMLInputElement).select();
+                  }
                 }
                 this.pendingFocusSelector = null;
               }
@@ -4814,8 +5309,41 @@ class SujimiaApp {
                 : "";
           const midTurn = turnbackGroups.find((g) => g.representativeNodeId !== tr.effectiveStops[0]?.nodeId);
           const passTarget = passingGroups[0];
+          const nextStopIdx = Math.min(tr.effectiveStops.length - 1, Math.max(0, tr.currentStopIndex));
+          const nextStop = tr.effectiveStops[nextStopIdx];
+          const nextStopNode = nextStop ? this.trackGraph.nodes.find((n) => n.id === nextStop.nodeId) : undefined;
+          const nextStopGroup = nextStopNode?.stationGroupId
+            ? groups.find((g) => g.id === nextStopNode.stationGroupId)
+            : undefined;
+          const cong = tr.congestionPct ?? 0;
+          const congBadge =
+            cong >= 100
+              ? `<span class="status-tag ${cong >= 150 ? "danger" : "warn"}" style="margin-left:3px">混${cong}%</span>`
+              : cong > 0
+                ? `<span style="color:var(--ink-muted);font-size:0.7rem;margin-left:3px">${cong}%</span>`
+                : "";
+          const platCheck =
+            !tr.cancelled &&
+            tr.status !== "returned" &&
+            nextStop &&
+            nextStopGroup &&
+            nextStopGroup.trackCount > 1
+              ? (() => {
+                  const isSel = tr.trainId === this.selectedTrainId;
+                  const isStopped = tr.status === "stopped";
+                  const opts = Array.from({ length: nextStopGroup.trackCount }, (_, i) => {
+                    const pNum = i + 1;
+                    if (!isSel || isStopped) {
+                      return `<option value="${pNum}" ${nextStop.platform === pNum ? "selected" : ""}>${pNum}番</option>`;
+                    }
+                    const chk = canChangePlatformLive(sim, this.trackGraph, tr.trainId, nextStopIdx, pNum);
+                    return `<option value="${pNum}" ${nextStop.platform === pNum ? "selected" : ""} ${!chk.ok && nextStop.platform !== pNum ? `disabled title="${escapeHtml(chk.reason ?? "変更不可")}"` : ""}>${pNum}番${!chk.ok && nextStop.platform !== pNum ? "×" : ""}</option>`;
+                  }).join("");
+                  return `<select data-live-plat-train="${escapeHtml(tr.trainId)}" data-live-plat-idx="${nextStopIdx}" aria-label="番線変更" ${isStopped ? `disabled title="すでにホームへ入線・停車中です。"` : `title="次停車駅の番線変更（不可時は変更時に理由表示）"`} style="min-height:22px;padding:0 2px;font-size:0.7rem">${opts}</select>`;
+                })()
+              : "";
           return `<tr class="${rowCls}">
-            <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${tr.dutyNumber ? `<span style="color:var(--ink-muted)">[${escapeHtml(tr.dutyNumber)}]</span> ` : ""}${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
+            <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${tr.dutyNumber ? `<span style="color:var(--ink-muted)">[${escapeHtml(tr.dutyNumber)}]</span> ` : ""}${trainClassLabel(tr.trainClass)} ${tr.cars}両${congBadge}</td>
             <td>${statusLabel(tr.status)} / ${escapeHtml(tr.limitReason)}</td>
             <td class="num">${Math.round(tr.speedKmh)} km/h</td>
             <td class="num">${delayMin >= 1 ? `+${delayMin}分` : "定時"}</td>
@@ -4825,6 +5353,10 @@ class SujimiaApp {
                   ? `<span style="color:var(--ink-muted)">整理済</span>`
                   : `
                   <button type="button" data-dispatch="toggle-hold" data-train-id="${escapeHtml(tr.trainId)}">${tr.heldByUser ? "抑止解除" : "抑止"}</button>
+                  <button type="button" data-dispatch="delay-dep" data-train-id="${escapeHtml(tr.trainId)}" title="発車時刻を2分遅らせる">延発+2m</button>
+                  ${nextStop && nextStop.pass ? `<button type="button" data-dispatch="extra-stop" data-train-id="${escapeHtml(tr.trainId)}" data-stop-idx="${nextStopIdx}" title="次駅へ臨時停車">臨停</button>` : ""}
+                  ${nextStop && !nextStop.pass && !nextStop.switchback && nextStopIdx > 0 && nextStopIdx < tr.effectiveStops.length - 1 ? `<button type="button" data-dispatch="skip-stop" data-train-id="${escapeHtml(tr.trainId)}" data-stop-idx="${nextStopIdx}" title="次駅を臨時通過">臨通</button>` : ""}
+                  ${platCheck}
                   ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.representativeNodeId)}">待避変更</button>` : ""}
                   <button type="button" data-dispatch="reorder" data-train-id="${escapeHtml(tr.trainId)}">先発順序</button>
                   ${midTurn ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(midTurn.representativeNodeId)}">山切り</button>` : ""}
@@ -4845,7 +5377,43 @@ class SujimiaApp {
         )
         .join("");
 
+      const crewCfg = {
+        enabled: this.crewModeEnabled,
+        reliefStationGroupIds: groups.filter((g) => g.kind === "station" && g.canTurnback).map((g) => g.id),
+        maxContinuousDriveMin: 120,
+        minRestMin: 15,
+      };
+      const crewRosters = this.crewModeEnabled ? buildCrewRosters(this.trackGraph, this.timetable, crewCfg) : [];
+      const crewWarnings = this.crewModeEnabled ? evaluateCrewWarnings(sim, crewRosters, crewCfg) : [];
+      const crewHtml = this.crewModeEnabled
+        ? crewWarnings.length > 0
+          ? `<div class="warning-box" style="margin-bottom:6px"><strong>乗務員運用警告（${crewWarnings.length}件・参考）:</strong> ${crewWarnings.slice(0, 3).map((w) => escapeHtml(w.message)).join(" / ")}</div>`
+          : `<div class="info-box" style="margin-bottom:6px">乗務員運用: 警告なし</div>`
+        : "";
+
+      const snapshotOpts = this.simSnapshots
+        .slice()
+        .reverse()
+        .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label)}</option>`)
+        .join("");
+
       el.innerHTML = `
+        <div class="diagram-toolbar" style="margin-bottom:6px">
+          <div class="btn-row">
+            <label class="tool-label">時刻ジャンプ <input type="text" id="inp-jump-time" value="${escapeHtml(this.jumpTimeInput)}" style="width:58px;min-height:22px;padding:1px 4px"/></label>
+            <button type="button" id="btn-jump-time">移動</button>
+            <select id="sel-sim-snapshot" aria-label="巻戻しスナップショット" style="min-height:22px;max-width:160px">
+              ${snapshotOpts || `<option value="">スナップショットなし</option>`}
+            </select>
+            <button type="button" id="btn-rewind-snapshot" ${this.simSnapshots.length === 0 ? "disabled" : ""}>巻戻し</button>
+          </div>
+          <div class="btn-row">
+            <label class="tool-label">支障シード <input type="text" id="inp-incident-seed" value="${escapeHtml(this.incidentSeedInput)}" placeholder="任意" style="width:66px;min-height:22px;padding:1px 4px"/></label>
+            <label class="tool-label" title="乗務員連続乗務・休憩チェック（警告のみ・既定OFF）"><input type="checkbox" id="chk-crew-mode" ${this.crewModeEnabled ? "checked" : ""}/>乗務員運用（警告）</label>
+            <button type="button" id="btn-op-report">評価レポート</button>
+          </div>
+        </div>
+        ${crewHtml}
         <div class="depot-strip">${depotChips}</div>
         ${incHtml}
         <table class="ledger-table">
@@ -4856,6 +5424,57 @@ class SujimiaApp {
         </table>
         <ul class="log-list" data-scroll-key="dispatch-logs" aria-label="指令ログ">${logsHtml}</ul>
       `;
+
+      el.querySelector("#inp-jump-time")?.addEventListener("input", (e) => {
+        this.jumpTimeInput = (e.target as HTMLInputElement).value;
+      });
+      el.querySelector("#btn-jump-time")?.addEventListener("click", () => {
+        const target = tryParseTimeToSec(this.jumpTimeInput);
+        if (target === null) {
+          this.setBanner("時刻は HH:MM または HH:MM:SS 形式で入力してください。", "warn");
+          return;
+        }
+        this.captureSimSnapshot("時刻ジャンプ前");
+        this.playing = false;
+        const base =
+          this.simState && this.simState.timeSec <= target
+            ? this.simState
+            : createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
+        this.simState = fastForwardSimulationTo(base, this.trackGraph, target);
+        this.markPanelsDirty(["dispatch", "diagram"]);
+        this.renderAll();
+        this.setBanner(`${formatHm(target)} まで早送りしました。`, "ok");
+      });
+      el.querySelector("#btn-rewind-snapshot")?.addEventListener("click", () => {
+        const id = (el.querySelector("#sel-sim-snapshot") as HTMLSelectElement | null)?.value;
+        if (id) this.rewindToSnapshot(id);
+      });
+      el.querySelector("#inp-incident-seed")?.addEventListener("input", (e) => {
+        this.incidentSeedInput = (e.target as HTMLInputElement).value;
+      });
+      el.querySelector("#chk-crew-mode")?.addEventListener("change", (e) => {
+        this.crewModeEnabled = (e.target as HTMLInputElement).checked;
+        this.renderDispatchPane();
+      });
+      el.querySelector("#btn-op-report")?.addEventListener("click", () => {
+        this.toggleReportModal(true);
+      });
+
+      el.querySelectorAll<HTMLSelectElement>("[data-live-plat-train]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const trainId = sel.dataset.livePlatTrain!;
+          const stopIndex = Number(sel.dataset.livePlatIdx);
+          const platform = Number(sel.value);
+          const chk = canChangePlatformLive(sim, this.trackGraph, trainId, stopIndex, platform);
+          if (!chk.ok) {
+            this.setBanner(`番線変更不可: ${chk.reason ?? "条件未達"}`, "warn");
+            this.renderDispatchPane();
+            return;
+          }
+          this.captureSimSnapshot("番線変更前");
+          this.applyAction({ type: "CHANGE_PLATFORM_LIVE", trainId, stopIndex, platform });
+        });
+      });
 
       el.querySelectorAll<HTMLButtonElement>("[data-clear-inc]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -4876,6 +5495,15 @@ class SujimiaApp {
                 ? { type: "RELEASE_HOLD", trainId }
                 : { type: "HOLD_TRAIN", trainId, reason: "運転整理" },
             );
+          } else if (kind === "delay-dep") {
+            const stopIndex = Math.max(0, tr.currentStopIndex);
+            this.applyAction({ type: "DELAY_DEPARTURE", trainId, stopIndex, delaySec: 120 });
+          } else if (kind === "extra-stop") {
+            const stopIndex = Number(btn.dataset.stopIdx);
+            this.applyAction({ type: "EXTRA_STOP", trainId, stopIndex, dwellSec: 45 });
+          } else if (kind === "skip-stop") {
+            const stopIndex = Number(btn.dataset.stopIdx);
+            this.applyAction({ type: "SKIP_STOP", trainId, stopIndex });
           } else if (kind === "passing" && nodeId) {
             this.applyAction({ type: "CHANGE_PASSING_STATION", trainId, stationNodeId: nodeId });
           } else if (kind === "reorder") {
@@ -5096,6 +5724,7 @@ class SujimiaApp {
                          <option value="none" ${grpDraft.arrangement === "none" ? "selected" : ""}>ホーム無（操車場）</option>
                        </select>
                      </div>
+                     <div class="field" style="grid-column:span 2"><label class="tool-label"><input type="checkbox" id="ed-group-turnback" ${selectedGroup.canTurnback ? "checked" : ""}/>折返し／スイッチバック可能駅</label></div>
                    </div>
                    <div class="btn-row">
                      <button type="button" id="btn-rename-group">名称変更</button>
@@ -5472,20 +6101,33 @@ class SujimiaApp {
             ? (selectedGroup.stablingCapacity ?? selectedGroup.trackCount)
             : selectedGroup.trackCount;
         const arrEl = el.querySelector("#ed-group-arr") as HTMLSelectElement | null;
+        const turnbackEl = el.querySelector("#ed-group-turnback") as HTMLInputElement | null;
         const nextArr = (arrEl?.value ?? rawGroupMeta?.platformArrangement ?? "island") as "island" | "side" | "none";
+        const nextTurnback = turnbackEl ? turnbackEl.checked : selectedGroup.canTurnback;
         const needsRebuild =
           countVal !== curCount ||
           (selectedGroup.kind === "station" && nextArr !== (rawGroupMeta?.platformArrangement ?? "island"));
 
         this.pushUndoSnapshot(`駅/車庫更新（${selectedGroup.name}）`);
         if (!needsRebuild) {
-          this.trackGraph = renameStationOrDepot(this.trackGraph, selectedGroup.id, name);
+          let g = renameStationOrDepot(this.trackGraph, selectedGroup.id, name);
+          if (selectedGroup.kind === "station" && turnbackEl) {
+            g = {
+              ...g,
+              nodes: g.nodes.map((n) =>
+                n.stationGroupId === selectedGroup.id || n.id === selectedGroup.id
+                  ? { ...n, canTurnback: nextTurnback }
+                  : n,
+              ),
+            };
+          }
+          this.trackGraph = g;
           this.groupDraftById.delete(selectedGroup.id);
           this.invalidateAnalysisCache();
           this.markPanelsDirty();
           this.saveLocalDraft();
           this.renderAll();
-          this.setBanner(`「${name}」の名称を更新しました。`, "ok");
+          this.setBanner(`「${name}」の設定を更新しました。`, "ok");
           return;
         }
         if (selectedGroup.kind === "station") {
@@ -5562,6 +6204,11 @@ class SujimiaApp {
 
   private applyAction(action: DispatchAction) {
     if (!this.simState) return;
+    const nowMs = Date.now();
+    if (nowMs - this.lastActionSnapshotWallMs >= 1500) {
+      this.captureSimSnapshot("指令操作前");
+      this.lastActionSnapshotWallMs = nowMs;
+    }
     this.simState = applyDispatchAction(this.simState, this.trackGraph, action);
     this.markPanelsDirty(["diagram", "dispatch"]);
     const latestLog = this.simState.logs[this.simState.logs.length - 1];

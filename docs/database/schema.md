@@ -82,7 +82,7 @@
 | `user_id` | TEXT | NOT NULL REFERENCES `users(id)` ON DELETE CASCADE | 所有ユーザー ID |
 | `name` | TEXT | NOT NULL | 路線名 |
 | `summary_json` | TEXT | NOT NULL | 駅数・区間数・列車数などの軽量サマリ JSON |
-| `payload_json` | TEXT | NOT NULL | `.tnet` v1 JSON 本体（上限 512 KB） |
+| `payload_json` | TEXT | NOT NULL | `.tnet` v1 JSON 本体（200 KB 超は `gz:<base64>` 形式で gzip 透過圧縮保存。上限: 圧縮後 512 KB / 展開後 4 MB） |
 | `created_at` | TEXT | NOT NULL | 作成日時 |
 | `updated_at` | TEXT | NOT NULL | 更新日時 |
 | `last_used_at` | TEXT | NOT NULL | 最終使用日時（取得・保存で更新） |

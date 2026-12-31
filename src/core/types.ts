@@ -31,6 +31,25 @@ export interface TownLabel {
   population: number;
 }
 
+export interface DemandNucleus {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  sigmaO: number;
+  sigmaD: number;
+  ampO: number;
+  ampD: number;
+  kind: TownLabel["kind"];
+}
+
+export interface DemandTerrainEdit {
+  idx: number;
+  deltaElev: number;
+  deltaO?: number;
+  deltaD?: number;
+}
+
 /**
  * マップ全体にわたって連続的に変化する 2D 需要・地形グリッド（Simutrans 的な面的分布）
  * originGrid / destGrid / elevationGrid は 0〜100 の整数配列（row-major: y * gridCols + x）
@@ -44,6 +63,12 @@ export interface DemandField {
   destGrid: number[];
   elevationGrid: number[];
   towns: TownLabel[];
+  /** パラメトリック保存・カスタム需要編集用メタデータ */
+  nuclei?: DemandNucleus[];
+  riverConfig?: { phase: number; xBase: number; amp: number };
+  terrainStrength?: number;
+  terrainEdits?: DemandTerrainEdit[];
+  parametricOnly?: boolean;
 }
 
 export interface DemandMap {
@@ -201,6 +226,10 @@ export interface TrainStop {
   platform: number;
   overtakeWait?: boolean;
   turnback?: boolean;
+  /** スイッチバック（進行方向反転）を伴う停車駅。通過不可 */
+  switchback?: boolean;
+  /** 接続待ち設定（Phase 6） */
+  connectionWait?: { waitForTrainId: string; maxWaitSec: number };
   viaWaypoints?: RouteWaypoint[];
 }
 
@@ -309,7 +338,11 @@ export type DispatchAction =
   | { type: "SHORT_TURN"; trainId: string; turnbackNodeId: string }
   | { type: "CANCEL_TRAIN"; trainId: string }
   | { type: "SWAP_VEHICLE"; trainId: string }
-  | { type: "CONFIRM_SAFETY_CLEAR"; incidentId?: string };
+  | { type: "CONFIRM_SAFETY_CLEAR"; incidentId?: string }
+  | { type: "EXTRA_STOP"; trainId: string; stopIndex: number; dwellSec?: number }
+  | { type: "SKIP_STOP"; trainId: string; stopIndex: number }
+  | { type: "DELAY_DEPARTURE"; trainId: string; stopIndex: number; delaySec: number }
+  | { type: "CHANGE_PLATFORM_LIVE"; trainId: string; stopIndex: number; platform: number };
 
 export type TrainRuntimeStatus =
   | "scheduled"
@@ -362,6 +395,8 @@ export interface TrainRuntimeState {
   /** 速度制限の主要因 */
   limitReason: string;
   /** 進行方向の前方座標（描画用） */
+  /** 時間帯需要・間隔・編成定員から算出した推定混雑率（%） */
+  congestionPct?: number;
   position: Point2D;
   headingRad: number;
   passengers: number;
@@ -506,6 +541,10 @@ export interface SimulationState {
   recoveryHoldSec: number;
   nextIncidentSeq: number;
   logs: SimulationLogEntry[];
+  /** 接続待ち成功/打切り集計（Phase 6） */
+  connectionStats?: { met: number; missed: number };
+  /** トラブル再現用シード（Phase 6） */
+  incidentSeed?: number;
   /** 単調増加の乱数ステート（決定論的シミュレーション） */
   rngState: number;
 }

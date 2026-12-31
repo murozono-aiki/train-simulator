@@ -9,7 +9,7 @@ export default {
 
     try {
       if (url.pathname === "/api/health") {
-        return jsonResponse({ ok: true, service: "sujimia", version: "1.2.0" });
+        return jsonResponse({ ok: true, service: "sujimia", version: "1.3.0" });
       }
       if (url.pathname.startsWith("/api/auth/")) {
         return await handleAuthApi(request, env, url);

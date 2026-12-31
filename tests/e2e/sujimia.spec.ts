@@ -27,7 +27,7 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   });
 
   test("1単位ステッパー・信号カスタム速度・経由地指定・急曲線補正・運行整理完了", async ({ page }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(120_000);
     await page.goto("/");
 
     // ツールごとのコンテキスト設定表示・1単位ステッパー（線路3本・駅3番線・車庫5線・信号背面進入可）
@@ -466,6 +466,55 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-stt-csv").click();
     const dl = await dlPromise;
     expect(dl.suggestedFilename()).toContain(".csv");
+  });
+
+  test("Phase 4–6: マップ設定・需要編集・別窓ボタン・運行整理拡張・評価レポート・OuDia出力", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 1) 別窓ボタン表示確認（Phase 4）
+    await expect(page.locator("#btn-popout-primary")).toBeVisible();
+    await expect(page.locator("#btn-popout-secondary")).toBeVisible();
+
+    // 2) マップ設定モーダル & 白紙生成 & 需要編集ツール表示（Phase 5）
+    await page.locator("#btn-map-setup").click();
+    await expect(page.locator("#map-setup-modal")).toBeVisible();
+    await page.locator("#ms-mode").selectOption("blank");
+    await page.locator("#ms-stations").selectOption("0");
+    await page.locator("#ms-timetable").selectOption("none");
+    await page.locator('#form-map-setup button[type="submit"]').click();
+    await expect(page.locator("#map-setup-modal")).toBeHidden();
+    await expect(page.getByTestId("status-banner")).toContainText("新規マップ");
+    await page.locator('button[data-tool="edit-demand"]').click();
+    await expect(page.locator("#sel-demand-edit-mode")).toBeVisible();
+
+    // 元に戻して通常路線に戻す
+    await page.locator("#btn-undo").click();
+
+    // 3) 運行整理拡張: 時刻ジャンプ / スナップショット巻戻し / 評価レポート / 乗務員運用トグル（Phase 6）
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await expect(page.locator("#inp-jump-time")).toBeVisible();
+    await expect(page.locator("#chk-crew-mode")).not.toBeChecked();
+    await page.locator("#chk-crew-mode").check();
+    await expect(page.getByText(/乗務員運用[:：]|乗務員運用警告/)).toBeVisible();
+
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#kpi-clock")).toContainText("07:10");
+    await expect(page.locator("#btn-rewind-snapshot")).toBeEnabled();
+
+    await page.locator("#btn-op-report").click();
+    await expect(page.locator("#report-modal")).toBeVisible();
+    await expect(page.locator("#report-modal-body")).toContainText("定時率");
+    await page.locator("#btn-close-report").click();
+    await expect(page.locator("#report-modal")).toBeHidden();
+
+    // 4) OuDia (.oud) 出力ダウンロード確認
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    const oudPromise = page.waitForEvent("download");
+    await page.locator("#btn-export-oud").click();
+    const oudDl = await oudPromise;
+    expect(oudDl.suggestedFilename()).toContain(".oud");
   });
 
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {

@@ -1,7 +1,76 @@
 import { computeRouteExpiryIso, MAX_ROUTES_PER_USER } from "../../src/core/lifecycle";
-import { serializeTnetJson, summarizeTnet, TNET_MAX_BYTES, validateTnetDocument } from "../../src/core/tnet";
+import {
+  serializeTnetJson,
+  summarizeTnet,
+  TNET_MAX_BYTES,
+  TNET_MAX_COMPRESSED_BYTES,
+  validateTnetDocument,
+} from "../../src/core/tnet";
 import { errorResponse, jsonResponse } from "../env";
 import { getSessionUser } from "../session";
+
+const GZIP_THRESHOLD_BYTES = 200 * 1024;
+const GZ_PREFIX = "gz:";
+
+function bytesToBase64Chunked(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x4000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    for (let j = 0; j < sub.length; j++) {
+      binary += String.fromCharCode(sub[j]);
+    }
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+async function encodePayloadForD1(payloadJson: string): Promise<{ stored: string; tooLarge: boolean }> {
+  const rawBytes = new TextEncoder().encode(payloadJson);
+  if (rawBytes.byteLength > TNET_MAX_BYTES) {
+    return { stored: "", tooLarge: true };
+  }
+  if (rawBytes.byteLength <= GZIP_THRESHOLD_BYTES || typeof CompressionStream === "undefined") {
+    return { stored: payloadJson, tooLarge: false };
+  }
+  const cs = new CompressionStream("gzip");
+  const writer = cs.writable.getWriter();
+  const [buf] = await Promise.all([
+    new Response(cs.readable).arrayBuffer(),
+    (async () => {
+      await writer.write(rawBytes as BufferSource);
+      await writer.close();
+    })(),
+  ]);
+  const gzBytes = new Uint8Array(buf);
+  if (gzBytes.byteLength > TNET_MAX_COMPRESSED_BYTES) {
+    return { stored: "", tooLarge: true };
+  }
+  return { stored: `${GZ_PREFIX}${bytesToBase64Chunked(gzBytes)}`, tooLarge: false };
+}
+
+async function decodePayloadFromD1(stored: string): Promise<string> {
+  if (!stored.startsWith(GZ_PREFIX)) return stored;
+  const gzBytes = base64ToBytes(stored.slice(GZ_PREFIX.length));
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const [buf] = await Promise.all([
+    new Response(ds.readable).arrayBuffer(),
+    (async () => {
+      await writer.write(gzBytes as BufferSource);
+      await writer.close();
+    })(),
+  ]);
+  return new TextDecoder().decode(buf);
+}
 
 interface SavedRouteMetaRow {
   id: string;
@@ -80,9 +149,11 @@ export async function handleRoutesApi(
 
     const normalizedDoc = { ...doc, name: routeName, savedAt: nowIso };
     const payloadJson = serializeTnetJson(normalizedDoc);
-    if (new TextEncoder().encode(payloadJson).byteLength > TNET_MAX_BYTES) {
-      return errorResponse("保存データが上限（512KB）を超えています。", 413, "PAYLOAD_TOO_LARGE");
+    const encoded = await encodePayloadForD1(payloadJson);
+    if (encoded.tooLarge) {
+      return errorResponse("保存データが上限（非圧縮4MB / gzip後512KB）を超えています。", 413, "PAYLOAD_TOO_LARGE");
     }
+    const storedPayload = encoded.stored;
 
     const summaryJson = JSON.stringify(summarizeTnet(normalizedDoc));
     const expiresAt = computeRouteExpiryIso(nowIso);
@@ -103,7 +174,7 @@ export async function handleRoutesApi(
              SET name = ?, summary_json = ?, payload_json = ?, updated_at = ?, last_used_at = ?, expires_at = ?, expiry_notified_at = NULL
              WHERE id = ? AND user_id = ?`,
           )
-          .bind(routeName, summaryJson, payloadJson, nowIso, nowIso, expiresAt, body.overwriteId, user.id),
+          .bind(routeName, summaryJson, storedPayload, nowIso, nowIso, expiresAt, body.overwriteId, user.id),
         db
           .prepare(`UPDATE users SET zero_routes_since = NULL, last_active_at = ? WHERE id = ?`)
           .bind(nowIso, user.id),
@@ -151,7 +222,7 @@ export async function handleRoutesApi(
            (id, user_id, name, summary_json, payload_json, created_at, updated_at, last_used_at, expires_at, expiry_notified_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         )
-        .bind(id, user.id, routeName, summaryJson, payloadJson, nowIso, nowIso, nowIso, expiresAt),
+        .bind(id, user.id, routeName, summaryJson, storedPayload, nowIso, nowIso, nowIso, expiresAt),
       db
         .prepare(`UPDATE users SET zero_routes_since = NULL, last_active_at = ? WHERE id = ?`)
         .bind(nowIso, user.id),
@@ -200,9 +271,11 @@ export async function handleRoutesApi(
       db.prepare(`UPDATE users SET last_active_at = ? WHERE id = ?`).bind(nowIso, user.id),
     ]);
 
+    const decodedJson = await decodePayloadFromD1(row.payload_json);
+    const parsedOut = validateTnetDocument(JSON.parse(decodedJson));
     return jsonResponse({
       ...mapMeta({ ...row, last_used_at: nowIso, expires_at: newExpiresAt }),
-      document: JSON.parse(row.payload_json),
+      document: parsedOut.ok ? parsedOut.document : JSON.parse(decodedJson),
     });
   }
 

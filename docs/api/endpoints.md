@@ -34,8 +34,8 @@ OAuth は使用しません。**パスワード・メールマジックリンク
 | メソッド | パス | 概要 |
 |---|---|---|
 | `GET` | `/api/routes` | 保存路線一覧（メタデータ・最終使用日・有効期限・件数・上限 `10`）を返却 |
-| `POST` | `/api/routes` | 路線を保存。`.tnet` JSON 検証と上限 512 KB を実施。<br>`overwriteId` 未指定かつ 10 件到達時は `409` `{ code: "ROUTE_LIMIT_REACHED", existingRoutes: [...] }` |
-| `GET` | `/api/routes/:id` | 保存路線本体を取得し、`last_used_at` と `expires_at`（+365日）を更新 |
+| `POST` | `/api/routes` | 路線を保存。`.tnet` JSON 検証（展開後上限 4 MB）を実施し、200 KB 超は gzip + base64（`gz:<base64>`・圧縮後上限 512 KB）で D1 へ透過圧縮保存。<br>`overwriteId` 未指定かつ 10 件到達時は `409` `{ code: "ROUTE_LIMIT_REACHED", existingRoutes: [...] }` |
+| `GET` | `/api/routes/:id` | 保存路線本体を取得（`gz:` 圧縮保存分は透過展開して返却）し、`last_used_at` と `expires_at`（+365日）を更新 |
 | `DELETE` | `/api/routes/:id` | 保存路線を削除。残件数が 0 になった場合は `users.zero_routes_since` に現在時刻を記録 |
 
 ---

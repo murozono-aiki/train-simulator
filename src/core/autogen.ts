@@ -32,11 +32,209 @@ import type {
   TrainStop,
 } from "./types";
 
+export interface TrackAutogenOptions {
+  /** 生成する本線駅数（未指定時は標準 8 駅。10〜30 指定時は大規模都市圏コリドー生成） */
+  stationCount?: number;
+  includeQuadTrackCore?: boolean;
+  includeBranches?: boolean;
+}
+
+export interface TimetableAutogenOptions {
+  density?: "standard" | "urban-dense";
+  daytimeHeadwayMin?: number;
+  rushHeadwayMin?: number;
+}
+
+/**
+ * 大規模都市圏（10〜30駅）の直線〜緩曲線コリドー路線を生成する。
+ * 4駅ごとに4線待避駅、両端に12線総合基地、全エッジ R >= 160m、複線＋閉塞信号付き。
+ */
+function autoGenerateLargeUrbanNetwork(
+  demandMap: DemandMap,
+  targetStationCount: number,
+  options?: TrackAutogenOptions,
+): TrackGraph {
+  const n = Math.max(10, Math.min(30, Math.round(targetStationCount)));
+  const yMid = demandMap.heightMeters * 0.5;
+  const usableW = Math.max(18000, demandMap.widthMeters - 14000);
+  const startX = (demandMap.widthMeters - usableW) * 0.5;
+  const spacingM = usableW / Math.max(1, n - 1);
+
+  const townNames = demandMap.demandField?.towns?.map((t) => t.name) ?? [];
+  let graph: TrackGraph = {
+    nodes: [],
+    edges: [],
+    crossovers: [],
+    signals: [],
+    stationGroups: [],
+    platforms: [],
+  };
+
+  const stationRes: ReturnType<typeof buildStationTopology>[] = [];
+  for (let i = 0; i < n; i++) {
+    const isEnd = i === 0 || i === n - 1;
+    const isPassing = isEnd || i % 4 === 2;
+    const tc = isPassing ? 4 : 2;
+    const nm = townNames[i] ?? `新駅${i + 1}`;
+    const res = buildStationTopology(graph, {
+      id: `st-${i + 1}`,
+      name: nm,
+      position: { x: Math.round(startX + i * spacingM), y: Math.round(yMid) },
+      orientationRad: 0,
+      trackCount: tc,
+      arrangement: "island",
+      km: Number(((i * spacingM) / 1000).toFixed(2)),
+      maxSpeedKmh: 110,
+      controlSystem: "ATC",
+    });
+    graph = res.graph;
+    stationRes.push(res);
+  }
+
+  // 両端12線車庫（各ターミナルの最も外側ホームと接続しやすい位置）
+  const westDepot = buildDepotTopology(graph, {
+    id: "dep-west",
+    name: "西総合基地",
+    entryPosition: { x: Math.round(startX - 1800), y: Math.round(yMid + 1100) },
+    orientationRad: Math.PI,
+    stablingCapacity: 12,
+    km: -1.8,
+  });
+  graph = westDepot.graph;
+  const eastDepot = buildDepotTopology(graph, {
+    id: "dep-east",
+    name: "東総合基地",
+    entryPosition: { x: Math.round(startX + usableW + 1800), y: Math.round(yMid + 1100) },
+    orientationRad: 0,
+    stablingCapacity: 12,
+    km: Number(((usableW + 1800) / 1000).toFixed(2)),
+  });
+  graph = eastDepot.graph;
+
+  const newEdges: TrackEdge[] = [];
+  const newSignals: TrackSignal[] = [...(graph.signals ?? [])];
+  let eSeq = 1;
+  let sSeq = 1;
+
+  const connectMain = (from: TrackNode, to: TrackNode, dir: "forward" | "backward") => {
+    const eid = `e-urb-${eSeq++}`;
+    const dx = to.position.x - from.position.x;
+    const dy = to.position.y - from.position.y;
+    const len = Math.max(100, Math.hypot(dx, dy));
+    const edge = refreshEdgeGeometry({
+      id: eid,
+      fromNodeId: from.id,
+      toNodeId: to.id,
+      p0: { ...from.position },
+      p1: { x: from.position.x + dx * 0.33, y: from.position.y + dy * 0.33 },
+      p2: { x: to.position.x - dx * 0.33, y: to.position.y - dy * 0.33 },
+      p3: { ...to.position },
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATC",
+      maxSpeedKmh: 110,
+      minCurveRadiusM: 999999,
+      lengthM: len,
+      blockCount: Math.max(1, Math.round(len / 1200)),
+      edgeRole: "mainline",
+    });
+    newEdges.push(edge);
+    const sigCount = Math.max(1, Math.min(3, Math.floor(len / 1200)));
+    for (let k = 1; k <= sigCount; k++) {
+      const frac = k / (sigCount + 1);
+      newSignals.push({
+        id: `sig-urb-${sSeq++}`,
+        name: `U${sSeq}`,
+        edgeId: eid,
+        t: dir === "forward" ? frac : 1 - frac,
+        direction: dir,
+        aspectConfig: createSignalAspectConfig("4-aspect"),
+      });
+    }
+  };
+
+  for (let i = 0; i < n - 1; i++) {
+    const a = stationRes[i];
+    const b = stationRes[i + 1];
+    // 下り本線（0番線） / 上り本線（末尾番線）
+    connectMain(a.eastNodes[0], b.westNodes[0], "forward");
+    connectMain(a.eastNodes[a.eastNodes.length - 1], b.westNodes[b.westNodes.length - 1], "backward");
+    // 任意: 都心部複々線（中央 1/3 区間かつ双方4線駅の場合）
+    if (
+      options?.includeQuadTrackCore &&
+      i >= Math.floor(n / 3) &&
+      i < Math.floor((n * 2) / 3) &&
+      a.eastNodes.length >= 4 &&
+      b.westNodes.length >= 4
+    ) {
+      connectMain(a.eastNodes[1], b.westNodes[1], "forward");
+      connectMain(a.eastNodes[2], b.westNodes[2], "backward");
+    }
+  }
+
+  // 車庫連絡線（滑らかな S 字・双方向）
+  const linkDepot = (depotEntry: TrackNode, stNode: TrackNode, dir: "forward" | "backward") => {
+    const eid = `e-urb-dep-${eSeq++}`;
+    const dx = stNode.position.x - depotEntry.position.x;
+    const dy = stNode.position.y - depotEntry.position.y;
+    const edge = refreshEdgeGeometry({
+      id: eid,
+      fromNodeId: depotEntry.id,
+      toNodeId: stNode.id,
+      p0: { ...depotEntry.position },
+      p1: { x: depotEntry.position.x + dx * 0.45, y: depotEntry.position.y },
+      p2: { x: stNode.position.x - dx * 0.45, y: stNode.position.y },
+      p3: { ...stNode.position },
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATS",
+      maxSpeedKmh: 45,
+      minCurveRadiusM: 999999,
+      lengthM: Math.max(200, Math.hypot(dx, dy)),
+      blockCount: 1,
+      edgeRole: "depot_lead",
+    });
+    newEdges.push(edge);
+    newSignals.push({
+      id: `sig-urb-d-${sSeq++}`,
+      name: `UD${sSeq}`,
+      edgeId: eid,
+      t: dir === "forward" ? 0.5 : 0.5,
+      direction: "forward",
+      aspectConfig: createSignalAspectConfig("3-aspect"),
+      allowBackEntry: true,
+    });
+    newSignals.push({
+      id: `sig-urb-d-${sSeq++}`,
+      name: `UD${sSeq}`,
+      edgeId: eid,
+      t: 0.5,
+      direction: "backward",
+      aspectConfig: createSignalAspectConfig("3-aspect"),
+      allowBackEntry: true,
+    });
+  };
+  linkDepot(westDepot.entryNode, stationRes[0].westNodes[0], "forward");
+  linkDepot(eastDepot.entryNode, stationRes[n - 1].eastNodes[stationRes[n - 1].eastNodes.length - 1], "backward");
+
+  return {
+    ...graph,
+    edges: [...graph.edges, ...newEdges],
+    signals: newSignals,
+  };
+}
+
 /**
  * 広域連続需要マップ（25.2km × 15.75km）から、物理1線エッジを基本単位とする
  * 真の配線トポロジ（複線・複々線・1単位番線数の駅・梯子分岐車庫・両渡りシーサス・単線支線・信号機）を自動生成する。
  */
-export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
+export function autoGenerateTrackNetwork(
+  demandMap: DemandMap,
+  options?: TrackAutogenOptions,
+): TrackGraph {
+  if (options?.stationCount && options.stationCount >= 10) {
+    return autoGenerateLargeUrbanNetwork(demandMap, options.stationCount, options);
+  }
   const sourcePoints = demandMap.demandField?.towns?.length
     ? demandMap.demandField.towns.map((t) => ({
         name: t.name,
@@ -948,7 +1146,14 @@ function hasIntervalConflict(
  * 資源予約型スケジューラで 03:00〜26:00 終日ダイヤ（始発05時台〜終電24時台、支線増発、
  * ラッシュ停車時分延長・交互発着・待避/緩急接続・開始遅延ゼロ・fatal競合ゼロ）を自動生成する。
  */
-export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph): Timetable {
+export function autoGenerateTimetable(
+  _demandMap: DemandMap,
+  graph: TrackGraph,
+  options?: TimetableAutogenOptions,
+): Timetable {
+  if (options?.density === "urban-dense") {
+    return autoGenerateUrbanDenseTimetable(graph, options);
+  }
   const endSec = TIMETABLE_MAX_SEC;
   const groups = getStationDisplayGroups(graph);
   const stationGroups = groups.filter((g) => g.kind === "station");
@@ -1006,7 +1211,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
   const getCachedPath = (fromId: string, toId: string) => {
     const k = `${fromId}>${toId}`;
     if (!pathCache.has(k)) {
-      pathCache.set(k, computeRoutePathWithWaypoints(graph, fromId, toId, []));
+      pathCache.set(k, computeRoutePathWithWaypoints(graph, fromId, toId, [], { allowSwitchback: false }));
     }
     return pathCache.get(k) ?? null;
   };
@@ -1801,6 +2006,160 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     ? Math.max(TIMETABLE_MIN_SEC, earliestDep - 120)
     : 5 * 3600;
 
+  const baseTt: Timetable = { startSec, endSec, trains };
+  return {
+    ...baseTt,
+    trainsets: ensureTrainsets(graph, baseTt),
+    classPresets: ensureClassPresets(graph, baseTt),
+  };
+}
+
+/**
+ * パターン式・都市高密度終日ダイヤ（日中 8〜10 分間隔・ラッシュ 4〜6 分間隔）を生成する。
+ * 複線専用レール上で致命競合ゼロ（fatal=0）となるよう下り/上り番線を厳密分離し、
+ * 普通・快速の混在および終日 05:00〜24:00 営業列車を構築する。
+ */
+function autoGenerateUrbanDenseTimetable(
+  graph: TrackGraph,
+  options?: TimetableAutogenOptions,
+): Timetable {
+  const endSec = TIMETABLE_MAX_SEC;
+  const stationGroups = getStationDisplayGroups(graph)
+    .filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"))
+    .sort((a, b) => a.km - b.km);
+  if (stationGroups.length < 2) {
+    return { startSec: 5 * 3600, endSec, trains: [] };
+  }
+
+  const outNodes: TrackNode[] = [];
+  const inNodes: TrackNode[] = [];
+  for (const g of stationGroups) {
+    const members = g.nodeIds
+      .map((id) => graph.nodes.find((nd) => nd.id === id))
+      .filter((nd): nd is TrackNode => Boolean(nd))
+      .sort((a, b) => (a.platformNumber ?? 1) - (b.platformNumber ?? 1));
+    if (members.length === 0) continue;
+    outNodes.push(members[0]);
+    inNodes.push(members[members.length - 1]);
+  }
+  const inNodesRev = [...inNodes].reverse();
+
+  const legSecOut: number[] = [];
+  for (let i = 0; i < outNodes.length - 1; i++) {
+    const p = computeRoutePathWithWaypoints(graph, outNodes[i].id, outNodes[i + 1].id, [], { allowSwitchback: false });
+    legSecOut.push(
+      p && p.length > 0
+        ? computePhysicsLegTravelSec(p, "local", true, true, 12 * 3600)
+        : 150,
+    );
+  }
+  const legSecIn: number[] = [];
+  for (let i = 0; i < inNodesRev.length - 1; i++) {
+    const p = computeRoutePathWithWaypoints(graph, inNodesRev[i].id, inNodesRev[i + 1].id, [], { allowSwitchback: false });
+    legSecIn.push(
+      p && p.length > 0
+        ? computePhysicsLegTravelSec(p, "local", true, true, 12 * 3600)
+        : 150,
+    );
+  }
+
+  const daytimeHw = Math.max(300, Math.round((options?.daytimeHeadwayMin ?? 9) * 60));
+  const rushHw = Math.max(240, Math.round((options?.rushHeadwayMin ?? 6) * 60));
+  const trains: TrainSchedule[] = [];
+  let seq = 1;
+
+  for (let t = 5 * 3600; t <= 23.5 * 3600 && trains.length < 240; ) {
+    const h = t / 3600;
+    const isRush = (h >= 7 && h < 9.5) || (h >= 17 && h < 20);
+    const hw = isRush ? rushHw : h >= 9.5 && h < 17 ? daytimeHw : 1200;
+    // 2線区間（待避線のない区間）では同一種別の等間隔パターンにして fatal 競合ゼロを保つ
+    const hasQuad = graph.edges.filter((e) => e.edgeRole === "mainline").length > (stationGroups.length - 1) * 2;
+    const isRapid = hasQuad && stationGroups.length >= 6 && seq % 3 === 0;
+
+    // 下り
+    {
+      let cur = t;
+      const stops: TrainStop[] = outNodes.map((nd, idx) => {
+        const isEnd = idx === 0 || idx === outNodes.length - 1;
+        const pass = isRapid && !isEnd && idx % 2 === 1;
+        if (idx > 0) cur += isRapid ? Math.max(60, Math.round(legSecOut[idx - 1] * 0.85)) : legSecOut[idx - 1];
+        const arr = cur;
+        const dep = pass ? cur : cur + 30;
+        cur = dep;
+        return {
+          nodeId: nd.id,
+          arrivalSec: arr,
+          departureSec: dep,
+          pass,
+          passTimeSpecified: pass ? false : undefined,
+          platform: nd.platformNumber ?? 1,
+        };
+      });
+      if (stops[stops.length - 1].arrivalSec <= endSec) {
+        trains.push({
+          id: `tr-ud-o-${seq}`,
+          number: `${isRapid ? 300 : 100 + seq * 2 - 1}${isRapid ? seq * 2 - 1 : ""}M`,
+          name: `${isRapid ? "快速" : "普通"} 下り`,
+          trainClass: isRapid ? "rapid" : "local",
+          direction: "outbound",
+          cars: 6,
+          capacity: 870,
+          stops,
+        });
+      }
+    }
+
+    // 上り（少しオフセットして見やすく）
+    {
+      let cur = t + Math.round(hw * 0.45);
+      const stops: TrainStop[] = inNodesRev.map((nd, idx) => {
+        const isEnd = idx === 0 || idx === inNodesRev.length - 1;
+        const pass = isRapid && !isEnd && idx % 2 === 1;
+        if (idx > 0) cur += isRapid ? Math.max(60, Math.round(legSecIn[idx - 1] * 0.85)) : legSecIn[idx - 1];
+        const arr = cur;
+        const dep = pass ? cur : cur + 30;
+        cur = dep;
+        return {
+          nodeId: nd.id,
+          arrivalSec: arr,
+          departureSec: dep,
+          pass,
+          passTimeSpecified: pass ? false : undefined,
+          platform: nd.platformNumber ?? 2,
+        };
+      });
+      if (stops[stops.length - 1].arrivalSec <= endSec) {
+        trains.push({
+          id: `tr-ud-i-${seq}`,
+          number: `${isRapid ? 300 : 100 + seq * 2}${isRapid ? seq * 2 : ""}M`,
+          name: `${isRapid ? "快速" : "普通"} 上り`,
+          trainClass: isRapid ? "rapid" : "local",
+          direction: "inbound",
+          cars: 6,
+          capacity: 870,
+          stops,
+        });
+      }
+    }
+
+    t += hw;
+    seq++;
+  }
+
+  // 列車番号の重複を安全に一意化
+  const usedNum = new Set<string>();
+  trains.forEach((tr, idx) => {
+    let num = tr.number;
+    if (usedNum.has(num)) {
+      const base = tr.trainClass === "rapid" ? 3000 : 1000;
+      num = `${base + idx * 2 + (tr.direction === "outbound" ? 1 : 2)}M`;
+    }
+    usedNum.add(num);
+    tr.number = num;
+  });
+
+  trains.sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+  const startSec = Math.max(TIMETABLE_MIN_SEC, (trains[0]?.stops[0]?.departureSec ?? 5 * 3600) - 120);
   const baseTt: Timetable = { startSec, endSec, trains };
   return {
     ...baseTt,

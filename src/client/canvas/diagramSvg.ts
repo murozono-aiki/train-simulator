@@ -384,6 +384,54 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable)
         }
       }
     }
+
+    // 予測スジ（3色スジ: 計画=細線 / 実績=太線 / 予測=橙点線）
+    if (
+      !rt.cancelled &&
+      rt.status !== "returned" &&
+      (rt.delaySec > 20 || rt.heldByUser || rt.faulted) &&
+      rt.effectiveStops.length >= 2
+    ) {
+      const predDelay = rt.heldByUser || rt.faulted ? Math.max(rt.delaySec, 120) : rt.delaySec;
+      const startIdx = Math.max(0, Math.min(rt.currentStopIndex, rt.effectiveStops.length - 1));
+      let curPredSeg: { secId: string; pts: string[] } | null = null;
+      const predSegs: Array<{ pts: string[] }> = [];
+      for (let i = startIdx; i < rt.effectiveStops.length - 1; i++) {
+        const sA = rt.effectiveStops[i];
+        const sB = rt.effectiveStops[i + 1];
+        const tA = Math.max(ctx.minT - 300, sA.departureSec + predDelay * Math.pow(0.92, i - startIdx));
+        const tB = Math.max(tA + 10, sB.arrivalSec + predDelay * Math.pow(0.92, i - startIdx + 1));
+        if (tB < cullMin || tA > cullMax) {
+          curPredSeg = null;
+          continue;
+        }
+        const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+        const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          curPredSeg = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          curPredSeg = null;
+          continue;
+        }
+        if (!curPredSeg || curPredSeg.secId !== secId) {
+          curPredSeg = { secId, pts: [`${tx(tA).toFixed(1)},${yA.toFixed(1)}`] };
+          predSegs.push(curPredSeg);
+        }
+        curPredSeg.pts.push(`${tx(tB).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const ps of predSegs) {
+        if (ps.pts.length >= 2) {
+          parts.push(
+            `<polyline points="${ps.pts.join(" ")}" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="3,2" opacity="0.88" data-predicted-train-id="${escapeHtml(train.id)}"/>`,
+          );
+        }
+      }
+    }
   }
   return parts;
 }
@@ -610,6 +658,18 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
             `<line x1="${seg.lastX.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${nextSeg.firstX.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${baseColor}" stroke-width="0.9" stroke-dasharray="2,2" opacity="0.65"/>`,
           );
         }
+      }
+    }
+
+    // スイッチバック（方向転換）駅マーカー ⇄
+    for (const st of effectiveStops) {
+      if (!st.switchback) continue;
+      const gId = nodeGroupById.get(st.nodeId) ?? st.nodeId;
+      const sbY = ctx.rowYByGroupFallback.get(gId);
+      if (sbY !== undefined) {
+        parts.push(
+          `<text x="${(tx(st.arrivalSec) + 2).toFixed(1)}" y="${(sbY - 3).toFixed(1)}" font-size="10" font-weight="bold" fill="#7c3aed" data-switchback-marker="1">⇄</text>`,
+        );
       }
     }
   }
