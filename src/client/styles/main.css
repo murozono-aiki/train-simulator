@@ -320,29 +320,98 @@ button.active {
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 
-/* メイン領域：地図キャンバスを主役に大きく確保 */
+/* メイン領域：左右分割 / 上下分割 / 1画面集中を切替可能 */
 .workspace {
   flex: 1;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   min-height: 0;
   overflow: hidden;
 }
 
+.workspace.layout-vertical {
+  flex-direction: column;
+}
+
+.workspace.layout-single #pane-resizer,
+.workspace.layout-single #bottom-pane {
+  display: none;
+}
+
+.workspace.layout-single #map-pane {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: none;
+}
+
+.layout-switch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.layout-switch-group button {
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 0.72rem;
+}
+
 .map-pane {
-  flex: 1 1 62%;
+  flex: 1 1 56%;
   display: flex;
   flex-direction: column;
   min-height: 90px;
+  min-width: 260px;
   position: relative;
+  overflow: hidden;
+}
+
+.workspace.layout-vertical .map-pane {
+  flex: 1 1 62%;
+  min-width: 0;
+}
+
+.primary-slot {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.view-panel {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+#view-parking {
+  display: none;
+}
+
+.primary-pane-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 3px 6px;
+  background: var(--surface-sub);
+  border-bottom: 1px solid var(--border);
 }
 
 .pane-resizer {
   flex: 0 0 6px;
+  width: 6px;
   background: var(--surface-sub);
-  border-top: 1px solid var(--border-strong);
-  border-bottom: 1px solid var(--border-strong);
-  cursor: ns-resize;
+  border-left: 1px solid var(--border-strong);
+  border-right: 1px solid var(--border-strong);
+  cursor: ew-resize;
   position: relative;
   touch-action: none;
 }
@@ -352,10 +421,24 @@ button.active {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 44px;
-  height: 2px;
+  width: 2px;
+  height: 44px;
   transform: translate(-50%, -50%);
   background: var(--border-strong);
+}
+
+.workspace.layout-vertical .pane-resizer {
+  width: auto;
+  border-left: none;
+  border-right: none;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  cursor: ns-resize;
+}
+
+.workspace.layout-vertical .pane-resizer::after {
+  width: 44px;
+  height: 2px;
 }
 
 .pane-resizer:hover,
@@ -390,22 +473,46 @@ button.active {
   pointer-events: none;
 }
 
-/* 下部台帳ペイン（開閉可能） */
+/* 副ペイン（開閉可能・左右/上下対応） */
 .bottom-pane {
-  flex: 0 0 38%;
-  min-height: 120px;
-  max-height: 85%;
+  flex: 0 0 44%;
+  min-width: 280px;
+  max-width: 82%;
+  min-height: 0;
+  max-height: none;
   display: flex;
   flex-direction: column;
   background: var(--surface);
+  overflow: hidden;
+}
+
+.workspace.layout-vertical .bottom-pane {
+  flex: 0 0 38%;
+  min-width: 0;
+  max-width: none;
+  min-height: 120px;
+  max-height: 85%;
 }
 
 .bottom-pane.collapsed {
   flex: 0 0 auto;
   min-height: 0;
+  min-width: 0;
+}
+
+.workspace.layout-horizontal .bottom-pane.collapsed {
+  width: auto;
+  max-width: 180px;
 }
 
 .bottom-pane.collapsed .pane-body {
+  display: none;
+}
+
+.workspace.layout-horizontal .bottom-pane.collapsed .bottom-tabs,
+.workspace.layout-horizontal .bottom-pane.collapsed #sel-incident-type,
+.workspace.layout-horizontal .bottom-pane.collapsed #btn-trigger-incident,
+.workspace.layout-horizontal .bottom-pane.collapsed #btn-expand-bottom {
   display: none;
 }
 
@@ -414,8 +521,8 @@ button.active {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 3px 8px;
+  gap: 4px 6px;
+  padding: 3px 6px;
   background: var(--surface-sub);
   border-bottom: 1px solid var(--border);
 }
@@ -427,8 +534,9 @@ button.active {
 }
 
 .bottom-tabs button {
-  min-height: 26px;
-  padding: 2px 10px;
+  min-height: 25px;
+  padding: 2px 8px;
+  font-size: 0.74rem;
   border-radius: 2px 2px 0 0;
 }
 
@@ -439,6 +547,12 @@ button.active {
   overflow: hidden;
   padding: 8px;
   min-height: 0;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.primary-slot > .tab-panel {
+  padding: 8px;
 }
 
 .tab-panel {
@@ -447,6 +561,26 @@ button.active {
   flex-direction: column;
   min-height: 0;
   overflow: auto;
+}
+
+@container (max-width: 540px) {
+  .split-grid,
+  .reach-layout {
+    grid-template-columns: 1fr;
+    flex: none;
+  }
+}
+
+@container (max-width: 460px) {
+  .inner-split {
+    grid-template-columns: 1fr;
+  }
+  .inner-add-box {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding-left: 0;
+    padding-top: 6px;
+  }
 }
 
 /* スジ図・系統切替・運用サブタブ */
@@ -542,11 +676,57 @@ table.ledger-table tr.row-cancelled {
   font-size: 0.72rem;
 }
 
+/* 上下2段分割（上段: 一覧＋追加フォームの左右分割 / 下段: 発着時刻・運用順序の全幅表示） */
+.stack-split {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.stack-split > .panel-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.inner-split {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.15fr) minmax(210px, 0.95fr);
+  gap: 10px;
+  align-items: start;
+  min-height: 0;
+}
+
+.inner-split > .panel-scroll-box {
+  flex: none;
+  min-height: 110px;
+  max-height: 230px;
+}
+
+.inner-add-box {
+  border-left: 1px solid var(--border);
+  padding-left: 10px;
+  min-width: 0;
+}
+
+.inner-add-box h4 {
+  margin: 0 0 4px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.stack-split > .panel-section:last-child .panel-scroll-box {
+  max-height: 44vh;
+}
+
 /* 時刻表・配線2カラム分割（左右均等・標準高さでもスクロール可） */
 .split-grid {
   flex: 1 0 auto;
   display: grid;
-  grid-template-columns: minmax(290px, 345px) minmax(0, 1fr);
+  grid-template-columns: minmax(230px, 310px) minmax(0, 1fr);
   gap: 10px;
   align-items: stretch;
 }
@@ -837,6 +1017,11 @@ table.ledger-table tr.row-cancelled {
   z-index: 1000;
 }
 
+.modal-backdrop.hidden,
+.hidden {
+  display: none !important;
+}
+
 .modal-dialog {
   width: min(560px, 100%);
   max-height: 90dvh;
@@ -973,6 +1158,28 @@ table.ledger-table tr.row-cancelled {
   text-align: right;
 }
 
+.shortcut-list {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.shortcut-list th,
+.shortcut-list td {
+  border-bottom: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.shortcut-list kbd {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-sub);
+  border-radius: 2px;
+}
+
 @media (max-width: 959px) {
   .app-shell {
     height: auto;
@@ -984,19 +1191,34 @@ table.ledger-table tr.row-cancelled {
     display: flex;
   }
 
-  .workspace {
+  .primary-pane-header,
+  .layout-switch-group,
+  #pane-resizer {
+    display: none !important;
+  }
+
+  .workspace,
+  .workspace.layout-horizontal,
+  .workspace.layout-vertical,
+  .workspace.layout-single {
+    flex-direction: column;
     overflow: visible;
   }
 
   .map-pane,
-  .bottom-pane {
+  .bottom-pane,
+  .workspace.layout-single #bottom-pane {
     display: none;
     max-height: none;
+    max-width: none;
+    min-width: 0;
     min-height: 60dvh;
+    flex: none !important;
   }
 
   .map-pane.mobile-visible,
-  .bottom-pane.mobile-visible {
+  .bottom-pane.mobile-visible,
+  .workspace.layout-single #bottom-pane.mobile-visible {
     display: flex;
   }
 
@@ -1014,9 +1236,17 @@ table.ledger-table tr.row-cancelled {
   }
 
   .split-grid,
-  .reach-layout {
+  .reach-layout,
+  .inner-split {
     grid-template-columns: 1fr;
     flex: none;
+  }
+
+  .inner-add-box {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding-left: 0;
+    padding-top: 6px;
   }
 
   .panel-scroll-box {

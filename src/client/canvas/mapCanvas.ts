@@ -137,6 +137,12 @@ export class MapCanvasRenderer {
   private fieldCanvas: HTMLCanvasElement | null = null;
   private cachedFieldSeed: number | null = null;
 
+  // 静的背景・軌道レイヤ用オフスクリーンキャッシュ
+  private staticLayerCanvas: HTMLCanvasElement | null = null;
+  private staticLayerKey = "";
+  private graphIdMap = new WeakMap<TrackGraph, number>();
+  private nextGraphId = 1;
+
   // graph 参照単位キャッシュ（再生中に毎フレーム再計算しない）
   private cachedGraphRef: TrackGraph | null = null;
   private cachedDisplayGroups: ReturnType<typeof getStationDisplayGroups> = [];
@@ -871,6 +877,57 @@ export class MapCanvasRenderer {
     this.cachedDiamonds = diamonds;
   }
 
+  private getGraphId(graph: TrackGraph): number {
+    let id = this.graphIdMap.get(graph);
+    if (!id) {
+      id = this.nextGraphId++;
+      this.graphIdMap.set(graph, id);
+    }
+    return id;
+  }
+
+  private buildStaticLayerKey(
+    graph: TrackGraph,
+    width: number,
+    height: number,
+    dpr: number,
+    sim: SimulationState | null,
+  ): string {
+    const incSigParts: string[] = [];
+    if (sim) {
+      for (const inc of sim.incidents) {
+        if (inc.resolved) continue;
+        if (inc.type === "LINE_SUSPENSION" || inc.type === "SIGNAL_POINT_FAULT") {
+          const eids = getIncidentAffectedEdgeIds(inc);
+          if (eids.length > 0) incSigParts.push(`${inc.type}:${eids.join(",")}`);
+        }
+      }
+    }
+    const hlSig = this.opts.highlightedPathEdgeIds.length > 0
+      ? this.opts.highlightedPathEdgeIds.join(",")
+      : "";
+    return [
+      this.getGraphId(graph),
+      this.latestDemand?.demandField?.seed ?? 0,
+      width,
+      height,
+      dpr,
+      this.zoom.toFixed(5),
+      this.panX.toFixed(1),
+      this.panY.toFixed(1),
+      this.opts.showDemand ? 1 : 0,
+      this.opts.showCurvatureGuides ? 1 : 0,
+      this.opts.labelSettings.station,
+      this.opts.labelSettings.track,
+      this.opts.tool === "select" ? 1 : 0,
+      this.opts.selectedEdgeId ?? "",
+      this.opts.selectedNodeId ?? "",
+      this.opts.selectedStationGroupId ?? "",
+      hlSig,
+      incSigParts.join("|"),
+    ].join(";");
+  }
+
   private redraw() {
     if (!this.latestDemand || !this.latestGraph) return;
     const graph = this.latestGraph;
@@ -887,11 +944,6 @@ export class MapCanvasRenderer {
     }
 
     this.clampPan();
-    const ctx = this.ctx;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    ctx.fillStyle = "#ecebe6";
-    ctx.fillRect(0, 0, width, height);
 
     // 可視ワールド矩形（ビューポートカリング用）
     const viewMin = this.screenToWorld(0, 0);
@@ -902,42 +954,65 @@ export class MapCanvasRenderer {
     const cMaxX = viewMax.x + margin;
     const cMaxY = viewMax.y + margin;
 
-    // 占有閉塞を1回だけ edgeId -> BlockOccupancy[] に索引化
-    const blocksByEdge = new Map<string, BlockOccupancy[]>();
-    if (this.opts.showBlockMarkers && this.latestSim) {
-      for (const blk of this.latestSim.blocks) {
-        if (!blk.occupiedByTrainId) continue;
-        const list = blocksByEdge.get(blk.edgeId);
-        if (list) list.push(blk);
-        else blocksByEdge.set(blk.edgeId, [blk]);
+    const layerKey = this.buildStaticLayerKey(graph, width, height, dpr, this.latestSim);
+    if (!this.staticLayerCanvas || this.staticLayerKey !== layerKey) {
+      if (!this.staticLayerCanvas) {
+        this.staticLayerCanvas = document.createElement("canvas");
       }
+      if (this.staticLayerCanvas.width !== width * dpr || this.staticLayerCanvas.height !== height * dpr) {
+        this.staticLayerCanvas.width = width * dpr;
+        this.staticLayerCanvas.height = height * dpr;
+      }
+      const sctx = this.staticLayerCanvas.getContext("2d");
+      if (sctx) {
+        sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        sctx.fillStyle = "#ecebe6";
+        sctx.fillRect(0, 0, width, height);
+
+        sctx.save();
+        sctx.translate(this.panX, this.panY);
+        sctx.scale(this.zoom, this.zoom);
+
+        this.drawTerrainAndDemand(sctx, this.latestDemand);
+        this.drawGrid(sctx, this.latestDemand);
+        this.drawPlatforms(sctx, graph);
+
+        const hlSet = new Set(this.opts.highlightedPathEdgeIds);
+        for (const edge of graph.edges) {
+          const lut = getCachedArcLengthTable(edge);
+          if (
+            lut.bounds.maxX < cMinX ||
+            lut.bounds.minX > cMaxX ||
+            lut.bounds.maxY < cMinY ||
+            lut.bounds.minY > cMaxY
+          ) {
+            continue;
+          }
+          this.drawEdge(sctx, edge, lut, undefined, this.latestSim, hlSet.has(edge.id));
+        }
+
+        this.drawCrossoverDiamonds(sctx);
+        this.drawNodes(sctx, graph);
+        sctx.restore();
+      }
+      this.staticLayerKey = layerKey;
+    }
+
+    const ctx = this.ctx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.staticLayerCanvas) {
+      ctx.drawImage(this.staticLayerCanvas, 0, 0, width, height);
     }
 
     ctx.save();
     ctx.translate(this.panX, this.panY);
     ctx.scale(this.zoom, this.zoom);
 
-    this.drawTerrainAndDemand(ctx, this.latestDemand);
-    this.drawGrid(ctx, this.latestDemand);
-
-    this.drawPlatforms(ctx, graph);
-
-    const hlSet = new Set(this.opts.highlightedPathEdgeIds);
-    for (const edge of graph.edges) {
-      const lut = getCachedArcLengthTable(edge);
-      if (
-        lut.bounds.maxX < cMinX ||
-        lut.bounds.minX > cMaxX ||
-        lut.bounds.maxY < cMinY ||
-        lut.bounds.minY > cMaxY
-      ) {
-        continue;
-      }
-      this.drawEdge(ctx, edge, lut, blocksByEdge.get(edge.id), this.latestSim, hlSet.has(edge.id));
+    // 占有閉塞マーカー（動的層）
+    if (this.opts.showBlockMarkers && this.latestSim) {
+      this.drawOccupiedBlocks(ctx, this.latestSim, cMinX, cMinY, cMaxX, cMaxY);
     }
 
-    this.drawCrossoverDiamonds(ctx);
-    this.drawNodes(ctx, graph);
     if (this.latestSim) {
       this.drawIncidentZones(ctx, this.latestSim);
     }
@@ -958,6 +1033,41 @@ export class MapCanvasRenderer {
     }
 
     this.drawScaleBar(ctx, width, height);
+  }
+
+  private drawOccupiedBlocks(
+    ctx: CanvasRenderingContext2D,
+    sim: SimulationState,
+    cMinX: number,
+    cMinY: number,
+    cMaxX: number,
+    cMaxY: number,
+  ) {
+    const r = Math.max(22, 4.5 / this.zoom);
+    ctx.fillStyle = "rgba(155, 44, 44, 0.25)";
+    ctx.strokeStyle = "#9b2c2c";
+    ctx.lineWidth = 1.1 / this.zoom;
+    for (const blk of sim.blocks) {
+      if (!blk.occupiedByTrainId) continue;
+      const edge = this.cachedEdgeById.get(blk.edgeId);
+      if (!edge) continue;
+      const lut = getCachedArcLengthTable(edge);
+      if (
+        lut.bounds.maxX < cMinX ||
+        lut.bounds.minX > cMaxX ||
+        lut.bounds.maxY < cMinY ||
+        lut.bounds.minY > cMaxY
+      ) {
+        continue;
+      }
+      const count = Math.max(1, edge.blockCount);
+      const frac = (blk.blockIndex + 0.5) / count;
+      const s = lut.samples[Math.min(lut.samples.length - 1, Math.floor(frac * (lut.samples.length - 1)))];
+      ctx.beginPath();
+      ctx.arc(s.point.x, s.point.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
   }
 
   private drawTerrainAndDemand(ctx: CanvasRenderingContext2D, demand: DemandMap) {
@@ -1555,7 +1665,20 @@ export class MapCanvasRenderer {
 
       const curEdge = tr.edgeId ? this.cachedEdgeById.get(tr.edgeId) ?? null : null;
 
-      if (curEdge) {
+      // 低ズーム LOD: 広域表示では 1 編成を 1 つのカプセル矩形で高速描画
+      if (this.zoom < 0.025) {
+        const lodLen = Math.max(carCount * (carLen + gap), 10 / this.zoom);
+        const lodW = Math.max(carW, 5.5 / this.zoom);
+        ctx.save();
+        ctx.translate(tr.position.x, tr.position.y);
+        ctx.rotate(tr.headingRad);
+        ctx.fillStyle = bodyColor;
+        ctx.strokeStyle = isSelected ? "#f59e0b" : "#ffffff";
+        ctx.lineWidth = (isSelected ? 1.8 : 0.9) / this.zoom;
+        ctx.fillRect(-lodLen * 0.7, -lodW / 2, lodLen, lodW);
+        ctx.strokeRect(-lodLen * 0.7, -lodW / 2, lodLen, lodW);
+        ctx.restore();
+      } else if (curEdge) {
         const chain: Array<{ edge: TrackEdge; reversed: boolean }> = [
           { edge: curEdge, reversed: tr.edgeReversed },
           ...(tr.traveledEdges ?? [])

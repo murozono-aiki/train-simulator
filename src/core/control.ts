@@ -903,6 +903,7 @@ export function computeSignalAspects(
   trains: TrainRuntimeState[],
   incidents: Incident[],
   parkedTrainsets?: ParkedTrainset[],
+  preFilteredActiveTrains?: TrainRuntimeState[],
 ): Record<string, ComputedSignalAspect> {
   const signals = graph.signals ?? [];
   const result: Record<string, ComputedSignalAspect> = {};
@@ -921,12 +922,17 @@ export function computeSignalAspects(
   const ordered = cache.orderedForwardInfos;
   const N = ordered.length;
 
-  // 稼働中列車を 1 回だけ抽出
-  const activeTrains: TrainRuntimeState[] = [];
-  for (let i = 0; i < trains.length; i++) {
-    const tr = trains[i];
-    if (!tr.cancelled && tr.status !== "scheduled" && tr.status !== "returned" && tr.edgeId) {
-      activeTrains.push(tr);
+  // 稼働中列車を 1 回だけ抽出（呼び出し元から事前抽出済みの場合は再利用）
+  let activeTrains: TrainRuntimeState[];
+  if (preFilteredActiveTrains) {
+    activeTrains = preFilteredActiveTrains;
+  } else {
+    activeTrains = [];
+    for (let i = 0; i < trains.length; i++) {
+      const tr = trains[i];
+      if (!tr.cancelled && tr.status !== "scheduled" && tr.status !== "returned" && tr.edgeId) {
+        activeTrains.push(tr);
+      }
     }
   }
 
@@ -1633,10 +1639,12 @@ function trainLaneDirection(edge: TrackEdge, train: TrainRuntimeState): BlockOcc
 export function buildBlockOccupancies(
   edges: TrackEdge[],
   trains: TrainRuntimeState[],
+  preFilteredActiveTrains?: TrainRuntimeState[],
 ): BlockOccupancy[] {
   const blocks: BlockOccupancy[] = [];
   const activeTrainsByEdge = new Map<string, TrainRuntimeState[]>();
-  for (const t of trains) {
+  const srcTrains = preFilteredActiveTrains ?? trains;
+  for (const t of srcTrains) {
     if (t.cancelled || t.status === "scheduled" || t.status === "returned" || !t.edgeId) continue;
     const list = activeTrainsByEdge.get(t.edgeId);
     if (list) list.push(t);

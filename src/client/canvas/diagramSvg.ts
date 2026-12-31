@@ -2,7 +2,7 @@ import {
   getNodeGroupId,
   getStationDisplayGroups,
 } from "../../core/topology";
-import type { NetworkConflict, SimulationState, Timetable, TrackGraph } from "../../core/types";
+import type { NetworkConflict, SimulationState, Timetable, TrackGraph, TrainRuntimeState } from "../../core/types";
 import { escapeHtml, formatHm, trainClassColor } from "../format";
 
 export type StationDisplayGroup = ReturnType<typeof getStationDisplayGroups>[number];
@@ -144,13 +144,28 @@ interface PlacedRow {
   isJunctionDuplicate?: boolean;
 }
 
-/**
- * 現実の鉄道方式（OuDia / OuDiaSecond 方式）に準拠した SVG スジ図。
- * - 系統別ビュー（本線 / 各支線）
- * - 全線ビュー（本線 → 分岐帯 → 分岐駅派生行 → 支線、非経由区間は「経由なし」としてスキップ描画）
- */
-export function renderDiagramSvg(params: DiagramRenderParams): string {
-  const { graph, timetable, sim, conflicts, selectedTrainId, lineMode = "all", viewRange } = params;
+interface DiagramLayoutContext {
+  width: number;
+  height: number;
+  margin: { left: number; right: number; top: number; bottom: number };
+  plotW: number;
+  minT: number;
+  maxT: number;
+  sections: DiagramLineSection[];
+  placedRows: PlacedRow[];
+  dividers: Array<{ y: number; label: string }>;
+  yBySectionGroup: Map<string, number>;
+  rowYByGroupFallback: Map<string, number>;
+  nodeGroupById: Map<string, string>;
+  runtimeByTrainId: Map<string, TrainRuntimeState>;
+  conflictTrainIds: Set<string>;
+  conflictEdgeIds: Set<string>;
+  tx: (t: number) => number;
+  pickSectionForStopPair: (gA: string, gB: string) => string | null;
+}
+
+function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutContext | null {
+  const { graph, timetable, sim, conflicts, lineMode = "all", viewRange } = params;
   const plan = extractDiagramLines(graph);
 
   const sections: DiagramLineSection[] = [];
@@ -164,9 +179,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   }
 
   const totalRowCount = sections.reduce((sum, s) => sum + s.rows.length, 0);
-  if (totalRowCount < 2) {
-    return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
-  }
+  if (totalRowCount < 2) return null;
 
   const margin = { left: 148, right: 22, top: 24, bottom: 26 };
   const rowStep = 34;
@@ -177,7 +190,6 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   const spanHours = (maxT - minT) / 3600;
   const width = spanHours > 6 ? Math.min(5200, Math.round(margin.left + margin.right + spanHours * 220)) : 960;
 
-  // 各セクション・各駅行の Y 座標を配置
   const placedRows: PlacedRow[] = [];
   const dividers: Array<{ y: number; label: string }> = [];
   const yBySectionGroup = new Map<string, number>();
@@ -200,7 +212,6 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
 
     for (let rIdx = 0; rIdx < sec.rows.length; rIdx++) {
       const r = sec.rows[rIdx];
-      // キロ程按分と等間隔の中間を取り、密集駅でも文字が重ならず間隔感も保てるようにする
       const kmFrac = (r.km - baseKm) / (endKm - baseKm);
       const eqFrac = sec.rows.length > 1 ? rIdx / (sec.rows.length - 1) : 0;
       const y = curY + (kmFrac * 0.45 + eqFrac * 0.55) * secHeight;
@@ -226,29 +237,204 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     }
   }
 
-  // ある列車が最も多く通過するセクション、または各停車駅が属するセクションを特定
+  const nodeGroupById = new Map<string, string>();
+  for (const n of graph.nodes) {
+    nodeGroupById.set(n.id, n.stationGroupId ?? n.depotGroupId ?? n.id);
+  }
+
+  const runtimeByTrainId = new Map<string, TrainRuntimeState>();
+  if (sim) {
+    for (const rt of sim.trains) {
+      runtimeByTrainId.set(rt.trainId, rt);
+    }
+  }
+
   const secIdSetByGroup = new Map<string, string[]>();
   for (const sec of sections) {
     for (const r of sec.rows) {
-      const list = secIdSetByGroup.get(r.id) ?? [];
-      list.push(sec.id);
-      secIdSetByGroup.set(r.id, list);
+      const list = secIdSetByGroup.get(r.id);
+      if (list) list.push(sec.id);
+      else secIdSetByGroup.set(r.id, [sec.id]);
     }
   }
 
   const pickSectionForStopPair = (gA: string, gB: string): string | null => {
-    const sa = secIdSetByGroup.get(gA) ?? [];
-    const sb = secIdSetByGroup.get(gB) ?? [];
+    const sa = secIdSetByGroup.get(gA);
+    const sb = secIdSetByGroup.get(gB);
+    if (!sa || !sb) return null;
     for (const s of sa) {
       if (sb.includes(s)) return s;
     }
     return null;
   };
 
+  return {
+    width,
+    height,
+    margin,
+    plotW,
+    minT,
+    maxT,
+    sections,
+    placedRows,
+    dividers,
+    yBySectionGroup,
+    rowYByGroupFallback,
+    nodeGroupById,
+    runtimeByTrainId,
+    conflictTrainIds,
+    conflictEdgeIds,
+    tx,
+    pickSectionForStopPair,
+  };
+}
+
+function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable): string[] {
+  const {
+    minT,
+    maxT,
+    yBySectionGroup,
+    rowYByGroupFallback,
+    nodeGroupById,
+    runtimeByTrainId,
+    conflictTrainIds,
+    tx,
+    pickSectionForStopPair,
+  } = ctx;
+  const parts: string[] = [];
+  const padSec = 300;
+  const cullMin = minT - padSec;
+  const cullMax = maxT + padSec;
+
+  for (const train of timetable.trains) {
+    if (train.isSpare || train.stops.length < 2) continue;
+    const rt = runtimeByTrainId.get(train.id);
+    if (!rt) continue;
+    const hasShortTurn = Boolean(rt.shortTurnNodeId);
+    const hasTrail = rt.actualTrail.length >= 2;
+    if (!hasShortTurn && !hasTrail) continue;
+
+    const isCancelled = rt.cancelled;
+    const isConflict = conflictTrainIds.has(train.id);
+    const baseColor = isConflict
+      ? "#b91c1c"
+      : isCancelled
+        ? "#999999"
+        : trainClassColor(train.trainClass);
+
+    if (hasShortTurn && rt.shortTurnNodeId) {
+      const effectiveStops = rt.effectiveStops;
+      const lastStop = effectiveStops[effectiveStops.length - 1];
+      if (lastStop && lastStop.arrivalSec >= cullMin && lastStop.arrivalSec <= cullMax) {
+        const gId = nodeGroupById.get(rt.shortTurnNodeId) ?? getNodeGroupId({ nodes: [], edges: [], crossovers: [] }, rt.shortTurnNodeId);
+        const stY = rowYByGroupFallback.get(gId);
+        if (stY !== undefined) {
+          parts.push(
+            `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${stY.toFixed(1)}" r="4" fill="#9c5f10" stroke="#fff" stroke-width="1"/>`,
+          );
+        }
+      }
+    }
+
+    if (hasTrail) {
+      const trail = rt.actualTrail;
+      const tFirst = trail[0].timeSec;
+      const tLast = trail[trail.length - 1].timeSec;
+      if (tLast < cullMin || tFirst > cullMax) continue;
+
+      let curTrailSeg: { secId: string; pts: string[] } | null = null;
+      const trailSegs: Array<{ pts: string[] }> = [];
+      for (let i = 0; i < trail.length - 1; i++) {
+        const a = trail[i];
+        const b = trail[i + 1];
+        if (b.timeSec < cullMin || a.timeSec > cullMax) {
+          curTrailSeg = null;
+          continue;
+        }
+        const gA = a.nodeId ? (nodeGroupById.get(a.nodeId) ?? a.nodeId) : null;
+        const gB = b.nodeId ? (nodeGroupById.get(b.nodeId) ?? b.nodeId) : null;
+        if (!gA || !gB) {
+          curTrailSeg = null;
+          continue;
+        }
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          curTrailSeg = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          curTrailSeg = null;
+          continue;
+        }
+        if (!curTrailSeg || curTrailSeg.secId !== secId) {
+          curTrailSeg = { secId, pts: [`${tx(a.timeSec).toFixed(1)},${yA.toFixed(1)}`] };
+          trailSegs.push(curTrailSeg);
+        }
+        curTrailSeg.pts.push(`${tx(b.timeSec).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const ts of trailSegs) {
+        if (ts.pts.length >= 2) {
+          parts.push(
+            `<polyline points="${ts.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.4" opacity="0.95"/>`,
+          );
+        }
+      }
+    }
+  }
+  return parts;
+}
+
+/**
+ * 運行再生中に差分更新する動的レイヤ（実績スジ・途中折返しマーカー）の SVG HTML のみを返す。
+ */
+export function renderDiagramDynamicLayerHtml(params: DiagramRenderParams): string {
+  const ctx = buildDiagramLayoutContext(params);
+  if (!ctx) return "";
+  return buildDynamicLayerParts(ctx, params.timetable).join("");
+}
+
+/**
+ * 現実の鉄道方式（OuDia / OuDiaSecond 方式）に準拠した SVG スジ図。
+ * - 系統別ビュー（本線 / 各支線）
+ * - 全線ビュー（本線 → 分岐帯 → 分岐駅派生行 → 支線、非経由区間は「経由なし」としてスキップ描画）
+ * - 静的計画層（#diagram-static-layer）と動的実績層（#diagram-dynamic-layer）を分離し、時間窓外をカリング
+ */
+export function renderDiagramSvg(params: DiagramRenderParams): string {
+  const { timetable, sim, selectedTrainId, lineMode = "all" } = params;
+  const ctx = buildDiagramLayoutContext(params);
+  if (!ctx) {
+    return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
+  }
+
+  const {
+    width,
+    height,
+    margin,
+    plotW,
+    minT,
+    maxT,
+    placedRows,
+    dividers,
+    yBySectionGroup,
+    nodeGroupById,
+    runtimeByTrainId,
+    conflictTrainIds,
+    conflictEdgeIds,
+    tx,
+    pickSectionForStopPair,
+  } = ctx;
+
+  const padSec = 300;
+  const cullMin = minT - padSec;
+  const cullMax = maxT + padSec;
+
   const parts: string[] = [];
   parts.push(
     `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="min-width:${width}px;display:block" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
   );
+  parts.push(`<g id="diagram-static-layer">`);
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
 
   // 朝夕ラッシュ時間帯の薄い背景帯
@@ -327,10 +513,17 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     );
   }
 
-  // 計画スジ & 実績スジ（同一セクション連続セグメント単位で描画＝非経由区間スキップ）
+  // 計画スジ（同一セクション連続セグメント単位で描画＝非経由区間スキップ・時間窓カリング）
   for (const train of timetable.trains) {
     if (train.isSpare || train.stops.length < 2) continue;
-    const rt = sim?.trains.find((t) => t.trainId === train.id);
+    const rt = runtimeByTrainId.get(train.id);
+    const effectiveStops = rt?.effectiveStops ?? train.stops;
+    const firstStop = effectiveStops[0];
+    const lastStop = effectiveStops[effectiveStops.length - 1];
+    if (firstStop && lastStop && (lastStop.departureSec < cullMin || firstStop.arrivalSec > cullMax)) {
+      continue;
+    }
+
     const isCancelled = rt?.cancelled ?? false;
     const isSelected = selectedTrainId === train.id;
     const isConflict = conflictTrainIds.has(train.id);
@@ -348,15 +541,14 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
           ? "4,2"
           : "none";
 
-    const effectiveStops = rt?.effectiveStops ?? train.stops;
     const segments: Array<{ sectionId: string; pts: string[]; firstNodeGroup: string; lastNodeGroup: string; firstX: number; lastX: number }> = [];
     let currentSeg: (typeof segments)[number] | null = null;
 
     for (let i = 0; i < effectiveStops.length - 1; i++) {
       const sA = effectiveStops[i];
       const sB = effectiveStops[i + 1];
-      const gA = getNodeGroupId(graph, sA.nodeId);
-      const gB = getNodeGroupId(graph, sB.nodeId);
+      const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+      const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
       const secId = pickSectionForStopPair(gA, gB);
       if (!secId) {
         currentSeg = null;
@@ -418,57 +610,19 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
         }
       }
     }
-
-    if (rt?.shortTurnNodeId) {
-      const gId = getNodeGroupId(graph, rt.shortTurnNodeId);
-      const stY = rowYByGroupFallback.get(gId);
-      const lastStop = effectiveStops[effectiveStops.length - 1];
-      if (stY !== undefined && lastStop) {
-        parts.push(
-          `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${stY.toFixed(1)}" r="4" fill="#9c5f10" stroke="#fff" stroke-width="1"/>`,
-        );
-      }
-    }
-
-    // 実績線（ノード所属セクション Y 座標へ正確にマッピング）
-    if (rt && rt.actualTrail.length >= 2) {
-      let curTrailSeg: { secId: string; pts: string[] } | null = null;
-      const trailSegs: Array<{ pts: string[] }> = [];
-      for (let i = 0; i < rt.actualTrail.length - 1; i++) {
-        const a = rt.actualTrail[i];
-        const b = rt.actualTrail[i + 1];
-        const gA = a.nodeId ? getNodeGroupId(graph, a.nodeId) : null;
-        const gB = b.nodeId ? getNodeGroupId(graph, b.nodeId) : null;
-        if (!gA || !gB) {
-          curTrailSeg = null;
-          continue;
-        }
-        const secId = pickSectionForStopPair(gA, gB);
-        if (!secId) {
-          curTrailSeg = null;
-          continue;
-        }
-        const yA = yBySectionGroup.get(`${secId}:${gA}`);
-        const yB = yBySectionGroup.get(`${secId}:${gB}`);
-        if (yA === undefined || yB === undefined) {
-          curTrailSeg = null;
-          continue;
-        }
-        if (!curTrailSeg || curTrailSeg.secId !== secId) {
-          curTrailSeg = { secId, pts: [`${tx(a.timeSec).toFixed(1)},${yA.toFixed(1)}`] };
-          trailSegs.push(curTrailSeg);
-        }
-        curTrailSeg.pts.push(`${tx(b.timeSec).toFixed(1)},${yB.toFixed(1)}`);
-      }
-      for (const ts of trailSegs) {
-        if (ts.pts.length >= 2) {
-          parts.push(
-            `<polyline points="${ts.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.4" opacity="0.95"/>`,
-          );
-        }
-      }
-    }
   }
+
+  if (conflictEdgeIds.size > 0) {
+    parts.push(
+      `<text x="${margin.left + 8}" y="${margin.top + 13}" font-size="10.5" font-weight="bold" fill="#9b2c2c">競合・行き違い不能箇所あり（赤線）</text>`,
+    );
+  }
+  parts.push(`</g>`);
+
+  // 動的レイヤ（実績スジ・途中折返しマーカーのみ再生中に差分更新）
+  parts.push(`<g id="diagram-dynamic-layer">`);
+  parts.push(...buildDynamicLayerParts(ctx, timetable));
+  parts.push(`</g>`);
 
   // 現在時刻カーソル線
   if (sim) {
@@ -478,12 +632,6 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
         `<line id="diagram-now-line" x1="${cx.toFixed(1)}" y1="${margin.top}" x2="${cx.toFixed(1)}" y2="${height - margin.bottom}" stroke="#9b2c2c" stroke-width="1.4" stroke-dasharray="3,2"/>`,
       );
     }
-  }
-
-  if (conflictEdgeIds.size > 0) {
-    parts.push(
-      `<text x="${margin.left + 8}" y="${margin.top + 13}" font-size="10.5" font-weight="bold" fill="#9b2c2c">競合・行き違い不能箇所あり（赤線）</text>`,
-    );
   }
 
   parts.push(`</svg>`);

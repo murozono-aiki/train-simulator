@@ -499,8 +499,44 @@ export function createInitialSimulationState(
   return base;
 }
 
+interface SimGraphIndex {
+  edgeById: Map<string, TrackEdge>;
+  nodeById: Map<string, TrackNode>;
+  signalsByEdge: Map<string, TrackSignal[]>;
+}
+
+const simGraphIndexCache = new WeakMap<TrackGraph, SimGraphIndex>();
+
+function getSimGraphIndex(graph: TrackGraph): SimGraphIndex {
+  const hit = simGraphIndexCache.get(graph);
+  if (hit) return hit;
+  const edgeById = new Map<string, TrackEdge>();
+  for (let i = 0; i < graph.edges.length; i++) {
+    const e = graph.edges[i];
+    edgeById.set(e.id, e);
+  }
+  const nodeById = new Map<string, TrackNode>();
+  for (let i = 0; i < graph.nodes.length; i++) {
+    const n = graph.nodes[i];
+    nodeById.set(n.id, n);
+  }
+  const signalsByEdge = new Map<string, TrackSignal[]>();
+  const sigs = graph.signals;
+  if (sigs && sigs.length > 0) {
+    for (let i = 0; i < sigs.length; i++) {
+      const s = sigs[i];
+      const list = signalsByEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else signalsByEdge.set(s.edgeId, [s]);
+    }
+  }
+  const idx: SimGraphIndex = { edgeById, nodeById, signalsByEdge };
+  simGraphIndexCache.set(graph, idx);
+  return idx;
+}
+
 /**
- * 高速化済みシミュレーション更新（Map 事前構築・WeakMap LUT キャッシュ・ループ外 KPI/閉塞集計）。
+ * 高速化済みシミュレーション更新（WeakMap 索引キャッシュ・構造共有・稼働中/発車対象絞り込み・留置ダーティ管理）。
  */
 export function stepSimulation(
   prev: SimulationState,
@@ -509,32 +545,55 @@ export function stepSimulation(
 ): SimulationState {
   if (dtSec <= 0) return prev;
 
+  const clampedDt = Math.min(dtSec, 600);
+  const targetEndSec = prev.timeSec + clampedDt;
+
+  // 支障対象列車は復旧時に書き換わる可能性があるため必ずクローン対象に含める
+  const incidentTrainIds = new Set<string>();
+  for (let i = 0; i < prev.incidents.length; i++) {
+    const inc = prev.incidents[i];
+    if (!inc.resolved && inc.targetTrainId) {
+      incidentTrainIds.add(inc.targetTrainId);
+    }
+  }
+
+  const nextTrains: TrainRuntimeState[] = new Array(prev.trains.length);
+  const workingTrains: TrainRuntimeState[] = [];
+  const trainById = new Map<string, TrainRuntimeState>();
+
+  for (let i = 0; i < prev.trains.length; i++) {
+    const t = prev.trains[i];
+    const isActive = !t.cancelled && t.status !== "scheduled" && t.status !== "returned";
+    const mayStart =
+      !t.cancelled &&
+      t.status === "scheduled" &&
+      (t.effectiveStops.length < 2 || t.effectiveStops[0].departureSec <= targetEndSec);
+    if (isActive || mayStart || incidentTrainIds.has(t.trainId)) {
+      const cloned: TrainRuntimeState = {
+        ...t,
+        traveledEdges: t.traveledEdges ? [...t.traveledEdges] : [],
+      };
+      nextTrains[i] = cloned;
+      workingTrains.push(cloned);
+      trainById.set(cloned.trainId, cloned);
+    } else {
+      nextTrains[i] = t;
+      trainById.set(t.trainId, t);
+    }
+  }
+
   const state: SimulationState = {
     ...prev,
     lastStationDepartureSec: { ...(prev.lastStationDepartureSec ?? {}) },
-    trains: prev.trains.map((t) => ({
-      ...t,
-      actualTrail: t.actualTrail,
-      traveledEdges: t.traveledEdges ? [...t.traveledEdges] : [],
-    })),
+    trains: nextTrains,
     incidents: prev.incidents.map((i) => ({ ...i })),
     logs: prev.logs,
   };
 
-  const edgeById = new Map<string, TrackEdge>();
-  for (const e of graph.edges) edgeById.set(e.id, e);
-  const nodeById = new Map<string, TrackNode>();
-  for (const n of graph.nodes) nodeById.set(n.id, n);
-  const trainById = new Map<string, TrainRuntimeState>();
-  for (const t of state.trains) trainById.set(t.trainId, t);
-  const signalsByEdge = new Map<string, TrackSignal[]>();
-  if (graph.signals && graph.signals.length > 0) {
-    for (const s of graph.signals) {
-      const list = signalsByEdge.get(s.edgeId);
-      if (list) list.push(s);
-      else signalsByEdge.set(s.edgeId, [s]);
-    }
-  }
+  const { edgeById, nodeById, signalsByEdge } = getSimGraphIndex(graph);
+  let fleetTopologyChanged = !prev.parkedTrainsets || !prev.depots;
+  const activeForSignal: TrainRuntimeState[] = [];
+  const workingInitialStatuses = workingTrains.map((wt) => wt.status);
 
   let signalAspects = state.signalAspects ?? computeSignalAspects(graph, state.trains, state.incidents);
 
@@ -799,12 +858,26 @@ export function stepSimulation(
     }
 
     // 毎サブステップ（1秒）で最新の信号現示を再計算し、駅滞泊・連動鎖錠・交差鎖錠を反映
-    signalAspects = computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets);
+    activeForSignal.length = 0;
+    for (let wi = 0; wi < workingTrains.length; wi++) {
+      const wt = workingTrains[wi];
+      if (!wt.cancelled && wt.status !== "scheduled" && wt.status !== "returned" && wt.edgeId) {
+        activeForSignal.push(wt);
+      }
+    }
+    signalAspects = computeSignalAspects(
+      graph,
+      state.trains,
+      state.incidents,
+      state.parkedTrainsets,
+      activeForSignal,
+    );
 
     const emgActive = state.incidents.some((inc) => !inc.resolved && inc.type === "EMERGENCY_STOP");
 
-    // 2) 各列車の状態更新
-    for (const train of state.trains) {
+    // 2) 各列車の状態更新（稼働中＋対象時間内に発車する可能性のある列車のみ走査）
+    for (let wi = 0; wi < workingTrains.length; wi++) {
+      const train = workingTrains[wi];
       if (train.cancelled || train.status === "returned") continue;
 
       const stops = train.effectiveStops;
@@ -1231,6 +1304,7 @@ export function stepSimulation(
         train.status = "returned";
         train.speedKmh = 0;
         train.edgeId = null;
+        fleetTopologyChanged = true;
         continue;
       }
 
@@ -1398,10 +1472,26 @@ export function stepSimulation(
   }
 
   // ループ終了後に1回だけ閉塞・留置・信号・KPI を集約更新
+  activeForSignal.length = 0;
+  for (let wi = 0; wi < workingTrains.length; wi++) {
+    const wt = workingTrains[wi];
+    const initSt = workingInitialStatuses[wi];
+    if (
+      wt.status !== initSt &&
+      (initSt === "scheduled" || wt.status === "returned")
+    ) {
+      fleetTopologyChanged = true;
+    }
+    if (!wt.cancelled && wt.status !== "scheduled" && wt.status !== "returned" && wt.edgeId) {
+      activeForSignal.push(wt);
+    }
+  }
   state.signalAspects = signalAspects;
-  state.blocks = buildBlockOccupancies(graph.edges, state.trains);
-  state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
-  state.depots = computeDepotsState(graph, state.parkedTrainsets);
+  state.blocks = buildBlockOccupancies(graph.edges, state.trains, activeForSignal);
+  if (fleetTopologyChanged) {
+    state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
+    state.depots = computeDepotsState(graph, state.parkedTrainsets);
+  }
   state.kpi = computeFastKpis(state);
 
   return state;
