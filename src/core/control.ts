@@ -1,9 +1,11 @@
-import { curveSpeedLimitKmh } from "./bezier";
+import { curveSpeedLimitKmh, findCrossingWithParams } from "./bezier";
 import { turnoutSpeedLimitKmh } from "./topology";
 import type {
   BlockOccupancy,
   ControlSystem,
   Incident,
+  ParkedTrainset,
+  Point2D,
   SignalAspectCode,
   SignalAspectConfig,
   SignalAspectPreset,
@@ -182,6 +184,26 @@ interface EdgeSpan {
   edgeId: string;
   minD: number;
   maxD: number;
+  dir: "forward" | "backward";
+}
+
+interface EdgeCrossingRef {
+  otherEdgeId: string;
+  distOnSelfM: number;
+  distOnOtherM: number;
+  crossingKey: string;
+  point: Point2D;
+}
+
+interface RouteLocks {
+  /** 単線（tracks === 1）エッジに対する方向鎖錠（逆方向と相互排他） */
+  singleTrackDirs: Map<string, "forward" | "backward">;
+  /** 進入・通過する駅番線キー（stationGroupId:platformNumber） */
+  platformKeys: Set<string>;
+  /** 通過する平面交差キー（edgeA|edgeB） */
+  crossingKeys: Set<string>;
+  /** 所属エッジ以外の下流1線エッジ進入先（合流分岐器の背向同時進入防止） */
+  convergingEntryEdges: Set<string>;
 }
 
 interface SignalBranchInfo {
@@ -190,6 +212,7 @@ interface SignalBranchInfo {
   totalLenM: number;
   nextSignalId: string | null;
   reachesDeadEnd: boolean;
+  locks: RouteLocks;
 }
 
 interface SignalForwardInfo {
@@ -199,6 +222,7 @@ interface SignalForwardInfo {
   sharedSpans: EdgeSpan[];
   sharedEdgeIds: Set<string>;
   sharedLenM: number;
+  sharedLocks: RouteLocks;
   directNextSignalId: string | null;
   branches: SignalBranchInfo[];
 }
@@ -209,12 +233,63 @@ interface SignalTopologyCache {
   signalsByEdge: Map<string, TrackSignal[]>;
   signalById: Map<string, TrackSignal>;
   allowedDirByEdge: Map<string, { forward: boolean; backward: boolean }>;
+  crossingsByEdge: Map<string, EdgeCrossingRef[]>;
+  platformKeyByEdge: Map<string, string>;
   forwardInfoBySignal: Map<string, SignalForwardInfo>;
   signalCount: number;
   edgeCount: number;
 }
 
 const signalTopoCache = new WeakMap<TrackGraph, SignalTopologyCache>();
+
+function buildRouteLocks(
+  spans: EdgeSpan[],
+  originEdgeId: string,
+  edgeById: Map<string, TrackEdge>,
+  crossingsByEdge: Map<string, EdgeCrossingRef[]>,
+  platformKeyByEdge: Map<string, string>,
+): RouteLocks {
+  const singleTrackDirs = new Map<string, "forward" | "backward">();
+  const platformKeys = new Set<string>();
+  const crossingKeys = new Set<string>();
+  const convergingEntryEdges = new Set<string>();
+
+  for (const sp of spans) {
+    const e = edgeById.get(sp.edgeId);
+    if (!e) continue;
+    if (e.tracks === 1) {
+      singleTrackDirs.set(e.id, sp.dir);
+      if (e.id !== originEdgeId) {
+        convergingEntryEdges.add(e.id);
+      }
+    }
+    const pKey = platformKeyByEdge.get(e.id);
+    if (pKey) platformKeys.add(pKey);
+
+    const xings = crossingsByEdge.get(e.id);
+    if (xings) {
+      for (const x of xings) {
+        if (x.distOnSelfM >= sp.minD - 35 && x.distOnSelfM <= sp.maxD + 35) {
+          crossingKeys.add(x.crossingKey);
+        }
+      }
+    }
+  }
+
+  return { singleTrackDirs, platformKeys, crossingKeys, convergingEntryEdges };
+}
+
+function mergeLocks(a: RouteLocks, b: RouteLocks): RouteLocks {
+  const singleTrackDirs = new Map<string, "forward" | "backward">(a.singleTrackDirs);
+  for (const [k, v] of b.singleTrackDirs.entries()) singleTrackDirs.set(k, v);
+  const platformKeys = new Set<string>(a.platformKeys);
+  for (const k of b.platformKeys) platformKeys.add(k);
+  const crossingKeys = new Set<string>(a.crossingKeys);
+  for (const k of b.crossingKeys) crossingKeys.add(k);
+  const convergingEntryEdges = new Set<string>(a.convergingEntryEdges);
+  for (const k of b.convergingEntryEdges) convergingEntryEdges.add(k);
+  return { singleTrackDirs, platformKeys, crossingKeys, convergingEntryEdges };
+}
 
 function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
   const signals = graph.signals ?? [];
@@ -229,6 +304,7 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
 
   const edgeById = new Map<string, TrackEdge>();
   const edgesByNode = new Map<string, TrackEdge[]>();
+  const platformKeyByEdge = new Map<string, string>();
   for (const e of graph.edges) {
     edgeById.set(e.id, e);
     const fl = edgesByNode.get(e.fromNodeId);
@@ -237,6 +313,31 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
     const tl = edgesByNode.get(e.toNodeId);
     if (tl) tl.push(e);
     else edgesByNode.set(e.toNodeId, [e]);
+
+    if (e.edgeRole === "platform" && e.stationGroupId && e.platformNumber !== undefined) {
+      platformKeyByEdge.set(e.id, `${e.stationGroupId}:${e.platformNumber}`);
+    }
+  }
+
+  // 全エッジペアの幾何交差（両渡り・平面交差ダイヤモンド）を 1 回だけキャッシュ算出
+  const crossingsByEdge = new Map<string, EdgeCrossingRef[]>();
+  const pushXing = (edgeId: string, ref: EdgeCrossingRef) => {
+    const list = crossingsByEdge.get(edgeId);
+    if (list) list.push(ref);
+    else crossingsByEdge.set(edgeId, [ref]);
+  };
+  for (let i = 0; i < graph.edges.length; i++) {
+    const eA = graph.edges[i];
+    for (let j = i + 1; j < graph.edges.length; j++) {
+      const eB = graph.edges[j];
+      const hit = findCrossingWithParams(eA, eB);
+      if (!hit) continue;
+      const crossingKey = eA.id < eB.id ? `${eA.id}|${eB.id}` : `${eB.id}|${eA.id}`;
+      const dA = hit.tA * eA.lengthM;
+      const dB = hit.tB * eB.lengthM;
+      pushXing(eA.id, { otherEdgeId: eB.id, distOnSelfM: dA, distOnOtherM: dB, crossingKey, point: hit.point });
+      pushXing(eB.id, { otherEdgeId: eA.id, distOnSelfM: dB, distOnOtherM: dA, crossingKey, point: hit.point });
+    }
   }
 
   const signalsByEdge = new Map<string, TrackSignal[]>();
@@ -307,9 +408,11 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
         : 0;
     const minD = Math.min(startD, endD);
     const maxD = Math.max(startD, endD);
-    const sharedSpans: EdgeSpan[] = maxD > minD ? [{ edgeId: edge.id, minD, maxD }] : [];
+    const sharedSpans: EdgeSpan[] =
+      maxD > minD ? [{ edgeId: edge.id, minD, maxD, dir: sig.direction }] : [];
     const sharedEdgeIds = new Set<string>([edge.id]);
     const sharedLenM = Math.max(0, maxD - minD);
+    const sharedLocks = buildRouteLocks(sharedSpans, edge.id, edgeById, crossingsByEdge, platformKeyByEdge);
 
     const branches: SignalBranchInfo[] = [];
 
@@ -337,12 +440,17 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
         if (candidates.length === 0 || depth >= 8 || accumLen >= 3500) {
           const edgeIds = new Set<string>();
           for (const sp of accumSpans) edgeIds.add(sp.edgeId);
+          const locks = mergeLocks(
+            sharedLocks,
+            buildRouteLocks(accumSpans, edge.id, edgeById, crossingsByEdge, platformKeyByEdge),
+          );
           branches.push({
             spans: accumSpans,
             edgeIds,
             totalLenM: sharedLenM + accumLen,
             nextSignalId: null,
             reachesDeadEnd: candidates.length === 0,
+            locks,
           });
           return;
         }
@@ -372,20 +480,25 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
           if (hitSig) {
             const hitD = hitSig.t * nextEdge.lengthM;
             const span: EdgeSpan = goFwd
-              ? { edgeId: nextEdge.id, minD: 0, maxD: Math.max(0, hitD - 2) }
-              : { edgeId: nextEdge.id, minD: Math.min(nextEdge.lengthM, hitD + 2), maxD: nextEdge.lengthM };
+              ? { edgeId: nextEdge.id, minD: 0, maxD: Math.max(0, hitD - 2), dir }
+              : { edgeId: nextEdge.id, minD: Math.min(nextEdge.lengthM, hitD + 2), maxD: nextEdge.lengthM, dir };
             const allSpans = span.maxD > span.minD ? [...accumSpans, span] : accumSpans;
             const edgeIds = new Set<string>();
             for (const sp of allSpans) edgeIds.add(sp.edgeId);
+            const locks = mergeLocks(
+              sharedLocks,
+              buildRouteLocks(allSpans, edge.id, edgeById, crossingsByEdge, platformKeyByEdge),
+            );
             branches.push({
               spans: allSpans,
               edgeIds,
               totalLenM: sharedLenM + accumLen + Math.max(0, span.maxD - span.minD),
               nextSignalId: hitSig.id,
               reachesDeadEnd: false,
+              locks,
             });
           } else {
-            const span: EdgeSpan = { edgeId: nextEdge.id, minD: 0, maxD: nextEdge.lengthM };
+            const span: EdgeSpan = { edgeId: nextEdge.id, minD: 0, maxD: nextEdge.lengthM, dir };
             const nextVisited = new Set(visited);
             nextVisited.add(nextEdge.id);
             walk(
@@ -410,6 +523,7 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
       sharedSpans,
       sharedEdgeIds,
       sharedLenM,
+      sharedLocks,
       directNextSignalId: directNextSig?.id ?? null,
       branches,
     });
@@ -421,6 +535,8 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
     signalsByEdge,
     signalById,
     allowedDirByEdge,
+    crossingsByEdge,
+    platformKeyByEdge,
     forwardInfoBySignal,
     signalCount: signals.length,
     edgeCount: graph.edges.length,
@@ -487,14 +603,15 @@ function spanOverlaps(aMin: number, aMax: number, bMin: number, bMax: number): b
 }
 
 /**
- * グラフ上の全配置信号機について、編成全長ベースの軌道回路占有と
+ * グラフ上の全配置信号機について、編成全長ベースの軌道回路占有・駅滞泊占有・
+ * 連動相互排他鎖錠（単線対向・同一番線同時入線・合流・平面交差ダイヤモンド）・
  * 下流信号からの逆向き現示連鎖（不動点反復: R → YY/Y → YG → G）を算出する。
- * 信号手前（接近側）にいる自列車で信号が赤になる「自己赤化」は一切発生させない。
  */
 export function computeSignalAspects(
   graph: TrackGraph,
   trains: TrainRuntimeState[],
   incidents: Incident[],
+  parkedTrainsets?: ParkedTrainset[],
 ): Record<string, ComputedSignalAspect> {
   const signals = graph.signals ?? [];
   const result: Record<string, ComputedSignalAspect> = {};
@@ -512,11 +629,26 @@ export function computeSignalAspects(
 
   // 全稼働中列車の全長（nose〜tail）を現在エッジ＋直近通過エッジの軌道回路占有区間へ展開
   const occupiedSpansByEdge = new Map<string, Array<{ minD: number; maxD: number; trainId: string }>>();
+  const occupiedPlatformKeys = new Set<string>();
+  const occupiedCrossingKeys = new Set<string>();
+
   const pushOcc = (edgeId: string, minD: number, maxD: number, trainId: string) => {
     if (maxD <= minD) return;
     const list = occupiedSpansByEdge.get(edgeId);
     if (list) list.push({ minD, maxD, trainId });
     else occupiedSpansByEdge.set(edgeId, [{ minD, maxD, trainId }]);
+
+    const pKey = cache.platformKeyByEdge.get(edgeId);
+    if (pKey) occupiedPlatformKeys.add(pKey);
+
+    const xings = cache.crossingsByEdge.get(edgeId);
+    if (xings) {
+      for (const x of xings) {
+        if (spanOverlaps(minD - 35, maxD + 35, x.distOnSelfM - 35, x.distOnSelfM + 35)) {
+          occupiedCrossingKeys.add(x.crossingKey);
+        }
+      }
+    }
   };
 
   for (const tr of trains) {
@@ -546,6 +678,23 @@ export function computeSignalAspects(
     }
   }
 
+  // 駅ホームに滞泊中の非稼働編成もその番線を占有扱いとする（現在走行中の編成は除外）
+  if (parkedTrainsets) {
+    const activeTrainsetIds = new Set<string>();
+    for (const tr of trains) {
+      if (!tr.cancelled && tr.status !== "scheduled" && tr.status !== "returned") {
+        activeTrainsetIds.add(tr.trainsetId ?? tr.trainId);
+      }
+    }
+    for (const p of parkedTrainsets) {
+      if (p.depotGroupId || activeTrainsetIds.has(p.trainsetId)) continue;
+      const nd = graph.nodes.find((n) => n.id === p.nodeId);
+      if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
+        occupiedPlatformKeys.add(`${nd.stationGroupId}:${nd.platformNumber}`);
+      }
+    }
+  }
+
   const suspendedEdgeIds = new Set<string>();
   const faultEdgeIds = new Set<string>();
   for (const inc of incidents) {
@@ -557,7 +706,15 @@ export function computeSignalAspects(
     }
   }
 
-  const spansOccupied = (spans: EdgeSpan[]): boolean => {
+  const spansOccupied = (spans: EdgeSpan[], locks?: RouteLocks): boolean => {
+    if (locks) {
+      for (const pk of locks.platformKeys) {
+        if (occupiedPlatformKeys.has(pk)) return true;
+      }
+      for (const ck of locks.crossingKeys) {
+        if (occupiedCrossingKeys.has(ck)) return true;
+      }
+    }
     for (const sp of spans) {
       if (suspendedEdgeIds.has(sp.edgeId)) return true;
       const occs = occupiedSpansByEdge.get(sp.edgeId);
@@ -569,43 +726,158 @@ export function computeSignalAspects(
     return false;
   };
 
-  // 各信号の後方接近列車が意図している経路エッジ集合（分岐駅場内信号の進路選択に使用）
+  // 各信号の後方接近列車（最短距離・優先度・意図経路）を収集
   const approachingRouteEdgesBySignal = new Map<string, Set<string>>();
+  const approachPriorityBySignal = new Map<string, { distM: number; classRank: number }>();
+  const classRankOf = (tc: TrainClass) => (tc === "express" ? 3 : tc === "rapid" ? 2 : tc === "local" ? 1 : 0);
+
   for (const tr of trains) {
     if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) continue;
     const leg = tr.legPaths?.[tr.currentStopIndex];
-    if (!leg || leg.length === 0) continue;
     const idx = tr.currentLegStepIndex ?? 0;
     const futureEdgeIds = new Set<string>();
-    for (let k = idx; k < Math.min(leg.length, idx + 6); k++) {
-      futureEdgeIds.add(leg[k].edgeId);
+    if (leg && leg.length > 0) {
+      for (let k = idx; k < Math.min(leg.length, idx + 6); k++) {
+        futureEdgeIds.add(leg[k].edgeId);
+      }
     }
-    const edgeSigs = cache.signalsByEdge.get(tr.edgeId);
-    if (!edgeSigs) continue;
-    const dir: "forward" | "backward" = tr.edgeReversed ? "backward" : "forward";
+
     const edge = cache.edgeById.get(tr.edgeId);
     if (!edge) continue;
-    const curT = edge.lengthM > 0 ? tr.distanceOnEdgeM / edge.lengthM : 0;
-    for (const s of edgeSigs) {
-      if (s.direction !== dir) continue;
-      const isAhead = dir === "forward" ? s.t > curT + 0.002 : s.t < curT - 0.002;
-      if (isAhead && Math.abs(s.t - curT) * edge.lengthM <= 1500) {
-        const prev = approachingRouteEdgesBySignal.get(s.id);
-        if (prev) {
-          for (const eid of futureEdgeIds) prev.add(eid);
-        } else {
-          approachingRouteEdgesBySignal.set(s.id, new Set(futureEdgeIds));
+    const dir: "forward" | "backward" = tr.edgeReversed ? "backward" : "forward";
+    const startProgM = tr.edgeReversed ? edge.lengthM - tr.distanceOnEdgeM : tr.distanceOnEdgeM;
+
+    // 現在エッジ〜後続最大 2,500m 先までの接近信号を探索
+    const scanList: Array<{ e: TrackEdge; rev: boolean; startP: number; off: number }> = [
+      { e: edge, rev: tr.edgeReversed, startP: startProgM, off: 0 },
+    ];
+    let accum = Math.max(0, edge.lengthM - startProgM);
+    if (leg) {
+      for (let k = idx + 1; k < leg.length && accum < 2500; k++) {
+        const ne = cache.edgeById.get(leg[k].edgeId);
+        if (!ne) break;
+        scanList.push({ e: ne, rev: leg[k].reversed, startP: 0, off: accum });
+        accum += ne.lengthM;
+      }
+    }
+
+    for (const sc of scanList) {
+      const eSigs = cache.signalsByEdge.get(sc.e.id);
+      if (!eSigs) continue;
+      const sDir: "forward" | "backward" = sc.rev ? "backward" : "forward";
+      for (const s of eSigs) {
+        if (s.direction !== sDir) continue;
+        const sProg = sc.rev ? sc.e.lengthM - s.t * sc.e.lengthM : s.t * sc.e.lengthM;
+        if (sc.off === 0 && sProg <= sc.startP + 1.5) continue;
+        const distM = sc.off + (sProg - sc.startP);
+        if (distM > 2500) continue;
+
+        if (futureEdgeIds.size > 0) {
+          const prevSet = approachingRouteEdgesBySignal.get(s.id);
+          if (prevSet) {
+            for (const eid of futureEdgeIds) prevSet.add(eid);
+          } else {
+            approachingRouteEdgesBySignal.set(s.id, new Set(futureEdgeIds));
+          }
+        }
+        const prevPrio = approachPriorityBySignal.get(s.id);
+        const curRank = classRankOf(tr.trainClass);
+        if (!prevPrio || distM < prevPrio.distM || (Math.abs(distM - prevPrio.distM) < 10 && curRank > prevPrio.classRank)) {
+          approachPriorityBySignal.set(s.id, { distM, classRank: curRank });
         }
       }
     }
+    void dir;
   }
 
-  // 第1パス: 直下閉塞占有・支障による停止/警戒確定（未確定は仮に G で開始し逆向き連鎖で収束）
+  // 第1段階: 物理占有・交差支障・駅滞泊チェックで空き進路候補を確定
+  // さらに、すでに通過した信号の直下区間（スロート・交差手前）に在線中の列車が向かう進路資源は
+  // 進路鎖錠（route locking）として即座に占有ロックし、対向・交差信号が開くのを防ぐ。
+  interface OpenChoice {
+    nextSignalId: string | null;
+    reachesDeadEnd: boolean;
+    totalLenM: number;
+    locks: RouteLocks;
+  }
   const fixedSignals = new Set<string>();
-  const clearBranchChoice = new Map<
-    string,
-    Array<{ nextSignalId: string | null; reachesDeadEnd: boolean; totalLenM: number }>
-  >();
+  const candidateChoicesBySignal = new Map<string, OpenChoice[]>();
+
+  const lockedSingleTrackDir = new Map<string, "forward" | "backward">();
+  const lockedPlatforms = new Set<string>();
+  const lockedCrossings = new Set<string>();
+  const lockedConverging = new Set<string>();
+
+  const acquireLocks = (locks: RouteLocks) => {
+    for (const [eid, dir] of locks.singleTrackDirs.entries()) {
+      if (!lockedSingleTrackDir.has(eid)) lockedSingleTrackDir.set(eid, dir);
+    }
+    for (const pk of locks.platformKeys) lockedPlatforms.add(pk);
+    for (const ck of locks.crossingKeys) lockedCrossings.add(ck);
+    for (const eid of locks.convergingEntryEdges) lockedConverging.add(eid);
+  };
+
+  // 通過済み信号の直下〜交差点・番線へ進入中の列車に対する進路鎖錠を事前確保
+  // （まだ前方に同一方向信号が残っている場合は、その手前では事前鎖錠せず Stage 2 で自信号が開けるようにする）
+  for (const tr of trains) {
+    if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) continue;
+    const edge = cache.edgeById.get(tr.edgeId);
+    if (!edge) continue;
+    const myDir: "forward" | "backward" = tr.edgeReversed ? "backward" : "forward";
+    if (edge.tracks === 1 && !lockedSingleTrackDir.has(edge.id)) {
+      lockedSingleTrackDir.set(edge.id, myDir);
+    }
+    const startProg = tr.edgeReversed ? edge.lengthM - tr.distanceOnEdgeM : tr.distanceOnEdgeM;
+
+    // 現在エッジ上で前方にある直近の同一方向信号までの距離
+    let nextSigAheadDist = Number.POSITIVE_INFINITY;
+    const curEdgeSigs = cache.signalsByEdge.get(edge.id);
+    if (curEdgeSigs) {
+      for (const s of curEdgeSigs) {
+        if (s.direction !== myDir) continue;
+        const sProg = tr.edgeReversed ? edge.lengthM - s.t * edge.lengthM : s.t * edge.lengthM;
+        if (sProg > startProg + 1.5) {
+          nextSigAheadDist = Math.min(nextSigAheadDist, sProg - startProg);
+        }
+      }
+    }
+
+    // すでに信号を通過し、次の信号がないまま交差へ向かっている場合のみ交差を鎖錠
+    const curXings = cache.crossingsByEdge.get(edge.id);
+    if (curXings) {
+      for (const x of curXings) {
+        const xProg = tr.edgeReversed ? edge.lengthM - x.distOnSelfM : x.distOnSelfM;
+        const distToX = xProg - startProg;
+        if (distToX >= -40 && distToX < nextSigAheadDist && distToX <= 1200) {
+          lockedCrossings.add(x.crossingKey);
+        }
+      }
+    }
+
+    // すでに場内信号等を通過し、次の防護信号なしに進入中の駅番線・単線区間を鎖錠
+    const leg = tr.legPaths?.[tr.currentStopIndex];
+    const idx = tr.currentLegStepIndex ?? 0;
+    if (leg && leg.length > 0 && !Number.isFinite(nextSigAheadDist)) {
+      let acc = Math.max(0, edge.lengthM - startProg);
+      for (let k = idx + 1; k < leg.length && acc < 800; k++) {
+        const ne = cache.edgeById.get(leg[k].edgeId);
+        if (!ne) break;
+        const sDir: "forward" | "backward" = leg[k].reversed ? "backward" : "forward";
+        const pk = cache.platformKeyByEdge.get(ne.id);
+        if (pk) lockedPlatforms.add(pk);
+        if (ne.tracks === 1 && !lockedSingleTrackDir.has(ne.id)) {
+          lockedSingleTrackDir.set(ne.id, sDir);
+        }
+        const xings = cache.crossingsByEdge.get(ne.id);
+        if (xings) {
+          for (const x of xings) lockedCrossings.add(x.crossingKey);
+        }
+        // この下流エッジに同一方向信号があれば、そこから先は次の信号が防護する
+        const nSigs = cache.signalsByEdge.get(ne.id);
+        if (nSigs && nSigs.some((s) => s.direction === sDir)) break;
+        acc += ne.lengthM;
+      }
+    }
+  }
 
   for (const sig of signals) {
     const info = cache.forwardInfoBySignal.get(sig.id);
@@ -628,26 +900,24 @@ export function computeSignalAspects(
       continue;
     }
 
-    // 信号直下の共有区間が占有されていれば無条件に停止（R）
-    if (spansOccupied(info.sharedSpans)) {
+    if (spansOccupied(info.sharedSpans, info.sharedLocks)) {
       result[sig.id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
       fixedSignals.add(sig.id);
       continue;
     }
 
     if (info.directNextSignalId) {
-      clearBranchChoice.set(sig.id, [
+      candidateChoicesBySignal.set(sig.id, [
         {
           nextSignalId: info.directNextSignalId,
           reachesDeadEnd: false,
           totalLenM: info.sharedLenM,
+          locks: info.sharedLocks,
         },
       ]);
-      result[sig.id] = { aspect: "G", speedLimitKmh: info.edge.maxSpeedKmh, clearBlocks: 4 };
       continue;
     }
 
-    // 分岐先がある場合: 接近列車の意図進路を優先し、なければ空き進路のうち最良を採用
     const approachEdges = approachingRouteEdgesBySignal.get(sig.id);
     let candidateBranches = info.branches;
     if (approachEdges && candidateBranches.length > 1) {
@@ -660,27 +930,83 @@ export function computeSignalAspects(
       if (matched.length > 0) candidateBranches = matched;
     }
 
-    const openBranches = candidateBranches.filter((b) => !spansOccupied(b.spans));
+    const openBranches = candidateBranches.filter((b) => !spansOccupied(b.spans, b.locks));
     if (candidateBranches.length > 0 && openBranches.length === 0) {
       result[sig.id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
       fixedSignals.add(sig.id);
       continue;
     }
 
-    clearBranchChoice.set(
+    candidateChoicesBySignal.set(
       sig.id,
       openBranches.length > 0
         ? openBranches.map((b) => ({
             nextSignalId: b.nextSignalId,
             reachesDeadEnd: b.reachesDeadEnd,
             totalLenM: b.totalLenM,
+            locks: b.locks,
           }))
-        : [{ nextSignalId: null, reachesDeadEnd: true, totalLenM: info.sharedLenM }],
+        : [{ nextSignalId: null, reachesDeadEnd: true, totalLenM: info.sharedLenM, locks: info.sharedLocks }],
     );
-    result[sig.id] = { aspect: "G", speedLimitKmh: info.edge.maxSpeedKmh, clearBlocks: 4 };
   }
 
-  // 第2パス: 不動点反復で下流現示から上流へ最大6パス連鎖（R -> YY/Y -> YG -> G）
+  // 第2段階: 接近優先度順の相互排他連動鎖錠（単線対向・同一番線・平面交差・合流）
+  const hasLockConflict = (locks: RouteLocks): boolean => {
+    for (const [eid, dir] of locks.singleTrackDirs.entries()) {
+      const existingDir = lockedSingleTrackDir.get(eid);
+      if (existingDir !== undefined && existingDir !== dir) return true;
+    }
+    for (const pk of locks.platformKeys) {
+      if (lockedPlatforms.has(pk)) return true;
+    }
+    for (const ck of locks.crossingKeys) {
+      if (lockedCrossings.has(ck)) return true;
+    }
+    for (const eid of locks.convergingEntryEdges) {
+      if (lockedConverging.has(eid)) return true;
+    }
+    return false;
+  };
+
+  // 優先度: (1) 接近列車あり > なし, (2) 接近距離が短い, (3) 列車種別ランク高, (4) 本線優先, (5) 信号ID昇順
+  const pendingSigs = [...candidateChoicesBySignal.keys()].sort((aId, bId) => {
+    const pA = approachPriorityBySignal.get(aId);
+    const pB = approachPriorityBySignal.get(bId);
+    if (Boolean(pA) !== Boolean(pB)) return pA ? -1 : 1;
+    if (pA && pB) {
+      if (Math.abs(pA.distM - pB.distM) > 10) return pA.distM - pB.distM;
+      if (pA.classRank !== pB.classRank) return pB.classRank - pA.classRank;
+    }
+    const eA = cache.forwardInfoBySignal.get(aId)?.edge;
+    const eB = cache.forwardInfoBySignal.get(bId)?.edge;
+    const mA = eA?.edgeRole === "mainline" ? 1 : 0;
+    const mB = eB?.edgeRole === "mainline" ? 1 : 0;
+    if (mA !== mB) return mB - mA;
+    return aId.localeCompare(bId);
+  });
+
+  const clearBranchChoice = new Map<string, OpenChoice[]>();
+  for (const sigId of pendingSigs) {
+    const info = cache.forwardInfoBySignal.get(sigId);
+    const choices = candidateChoicesBySignal.get(sigId);
+    if (!info || !choices) continue;
+
+    // 競合しない進路のみ許可
+    const nonConflicting = choices.filter((ch) => !hasLockConflict(ch.locks));
+    if (nonConflicting.length === 0) {
+      // 相互排他鎖錠により強制停止（R）
+      result[sigId] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
+      fixedSignals.add(sigId);
+      continue;
+    }
+
+    // 選択した進路（単一または先頭候補）のリソースを鎖錠
+    clearBranchChoice.set(sigId, nonConflicting);
+    acquireLocks(nonConflicting[0].locks);
+    result[sigId] = { aspect: "G", speedLimitKmh: info.edge.maxSpeedKmh, clearBlocks: 4 };
+  }
+
+  // 第3段階: 不動点反復で下流現示（鎖錠 R 含む）から上流へ最大6パス連鎖（R -> YY/Y -> YG -> G）
   for (let iter = 0; iter < 6; iter++) {
     let changed = false;
     for (const sig of signals) {
@@ -984,6 +1310,8 @@ export interface AuthorityEvaluation {
   activeSignalAspect?: SignalAspectCode;
   /** 前方の停止現示（R）信号までの厳密距離 [m]（SPAD 冒進防止ハードクランプ用） */
   redSignalDistM?: number;
+  /** 無信号の平面交差支障手前の停止距離 [m] */
+  crossingStopDistM?: number;
   nextSignalId?: string;
 }
 
@@ -1083,7 +1411,65 @@ export function evaluateControlAuthority(
   );
   let activeSignalAspect: SignalAspectCode | undefined;
   let redSignalDistM: number | undefined;
+  let crossingStopDistM: number | undefined;
   let nextSignalId: string | undefined;
+
+  // 無信号交差箇所の防護: 現在〜前方 1,500m 経路上の交差点に他列車がいれば手前で停止
+  if (graph) {
+    const cache = getSignalTopologyCache(graph);
+    const xScanSteps: Array<{ edge: TrackEdge; reversed: boolean; startProgM: number; offsetM: number }> = [
+      {
+        edge,
+        reversed: train.edgeReversed,
+        startProgM: movingForwardOnEdge ? train.distanceOnEdgeM : edge.lengthM - train.distanceOnEdgeM,
+        offsetM: 0,
+      },
+    ];
+    let xAccum = movingForwardOnEdge
+      ? Math.max(0, edge.lengthM - train.distanceOnEdgeM)
+      : train.distanceOnEdgeM;
+    if (upcomingLegSteps) {
+      for (const st of upcomingLegSteps) {
+        if (xAccum > 1500) break;
+        const ne = cache.edgeById.get(st.edgeId);
+        if (!ne) break;
+        xScanSteps.push({ edge: ne, reversed: st.reversed, startProgM: 0, offsetM: xAccum });
+        xAccum += ne.lengthM;
+      }
+    }
+    for (const sc of xScanSteps) {
+      const xings = cache.crossingsByEdge.get(sc.edge.id);
+      if (!xings || xings.length === 0) continue;
+      for (const x of xings) {
+        const xProg = sc.reversed ? sc.edge.lengthM - x.distOnSelfM : x.distOnSelfM;
+        if (sc.offsetM === 0 && xProg <= sc.startProgM + 2) continue;
+        const distToCross = sc.offsetM + (xProg - sc.startProgM);
+        if (distToCross > 1500) continue;
+        const otherEdge = cache.edgeById.get(x.otherEdgeId);
+        if (!otherEdge) continue;
+        for (const other of allTrains) {
+          if (other.trainId === train.trainId) continue;
+          if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+          if (other.edgeId !== otherEdge.id) continue;
+          const oLen = computeTrainLengthM(other.cars);
+          const oHeadP = other.edgeReversed ? otherEdge.lengthM - other.distanceOnEdgeM : other.distanceOnEdgeM;
+          const oMin = other.edgeReversed ? otherEdge.lengthM - oHeadP : Math.max(0, oHeadP - oLen);
+          const oMax = other.edgeReversed ? Math.min(otherEdge.lengthM, otherEdge.lengthM - oHeadP + oLen) : oHeadP;
+          if (spanOverlaps(oMin - 45, oMax + 45, x.distOnOtherM - 45, x.distOnOtherM + 45)) {
+            const stopD = Math.max(0, distToCross - 28);
+            if (crossingStopDistM === undefined || stopD < crossingStopDistM) {
+              crossingStopDistM = stopD;
+            }
+            const xCap = stopD <= 10 ? 0 : computeSafeTargetSpeedKmh(stopD, SERVICE_DECEL_MPS2);
+            if (xCap < signalLimitKmh) {
+              signalLimitKmh = xCap;
+              activeSignalAspect = "R";
+            }
+          }
+        }
+      }
+    }
+  }
 
   // 配置済み信号機がある路線では、通過済み信号ラッチ＋前方1,500mの経路信号を厳密適用
   if (graph?.signals && graph.signals.length > 0 && signalAspects) {
@@ -1208,6 +1594,7 @@ export function evaluateControlAuthority(
     blockedByIncident,
     activeSignalAspect,
     redSignalDistM,
+    crossingStopDistM,
     nextSignalId,
   };
 }

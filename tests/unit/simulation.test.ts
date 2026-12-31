@@ -345,4 +345,91 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(tr.position.x).toBeLessThan(2240);
     expect(tr.position.x - trainLen).toBeGreaterThan(1760);
   });
+
+  it("単線対向列車・平面交差列車のいずれも同時進入せず安全に通過完了する", () => {
+    // 1) 単線同一番線への対向同時発車: 同時に番線へ入らないこと
+    const sGraph: TrackGraph = {
+      nodes: [
+        { id: "w0", name: "西", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "pw", name: "駅西", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1, stationGroupId: "st", platformNumber: 1 },
+        { id: "pc", name: "駅", kind: "station", position: { x: 1240, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.24, stationGroupId: "st", platformNumber: 1 },
+        { id: "pe", name: "駅東", kind: "junction", position: { x: 1480, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1.48, stationGroupId: "st", platformNumber: 1 },
+        { id: "e0", name: "東", kind: "station", position: { x: 2480, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2.48 },
+      ],
+      edges: [
+        { id: "ew", fromNodeId: "w0", toNodeId: "pw", p0: { x: 0, y: 0 }, p1: { x: 300, y: 0 }, p2: { x: 700, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "epw1", fromNodeId: "pw", toNodeId: "pc", p0: { x: 1000, y: 0 }, p1: { x: 1080, y: 0 }, p2: { x: 1160, y: 0 }, p3: { x: 1240, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 240, blockCount: 1, edgeRole: "platform", stationGroupId: "st", platformNumber: 1 },
+        { id: "epe1", fromNodeId: "pc", toNodeId: "pe", p0: { x: 1240, y: 0 }, p1: { x: 1320, y: 0 }, p2: { x: 1400, y: 0 }, p3: { x: 1480, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 240, blockCount: 1, edgeRole: "platform", stationGroupId: "st", platformNumber: 1 },
+        { id: "ee", fromNodeId: "pe", toNodeId: "e0", p0: { x: 1480, y: 0 }, p1: { x: 1800, y: 0 }, p2: { x: 2150, y: 0 }, p3: { x: 2480, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "hw", name: "西場", edgeId: "ew", t: 0.65, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "he", name: "東場", edgeId: "ee", t: 0.35, direction: "backward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const sTt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        { id: "tw", number: "101M", name: "西発", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, stops: [{ nodeId: "w0", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 }, { nodeId: "pc", arrivalSec: 120, departureSec: 600, pass: false, platform: 1 }] },
+        { id: "te", number: "102M", name: "東発", trainClass: "local", direction: "inbound", cars: 2, capacity: 200, stops: [{ nodeId: "e0", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 }, { nodeId: "pc", arrivalSec: 120, departureSec: 600, pass: false, platform: 1 }] },
+      ],
+    };
+    let s1 = createInitialSimulationState(demand, sGraph, sTt, 1);
+    let bothInPlatform = false;
+    for (let i = 0; i < 40; i++) {
+      s1 = stepSimulation(s1, sGraph, 3);
+      const asp = s1.signalAspects ?? {};
+      expect(asp.hw?.aspect !== "R" && asp.he?.aspect !== "R").toBe(false);
+      const tw = s1.trains.find((t) => t.trainId === "tw")!;
+      const te = s1.trains.find((t) => t.trainId === "te")!;
+      const inPlat = (eId: string | null) => eId === "epw1" || eId === "epe1";
+      if (inPlat(tw.edgeId) && inPlat(te.edgeId)) bothInPlatform = true;
+    }
+    expect(bothInPlatform).toBe(false);
+
+    // 2) 平面交差（東西線 × 南北線）: 衝突せず片方が待機後に両方完走できること
+    const xGraph: TrackGraph = {
+      nodes: [
+        { id: "w", name: "西", kind: "station", position: { x: 0, y: 1000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "e", name: "東", kind: "station", position: { x: 2000, y: 1000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+        { id: "n", name: "北", kind: "station", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "s", name: "南", kind: "station", position: { x: 1000, y: 2000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e-ew", fromNodeId: "w", toNodeId: "e", p0: { x: 0, y: 1000 }, p1: { x: 700, y: 1000 }, p2: { x: 1300, y: 1000 }, p3: { x: 2000, y: 1000 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 2000, blockCount: 2 },
+        { id: "e-ns", fromNodeId: "n", toNodeId: "s", p0: { x: 1000, y: 0 }, p1: { x: 1000, y: 700 }, p2: { x: 1000, y: 1300 }, p3: { x: 1000, y: 2000 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 2000, blockCount: 2 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "sig-ew", name: "東西", edgeId: "e-ew", t: 0.35, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "sig-ns", name: "南北", edgeId: "e-ns", t: 0.35, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const xTt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        { id: "tew", number: "1M", name: "東西", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, stops: [{ nodeId: "w", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 }, { nodeId: "e", arrivalSec: 120, departureSec: 200, pass: false, platform: 1 }] },
+        { id: "tns", number: "3M", name: "南北", trainClass: "local", direction: "outbound", cars: 2, capacity: 200, stops: [{ nodeId: "n", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 }, { nodeId: "s", arrivalSec: 120, departureSec: 200, pass: false, platform: 1 }] },
+      ],
+    };
+    let sx = createInitialSimulationState(demand, xGraph, xTt, 1);
+    let collided = false;
+    for (let i = 0; i < 100; i++) {
+      sx = stepSimulation(sx, xGraph, 3);
+      const asp = sx.signalAspects ?? {};
+      expect(asp["sig-ew"]?.aspect !== "R" && asp["sig-ns"]?.aspect !== "R").toBe(false);
+      const a = sx.trains.find((t) => t.trainId === "tew")!;
+      const b = sx.trains.find((t) => t.trainId === "tns")!;
+      if (a.edgeId === "e-ew" && b.edgeId === "e-ns") {
+        if (Math.abs(a.distanceOnEdgeM - 1000) < 40 && Math.abs(b.distanceOnEdgeM - 1000) < 40) {
+          collided = true;
+        }
+      }
+    }
+    expect(collided).toBe(false);
+    expect(sx.trains.every((t) => t.status === "returned")).toBe(true);
+  });
 });

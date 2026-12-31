@@ -690,13 +690,65 @@ export function segmentIntersection2D(
   return null;
 }
 
+export interface CrossingWithParams {
+  point: Point2D;
+  tA: number;
+  tB: number;
+}
+
+function segmentIntersectionParams2D(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  d: Point2D,
+): { point: Point2D; t: number; u: number } | null {
+  const r = { x: b.x - a.x, y: b.y - a.y };
+  const s = { x: d.x - c.x, y: d.y - c.y };
+  const denom = r.x * s.y - r.y * s.x;
+  if (Math.abs(denom) < 1e-6) return null;
+  const qp = { x: c.x - a.x, y: c.y - a.y };
+  const t = (qp.x * s.y - qp.y * s.x) / denom;
+  const u = (qp.x * r.y - qp.y * r.x) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+    return { point: { x: a.x + r.x * t, y: a.y + r.y * t }, t, u };
+  }
+  return null;
+}
+
+function edgeSimpleBounds(e: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">) {
+  return {
+    minX: Math.min(e.p0.x, e.p1.x, e.p2.x, e.p3.x),
+    minY: Math.min(e.p0.y, e.p1.y, e.p2.y, e.p3.y),
+    maxX: Math.max(e.p0.x, e.p1.x, e.p2.x, e.p3.x),
+    maxY: Math.max(e.p0.y, e.p1.y, e.p2.y, e.p3.y),
+  };
+}
+
 /**
- * 2つの3次ベジェエッジが途中で交差する点（両渡りシーサスクロッシング等）を返す。
+ * 2つの非隣接3次ベジェエッジが平面交差する座標とそれぞれのパラメータ tA, tB を返す。
+ * 端点を共有するエッジ（分岐・合流）および AABB 非交差ペアは即座に null を返す。
  */
-export function findCrossingPoint(
-  edgeA: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
-  edgeB: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
-): Point2D | null {
+export function findCrossingWithParams(
+  edgeA: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3"> & { fromNodeId?: string; toNodeId?: string },
+  edgeB: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3"> & { fromNodeId?: string; toNodeId?: string },
+): CrossingWithParams | null {
+  if (
+    edgeA.fromNodeId &&
+    edgeB.fromNodeId &&
+    (edgeA.fromNodeId === edgeB.fromNodeId ||
+      edgeA.fromNodeId === edgeB.toNodeId ||
+      edgeA.toNodeId === edgeB.fromNodeId ||
+      edgeA.toNodeId === edgeB.toNodeId)
+  ) {
+    return null;
+  }
+
+  const bA = edgeSimpleBounds(edgeA);
+  const bB = edgeSimpleBounds(edgeB);
+  if (bA.maxX < bB.minX || bB.maxX < bA.minX || bA.maxY < bB.minY || bB.maxY < bA.minY) {
+    return null;
+  }
+
   const steps = 12;
   const ptsA: Point2D[] = [];
   const ptsB: Point2D[] = [];
@@ -707,11 +759,27 @@ export function findCrossingPoint(
   }
   for (let i = 0; i < steps; i++) {
     for (let j = 0; j < steps; j++) {
-      const hit = segmentIntersection2D(ptsA[i], ptsA[i + 1], ptsB[j], ptsB[j + 1]);
-      if (hit) return hit;
+      const hit = segmentIntersectionParams2D(ptsA[i], ptsA[i + 1], ptsB[j], ptsB[j + 1]);
+      if (hit) {
+        const tA = (i + hit.t) / steps;
+        const tB = (j + hit.u) / steps;
+        if (tA > 0.02 && tA < 0.98 && tB > 0.02 && tB < 0.98) {
+          return { point: hit.point, tA, tB };
+        }
+      }
     }
   }
   return null;
+}
+
+/**
+ * 2つの3次ベジェエッジが途中で交差する点（両渡りシーサスクロッシング等）を返す。
+ */
+export function findCrossingPoint(
+  edgeA: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
+  edgeB: Pick<TrackEdge, "p0" | "p1" | "p2" | "p3">,
+): Point2D | null {
+  return findCrossingWithParams(edgeA, edgeB)?.point ?? null;
 }
 
 /**

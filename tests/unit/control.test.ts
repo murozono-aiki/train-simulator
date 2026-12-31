@@ -186,4 +186,123 @@ describe("列車制御・速度制限モデル", () => {
     expect(aspects.s2.aspect).toBe("Y"); // YY の手前は注意(Y)
     expect(aspects.s1.aspect).toBe("YG"); // Y の手前は減速(YG)、しかも手前 380m の自列車で自己赤化しない！
   });
+
+  it("単線対向・同一番線対向・異番線同時進入・平面交差（ダイヤモンド）が正しく相互排他鎖錠される", () => {
+    const mkTrain = (id: string, edgeId: string, reversed: boolean, distM: number, lenM = 1000) => ({
+      trainId: id,
+      number: id,
+      trainClass: "local" as const,
+      direction: reversed ? ("inbound" as const) : ("outbound" as const),
+      cars: 2,
+      status: "running" as const,
+      edgeId,
+      edgeReversed: reversed,
+      edgeT: distM / lenM,
+      distanceOnEdgeM: distM,
+      km: 0,
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      delaySec: 0,
+      currentStopIndex: 0,
+      dwellRemainingSec: 0,
+      pacingActive: false,
+      heldByUser: false,
+      faulted: false,
+      cancelled: false,
+      effectiveStops: [],
+      actualTrail: [],
+      signalLimitKmh: 0,
+      limitReason: "",
+      position: { x: distM, y: 0 },
+      headingRad: 0,
+      passengers: 0,
+    });
+
+    // 1) 単線エッジ上の双方向信号: アイドル時も同時進行不可、接近側を優先開通
+    const singleGraph: TrackGraph = {
+      nodes: [
+        { id: "a", name: "甲", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "b", name: "乙", kind: "station", position: { x: 2000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        {
+          id: "e-single",
+          fromNodeId: "a",
+          toNodeId: "b",
+          p0: { x: 0, y: 0 },
+          p1: { x: 700, y: 0 },
+          p2: { x: 1300, y: 0 },
+          p3: { x: 2000, y: 0 },
+          tracks: 1,
+          gradePermille: 0,
+          controlSystem: "ATS",
+          maxSpeedKmh: 100,
+          minCurveRadiusM: 999999,
+          lengthM: 2000,
+          blockCount: 2,
+        },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "s-fwd", name: "下り", edgeId: "e-single", t: 0.5, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "s-bwd", name: "上り", edgeId: "e-single", t: 0.5, direction: "backward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const idleSingle = computeSignalAspects(singleGraph, [], []);
+    expect(idleSingle["s-fwd"].aspect !== "R" && idleSingle["s-bwd"].aspect !== "R").toBe(false);
+
+    // 逆方向（backward）のみ接近中は s-bwd を開通し s-fwd を R に鎖錠
+    const bwdApproach = computeSignalAspects(singleGraph, [mkTrain("tb", "e-single", true, 1400, 2000)], []);
+    expect(bwdApproach["s-bwd"].aspect).not.toBe("R");
+    expect(bwdApproach["s-fwd"].aspect).toBe("R");
+
+    // 2) 同一番線（epw1 + epe1）への東西対向進入は同時進行不可
+    const platGraph: TrackGraph = {
+      nodes: [
+        { id: "w0", name: "西", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "pw", name: "駅西", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1, stationGroupId: "st", platformNumber: 1 },
+        { id: "pc", name: "駅", kind: "station", position: { x: 1240, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.24, stationGroupId: "st", platformNumber: 1 },
+        { id: "pe", name: "駅東", kind: "junction", position: { x: 1480, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1.48, stationGroupId: "st", platformNumber: 1 },
+        { id: "e0", name: "東", kind: "station", position: { x: 2480, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2.48 },
+      ],
+      edges: [
+        { id: "ew", fromNodeId: "w0", toNodeId: "pw", p0: { x: 0, y: 0 }, p1: { x: 300, y: 0 }, p2: { x: 700, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "epw1", fromNodeId: "pw", toNodeId: "pc", p0: { x: 1000, y: 0 }, p1: { x: 1080, y: 0 }, p2: { x: 1160, y: 0 }, p3: { x: 1240, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 240, blockCount: 1, edgeRole: "platform", stationGroupId: "st", platformNumber: 1 },
+        { id: "epe1", fromNodeId: "pc", toNodeId: "pe", p0: { x: 1240, y: 0 }, p1: { x: 1320, y: 0 }, p2: { x: 1400, y: 0 }, p3: { x: 1480, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 240, blockCount: 1, edgeRole: "platform", stationGroupId: "st", platformNumber: 1 },
+        { id: "ee", fromNodeId: "pe", toNodeId: "e0", p0: { x: 1480, y: 0 }, p1: { x: 1800, y: 0 }, p2: { x: 2150, y: 0 }, p3: { x: 2480, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "home-w", name: "西場内", edgeId: "ew", t: 0.7, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "home-e", name: "東場内", edgeId: "ee", t: 0.3, direction: "backward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const platRes = computeSignalAspects(platGraph, [], []);
+    expect(platRes["home-w"].aspect !== "R" && platRes["home-e"].aspect !== "R").toBe(false);
+
+    // 3) 平面交差（東西線 × 南北線ダイヤモンドクロッシング）は同時進行不可
+    const xGraph: TrackGraph = {
+      nodes: [
+        { id: "w", name: "西", kind: "station", position: { x: 0, y: 1000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "e", name: "東", kind: "station", position: { x: 2000, y: 1000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+        { id: "n", name: "北", kind: "station", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "s", name: "南", kind: "station", position: { x: 1000, y: 2000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e-ew", fromNodeId: "w", toNodeId: "e", p0: { x: 0, y: 1000 }, p1: { x: 700, y: 1000 }, p2: { x: 1300, y: 1000 }, p3: { x: 2000, y: 1000 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 2000, blockCount: 2 },
+        { id: "e-ns", fromNodeId: "n", toNodeId: "s", p0: { x: 1000, y: 0 }, p1: { x: 1000, y: 700 }, p2: { x: 1000, y: 1300 }, p3: { x: 1000, y: 2000 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 2000, blockCount: 2 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "sig-ew", name: "東西", edgeId: "e-ew", t: 0.25, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "sig-ns", name: "南北", edgeId: "e-ns", t: 0.25, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const xIdle = computeSignalAspects(xGraph, [], []);
+    expect(xIdle["sig-ew"].aspect !== "R" && xIdle["sig-ns"].aspect !== "R").toBe(false);
+
+    // 東西線の交差点付近(1000m)に在線中は南北線信号が確実に R
+    const xOcc = computeSignalAspects(xGraph, [mkTrain("tew", "e-ew", false, 1020, 2000)], []);
+    expect(xOcc["sig-ns"].aspect).toBe("R");
+  });
 });

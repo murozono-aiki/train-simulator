@@ -4,7 +4,7 @@ import {
   curvatureColor,
   curveSpeedLimitKmh,
   evaluateEdgeCurvatureCorrection,
-  findCrossingPoint,
+  findCrossingWithParams,
   getCachedArcLengthTable,
   offsetCubicBezier,
   orientTangentTowardChord,
@@ -272,29 +272,120 @@ export class MapCanvasRenderer {
     this.cachedFieldSeed = field.seed * 10 + (this.opts.showDemand ? 1 : 0);
   }
 
-  private getSignalScreenPos(graph: TrackGraph, sig: TrackSignal): { x: number; y: number; angle: number; world: Point2D } | null {
+  private getSignalScreenPos(
+    graph: TrackGraph,
+    sig: TrackSignal,
+  ): { x: number; y: number; angle: number; world: Point2D; tangent: Point2D } | null {
     const edge = graph.edges.find((e) => e.id === sig.edgeId);
     if (!edge) return null;
     const c = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, sig.t);
     const dirSign = sig.direction === "forward" ? 1 : -1;
     const tx = c.tangent.x * dirSign;
     const ty = c.tangent.y * dirSign;
-    // 進行方向左脇にオフセット（日本式左側通行・視認性確保）
-    const nx = -ty;
-    const ny = tx;
-    const offsetM = Math.max(22, 11 / Math.max(0.03, this.zoom));
-    const world = { x: c.point.x + nx * offsetM, y: c.point.y + ny * offsetM };
+    // 隣接する複線・複々線でも所属線路が一目で分かるよう線路中心線上に直接重ねる
+    const world = { x: c.point.x, y: c.point.y };
     const sp = this.worldToScreen(world.x, world.y);
-    return { x: sp.x, y: sp.y, angle: Math.atan2(ty, tx), world };
+    return { x: sp.x, y: sp.y, angle: Math.atan2(ty, tx), world, tangent: { x: tx, y: ty } };
+  }
+
+  private groupSignalsForRendering(
+    graph: TrackGraph,
+  ): Array<
+    | { kind: "single"; sig: TrackSignal; pos: { x: number; y: number; angle: number; world: Point2D; tangent: Point2D } }
+    | {
+        kind: "bidirectional";
+        fwd: TrackSignal;
+        bwd: TrackSignal;
+        pos: { x: number; y: number; angle: number; world: Point2D; tangent: Point2D };
+      }
+  > {
+    const signals = graph.signals ?? [];
+    const byEdge = new Map<string, TrackSignal[]>();
+    for (const s of signals) {
+      const list = byEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else byEdge.set(s.edgeId, [s]);
+    }
+
+    const out: Array<
+      | { kind: "single"; sig: TrackSignal; pos: { x: number; y: number; angle: number; world: Point2D; tangent: Point2D } }
+      | {
+          kind: "bidirectional";
+          fwd: TrackSignal;
+          bwd: TrackSignal;
+          pos: { x: number; y: number; angle: number; world: Point2D; tangent: Point2D };
+        }
+    > = [];
+    const used = new Set<string>();
+
+    for (const [edgeId, list] of byEdge.entries()) {
+      const edge = graph.edges.find((e) => e.id === edgeId);
+      if (!edge) continue;
+      const fwds = list.filter((s) => s.direction === "forward");
+      const bwds = list.filter((s) => s.direction === "backward");
+
+      for (const f of fwds) {
+        if (used.has(f.id)) continue;
+        // 同一位置または近接（t差<=0.05 かつ実距離<=80m）の逆向き信号を双方向ペア化
+        let partner: TrackSignal | null = null;
+        let bestDt = Number.POSITIVE_INFINITY;
+        for (const b of bwds) {
+          if (used.has(b.id)) continue;
+          const dt = Math.abs(f.t - b.t);
+          if (dt <= 0.05 && dt * edge.lengthM <= 80 && dt < bestDt) {
+            bestDt = dt;
+            partner = b;
+          }
+        }
+        if (partner) {
+          used.add(f.id);
+          used.add(partner.id);
+          const midT = (f.t + partner.t) * 0.5;
+          const c = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, midT);
+          const sp = this.worldToScreen(c.point.x, c.point.y);
+          out.push({
+            kind: "bidirectional",
+            fwd: f,
+            bwd: partner,
+            pos: {
+              x: sp.x,
+              y: sp.y,
+              angle: Math.atan2(c.tangent.y, c.tangent.x),
+              world: { x: c.point.x, y: c.point.y },
+              tangent: { x: c.tangent.x, y: c.tangent.y },
+            },
+          });
+        } else {
+          used.add(f.id);
+          const pos = this.getSignalScreenPos(graph, f);
+          if (pos) out.push({ kind: "single", sig: f, pos });
+        }
+      }
+
+      for (const b of bwds) {
+        if (used.has(b.id)) continue;
+        used.add(b.id);
+        const pos = this.getSignalScreenPos(graph, b);
+        if (pos) out.push({ kind: "single", sig: b, pos });
+      }
+    }
+
+    return out;
   }
 
   private hitTestSignal(sx: number, sy: number): TrackSignal | null {
     if (!this.latestGraph?.signals) return null;
-    for (const sig of this.latestGraph.signals) {
-      const pos = this.getSignalScreenPos(this.latestGraph, sig);
-      if (pos && Math.hypot(sx - pos.x, sy - pos.y) <= 13) {
-        return sig;
+    const grouped = this.groupSignalsForRendering(this.latestGraph);
+    for (const item of grouped) {
+      if (Math.hypot(sx - item.pos.x, sy - item.pos.y) > 13) continue;
+      if (item.kind === "single") {
+        return item.sig;
       }
+      // 双方向信号: fwd 進行方向に対するクリック位置の内積で左右半円（fwd / bwd）を選択
+      const dx = sx - item.pos.x;
+      const dy = sy - item.pos.y;
+      const dot = dx * item.pos.tangent.x + dy * item.pos.tangent.y;
+      return dot <= 0 ? item.fwd : item.bwd;
     }
     return null;
   }
@@ -670,11 +761,10 @@ export class MapCanvasRenderer {
     this.cachedAllowedDirByEdge = allowed;
 
     const diamonds: Point2D[] = [];
-    const xoEdges = graph.edges.filter((e) => e.edgeRole === "crossover");
-    for (let i = 0; i < xoEdges.length; i++) {
-      for (let j = i + 1; j < xoEdges.length; j++) {
-        const hit = findCrossingPoint(xoEdges[i], xoEdges[j]);
-        if (hit) diamonds.push(hit);
+    for (let i = 0; i < graph.edges.length; i++) {
+      for (let j = i + 1; j < graph.edges.length; j++) {
+        const hit = findCrossingWithParams(graph.edges[i], graph.edges[j]);
+        if (hit) diamonds.push(hit.point);
       }
     }
     this.cachedDiamonds = diamonds;
@@ -1451,10 +1541,100 @@ export class MapCanvasRenderer {
     graph: TrackGraph,
     sim: SimulationState | null,
   ) {
-    const signals = graph.signals ?? [];
-    for (const sig of signals) {
-      const pos = this.getSignalScreenPos(graph, sig);
-      if (!pos) continue;
+    const items = this.groupSignalsForRendering(graph);
+    for (const item of items) {
+      const pos = item.pos;
+
+      if (item.kind === "bidirectional") {
+        const fwdInfo = sim?.signalAspects?.[item.fwd.id];
+        const bwdInfo = sim?.signalAspects?.[item.bwd.id];
+        const fwdCode = fwdInfo?.aspect ?? "G";
+        const bwdCode = bwdInfo?.aspect ?? "G";
+        const isSelected =
+          this.opts.selectedSignalId === item.fwd.id ||
+          this.opts.selectedSignalId === item.bwd.id;
+        const r = isSelected ? 9 : 7.2;
+
+        ctx.save();
+        ctx.translate(pos.x, pos.y);
+
+        // 進行方向へ回転（+x = forward 進行方向、-x = backward 進行方向）
+        ctx.save();
+        ctx.rotate(pos.angle);
+
+        // 白縁取りハロー（線路上でも視認性を確保）
+        ctx.strokeStyle = "rgba(255,255,255,0.92)";
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, r + 0.6, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 左半円（-x 側 / +π/2..3π/2）: forward 列車が向かってくる側 → fwd 現示色
+        ctx.fillStyle = signalAspectColor(fwdCode);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, r, Math.PI / 2, Math.PI * 1.5, false);
+        ctx.closePath();
+        ctx.fill();
+
+        // 右半円（+x 側 / -π/2..+π/2）: backward 列車が向かってくる側 → bwd 現示色
+        ctx.fillStyle = signalAspectColor(bwdCode);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2, false);
+        ctx.closePath();
+        ctx.fill();
+
+        // 中央仕切り線と外周枠
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(0, -r);
+        ctx.lineTo(0, r);
+        ctx.stroke();
+
+        ctx.strokeStyle = isSelected ? "#f59e0b" : "#111827";
+        ctx.lineWidth = isSelected ? 2 : 1.1;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 双方向の小さな三角矢印（両端）
+        ctx.fillStyle = "#111827";
+        ctx.beginPath();
+        ctx.moveTo(r + 5.5, 0);
+        ctx.lineTo(r + 0.5, -3);
+        ctx.lineTo(r + 0.5, 3);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-(r + 5.5), 0);
+        ctx.lineTo(-(r + 0.5), -3);
+        ctx.lineTo(-(r + 0.5), 3);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore();
+
+        if (isSelected || this.zoom >= 0.14) {
+          const txt = `${item.fwd.name}:${signalAspectShortLabel(fwdCode)} / ${item.bwd.name}:${signalAspectShortLabel(bwdCode)}`;
+          ctx.font = "bold 9px monospace";
+          const tw = ctx.measureText(txt).width;
+          ctx.fillStyle = "rgba(255,255,255,0.94)";
+          ctx.strokeStyle = isSelected ? "#26466d" : "#9ca3af";
+          ctx.lineWidth = 0.8;
+          ctx.fillRect(-tw / 2 - 3, -24, tw + 6, 13);
+          ctx.strokeRect(-tw / 2 - 3, -24, tw + 6, 13);
+          ctx.fillStyle = "#111827";
+          ctx.fillText(txt, -tw / 2, -14);
+        }
+
+        ctx.restore();
+        continue;
+      }
+
+      // 単方向信号（線路上・矢印側半円黒塗り）
+      const sig = item.sig;
       const aspectInfo = sim?.signalAspects?.[sig.id];
       const code = aspectInfo?.aspect ?? "G";
       const isSelected = this.opts.selectedSignalId === sig.id;
@@ -1467,6 +1647,13 @@ export class MapCanvasRenderer {
       // 進行方向へ回転（+x: 進行・矢印側、-x: 接近列車・現示側）
       ctx.save();
       ctx.rotate(pos.angle);
+
+      // 白縁取りハロー（線路上での視認性確保）
+      ctx.strokeStyle = "rgba(255,255,255,0.92)";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 0.6, 0, Math.PI * 2);
+      ctx.stroke();
 
       // 1) 矢印側半円（-π/2 .. +π/2）: 黒塗りで背面・進行先を明示
       ctx.fillStyle = "#111827";
@@ -1515,7 +1702,7 @@ export class MapCanvasRenderer {
         const txt = `${sig.name} ${signalAspectShortLabel(code)}${speedTxt}`;
         ctx.font = "bold 9.5px monospace";
         const tw = ctx.measureText(txt).width;
-        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.fillStyle = "rgba(255,255,255,0.94)";
         ctx.strokeStyle = isSelected ? "#26466d" : "#9ca3af";
         ctx.lineWidth = 0.8;
         ctx.fillRect(-tw / 2 - 3, -24, tw + 6, 13);

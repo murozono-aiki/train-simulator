@@ -940,7 +940,7 @@ class SujimiaApp {
         id: `sig-${Date.now().toString(36)}-${this.seqCounter++}`,
         name: `S${signals.length + added.length + 1}`,
         edgeId,
-        t: Number(Math.min(0.95, t + (dir === "both" ? 0.04 : 0)).toFixed(2)),
+        t: Number(t.toFixed(2)),
         direction: "backward",
         aspectConfig: createSignalAspectConfig(preset),
         kind: "block",
@@ -2207,6 +2207,22 @@ class SujimiaApp {
                  <div class="btn-row">
                    <button type="button" id="btn-apply-signal" class="primary">信号設定を反映</button>
                    <button type="button" id="btn-flip-signal">向き反転</button>
+                   ${(() => {
+                     const pairEdge = this.trackGraph.edges.find((e) => e.id === selectedSignal.edgeId);
+                     const partner = pairEdge
+                       ? signals.find(
+                           (s) =>
+                             s.id !== selectedSignal.id &&
+                             s.edgeId === selectedSignal.edgeId &&
+                             s.direction !== selectedSignal.direction &&
+                             Math.abs(s.t - selectedSignal.t) <= 0.05 &&
+                             Math.abs(s.t - selectedSignal.t) * pairEdge.lengthM <= 80,
+                         )
+                       : undefined;
+                     return partner
+                       ? `<button type="button" id="btn-switch-paired-signal" data-partner-id="${escapeHtml(partner.id)}">反対側(${escapeHtml(partner.name)})へ</button>`
+                       : "";
+                   })()}
                    <button type="button" id="btn-del-signal" class="danger">削除</button>
                  </div>`
               : `<div class="info-box">信号機が未配置です。上部の「信号設置」ツールで線路をクリックして配置できます。</div>`
@@ -2251,6 +2267,14 @@ class SujimiaApp {
       this.selectedSignalId = (e.target as HTMLSelectElement).value;
       this.renderCanvas();
       this.renderTrackEditorPane();
+    });
+    el.querySelector<HTMLButtonElement>("#btn-switch-paired-signal")?.addEventListener("click", (e) => {
+      const pid = (e.currentTarget as HTMLButtonElement).dataset.partnerId;
+      if (pid) {
+        this.selectedSignalId = pid;
+        this.renderCanvas();
+        this.renderTrackEditorPane();
+      }
     });
 
     el.querySelector("#btn-apply-edge")?.addEventListener("click", () => {

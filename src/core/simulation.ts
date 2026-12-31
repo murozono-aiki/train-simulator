@@ -509,8 +509,8 @@ export function stepSimulation(
       }
     }
 
-    // 毎サブステップ（1秒）で最新の信号現示を再計算し、2秒遅延による赤信号見落としを根絶
-    signalAspects = computeSignalAspects(graph, state.trains, state.incidents);
+    // 毎サブステップ（1秒）で最新の信号現示を再計算し、駅滞泊・連動鎖錠・交差鎖錠を反映
+    signalAspects = computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets);
 
     const emgActive = state.incidents.some((inc) => !inc.resolved && inc.type === "EMERGENCY_STOP");
 
@@ -711,7 +711,7 @@ export function stepSimulation(
 
       let moveLeftM = kmhToMps(train.speedKmh) * step;
 
-      // 絶対 SPAD 防止ハードクランプ: 赤信号（R）の手前 6m を絶対に越えない
+      // 絶対 SPAD・交差衝突防止ハードクランプ: 赤信号（R）手前 6m / 交差支障手前を絶対に越えない
       if (authority.redSignalDistM !== undefined) {
         const maxSafeMove = Math.max(0, authority.redSignalDistM - 6);
         if (moveLeftM >= maxSafeMove) {
@@ -719,6 +719,16 @@ export function stepSimulation(
           train.speedKmh = 0;
           train.targetSpeedKmh = 0;
           train.limitReason = "停止現示(R) 機外停止";
+          train.activeSignalAspect = "R";
+        }
+      }
+      if (authority.crossingStopDistM !== undefined) {
+        const maxXMove = Math.max(0, authority.crossingStopDistM - 4);
+        if (moveLeftM >= maxXMove) {
+          moveLeftM = maxXMove;
+          train.speedKmh = 0;
+          train.targetSpeedKmh = 0;
+          train.limitReason = "平面交差 支障停止";
           train.activeSignalAspect = "R";
         }
       }
@@ -1228,7 +1238,7 @@ export function applyDispatchAction(
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
   state.parkedTrainsets = computeParkedTrainsets(graph, state.trains);
   state.depots = computeDepotsState(graph, state.parkedTrainsets);
-  state.signalAspects = computeSignalAspects(graph, state.trains, state.incidents);
+  state.signalAspects = computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets);
   state.kpi = computeFastKpis(state);
 
   if (state.incidents.length > 0 && !state.phase2Complete) {

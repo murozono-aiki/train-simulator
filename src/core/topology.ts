@@ -1,5 +1,6 @@
 import {
   curvatureAt,
+  findCrossingWithParams,
   offsetCubicBezier,
   orientTangentTowardChord,
   refreshEdgeGeometry,
@@ -1776,6 +1777,58 @@ export function detectNetworkConflicts(
           edgeIds: [edge.id],
           trainIds: [a.trainId, b.trainId],
         });
+      }
+    }
+  }
+
+  // 4b) 平面交差（両渡り・ダイヤモンドクロッシング）での同時刻帯通過チェック
+  const edgeByIdMap = new Map(graph.edges.map((e) => [e.id, e]));
+  const crossingPairs: Array<{ edgeA: string; edgeB: string; tA: number; tB: number }> = [];
+  for (let i = 0; i < graph.edges.length; i++) {
+    for (let j = i + 1; j < graph.edges.length; j++) {
+      const hit = findCrossingWithParams(graph.edges[i], graph.edges[j]);
+      if (hit) {
+        crossingPairs.push({
+          edgeA: graph.edges[i].id,
+          edgeB: graph.edges[j].id,
+          tA: hit.tA,
+          tB: hit.tB,
+        });
+      }
+    }
+  }
+  if (crossingPairs.length > 0) {
+    const travByEdge = new Map<string, EdgeTraversal[]>();
+    for (const trv of edgeTraversals) {
+      const list = travByEdge.get(trv.edgeId);
+      if (list) list.push(trv);
+      else travByEdge.set(trv.edgeId, [trv]);
+    }
+    for (const cp of crossingPairs) {
+      const listA = travByEdge.get(cp.edgeA);
+      const listB = travByEdge.get(cp.edgeB);
+      if (!listA || !listB) continue;
+      const eA = edgeByIdMap.get(cp.edgeA)!;
+      const eB = edgeByIdMap.get(cp.edgeB)!;
+      for (const a of listA) {
+        const fracA = a.fromNodeId === eA.fromNodeId ? cp.tA : 1 - cp.tA;
+        const passTimeA = a.startSec + (a.endSec - a.startSec) * fracA;
+        for (const b of listB) {
+          if (a.trainId === b.trainId) continue;
+          const fracB = b.fromNodeId === eB.fromNodeId ? cp.tB : 1 - cp.tB;
+          const passTimeB = b.startSec + (b.endSec - b.startSec) * fracB;
+          if (Math.abs(passTimeA - passTimeB) <= 20) {
+            conflicts.push({
+              id: `cf-xing-${seq++}`,
+              severity: "fatal",
+              kind: "crossing_collision",
+              message: `平面交差（${cp.edgeA}×${cp.edgeB}）で列車 ${a.trainNumber}・${b.trainNumber} が同時刻に交差通過しています。`,
+              nodeIds: [],
+              edgeIds: [cp.edgeA, cp.edgeB],
+              trainIds: [a.trainId, b.trainId],
+            });
+          }
+        }
       }
     }
   }

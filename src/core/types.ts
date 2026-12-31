@@ -383,7 +383,8 @@ export interface NetworkConflict {
     | "route_ambiguous"
     | "depot_slot_overlap"
     | "trainset_warp"
-    | "fleet_balance_mismatch";
+    | "fleet_balance_mismatch"
+    | "crossing_collision";
   message: string;
   nodeIds: string[];
   edgeIds: string[];
