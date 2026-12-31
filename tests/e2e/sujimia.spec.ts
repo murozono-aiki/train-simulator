@@ -154,12 +154,28 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   test("時刻表・配線の入力状態保持・Undo復元・信号現示連動・到達経路図（接続診断）", async ({ page }) => {
     await page.goto("/");
 
-    // 1) 時刻表・運用で入力した内容が別タブへ移動してもリセットされないこと
+    // 1) 時刻表・運用で入力した内容が別タブへ移動してもリセットされないこと & 不要入力（両数・出庫/入庫車庫）がないこと
     await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await expect(page.locator("#ct-cars")).toHaveCount(0);
+    await expect(page.locator("#ct-odepot")).toHaveCount(0);
+    await expect(page.locator("#ct-rdepot")).toHaveCount(0);
     await page.locator("#ct-dep").fill("08:12:30");
     await page.locator("#inp-edit-tr-num").fill("999M");
+
+    // 左右パネルの高さがほぼ一致し、右下に無駄な空きができないこと
+    const leftBox = await page.locator("#panel-timetable .split-grid > .panel-section").first().boundingBox();
+    const rightBox = await page.locator("#panel-timetable .split-grid > .panel-section").nth(1).boundingBox();
+    expect(leftBox && rightBox).toBeTruthy();
+    expect(Math.abs((leftBox?.height ?? 0) - (rightBox?.height ?? 0))).toBeLessThan(8);
+
+    // 種別・停車駅設定サブタブが動作すること
+    await page.locator("#btn-subtab-classes").click();
+    await expect(page.locator('button[data-preset-class="rapid"]')).toBeVisible();
+    await expect(page.locator("[data-class-stop]").first()).toBeVisible();
+
     await page.locator("#btn-subtab-duties").click();
     await page.locator("#ts-new-duty").fill("77運用");
+    await expect(page.locator("#sel-duty-home")).toBeVisible();
 
     await page.getByRole("tab", { name: "配線・設備" }).click();
     // 信号プリセット変更でチェックボックスが自動連動すること

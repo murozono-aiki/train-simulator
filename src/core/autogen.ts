@@ -1,6 +1,6 @@
 import { curveSpeedLimitKmh, refreshEdgeGeometry, solveCubicConnection } from "./bezier";
 import { createSignalAspectConfig } from "./control";
-import { ensureTrainsets } from "./timetable";
+import { ensureClassPresets, ensureTrainsets } from "./timetable";
 import {
   buildDepotTopology,
   buildStationTopology,
@@ -655,6 +655,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         arrivalSec: t,
         departureSec: t + dwell,
         pass,
+        passTimeSpecified: pass ? false : undefined,
         platform: node.platformNumber ?? (params.direction === "outbound" ? 1 : 2),
         overtakeWait: !pass && node.hasPassingSiding && params.trainClass === "local",
         turnback: i === seq.length - 1,
@@ -973,5 +974,6 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
   return {
     ...baseTt,
     trainsets: ensureTrainsets(graph, baseTt),
+    classPresets: ensureClassPresets(graph, baseTt),
   };
 }

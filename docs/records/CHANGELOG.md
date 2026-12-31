@@ -8,6 +8,39 @@
 
 ---
 
+## [0.10.0] - 2026-12-31
+
+### 変更内容
+- **スジ追加フォームの簡素化 & 編成連動両数**:
+  - `#form-add-custom-train` から分かりにくかった「出庫車庫」「入庫車庫」「両数」入力を削除。出庫・入庫は始発/終着に車庫を選んで回送スジを追加する直観的な運用へ統一。
+  - `createCustomTrainSchedule` の `cars` を省略可能にし、未割当スジは `cars: 0, capacity: 0`（表示: `編成未割当`）で保持。車両編成を割り当てた際に両数・定員が自動決定されるよう `syncTrainsetAssignments` を徹底。
+- **種別・停車駅設定（`TrainClassPreset`）& 通過による時刻自動調整**:
+  - `Timetable.classPresets` を追加し、`時刻表・運用` に新サブタブ **`種別・停車駅設定`**（`#btn-subtab-classes`）を新設。種別（普通/快速/特急/回送）ごとに各駅の **停車/通過** と任意の **下り/上り到着番線**（自動または 1〜N 番線）を設定可能。
+  - スジ新規作成・次運用追加・`既存の種別列車へ反映` ボタン時に、停車/通過と到着番線を反映し、通過駅は停車時分 0 秒・加減速ロスなしの所要時間で時刻を自動調整（`recalculateTrainStopTimes`）。
+- **通過時刻のデフォルト未設定化（`passTimeSpecified`）**:
+  - `TrainStop.passTimeSpecified?: boolean` を追加。通過駅はデフォルトで着時刻欄に `レ`、発/通過時刻欄を空欄（`placeholder="通過(任意)"`）で表示し、内部では前後アンカー間を線形補間（`interpolateUnspecifiedPassTimes`）してスジ図・シミュレーションへ反映。
+  - 任意の通過時刻を入力した場合のみ `passTimeSpecified: true` で固定し、空欄に戻すと自動補間へ復帰。シミュレーションの定時調整ペーシングも時刻未設定の通過駅をスキップして次停車/時刻指定駅を目標とする。
+- **車庫留置線重複の修正 & 留置番線 UI**:
+  - `changeTrainStopPlatform` が車庫ノード（`depotGroupId` / `stablingSlot`）の番線変更にも対応するよう修正し、`originDepotNodeId` / `returnDepotNodeId` / 編成 `homeNodeId` も同期。
+  - `車両編成・割当` タブの編成作成（`#ts-new-home`）と編成編集（`#sel-duty-home`）に車庫別の留置番線（使用中/空き表示）ドロップダウンを追加し、`updateTrainsetSpec` で同車庫内の出庫・入庫スジ端ノードも自動追従。
+  - `autoResolveDepotSlotOverlaps` および 1 クリック **`留置番線の重複を自動解消`** ボタンを警告欄・編成タブ・配線タブに追加し、空き編成（担当列車 0 本）の留置番線重複も検出するよう強化。
+- **「時刻表・運用」の左右均等フルハイト UI 調整**:
+  - デスクトップで `.split-grid` を `align-items: stretch` のフルハイト flex 構造へ刷新し、ハードコードされた `max-height: 130px/165px` を廃止して `.panel-scroll-box` / `.panel-fixed-foot` による無駄な右下余白ゼロのレイアウトに改善。
+- `package.json`・`/api/health` を `0.10.0` へ同期し、単体テスト・E2E テストを追加。
+
+### 設計決定 (ADR)
+
+#### ADR-014: スジ・種別停車プリセット・通過時刻任意化・車庫留置番線同期の統一設計
+- **背景**: v0.9.0 の利用確認により、(1) スジ作成時の「出庫車庫」「入庫車庫」の意味が不明で両数も編成割当と二重管理になっていた、(2) 種別ごとの停車駅・任意到着番線を一元設定し通過時に時刻自動短縮・通過時刻デフォルト未設定にしたい、(3) 「時刻表・運用」の左右高さ不揃いで右下に空きが出る、(4) 車庫留置番線重複を解消する UI/ロジックが欠落していた、という課題が判明した。
+- **決定**:
+  - スジは純粋な「いつ・どこを走るか」に専念させ、両数は `TrainsetSpec` を単一ソースとする。
+  - `TrainClassPreset` と `recalculateTrainStopTimes` / `interpolateUnspecifiedPassTimes` を純粋コア関数として分離し、通過時刻未指定でもスジ図・定時調整ペーシングが破綻しない設計とする。
+  - 車庫留置番線は `stablingSlot` ノードを単一ソースとし、`changeTrainStopPlatform` / `updateTrainsetSpec` / `autoResolveDepotSlotOverlaps` のいずれから変更しても編成・出庫/入庫スジが一致するように同期する。
+- **影響・利点**:
+  - ダイヤ作成の入力負担が大幅に減り、現実の鉄道ダイヤ作成（種別停車・通過 `レ`・編成両数・車庫番線管理）に近い自然な操作性を実現。
+
+---
+
 ## [0.9.0] - 2026-12-31
 
 ### 変更内容

@@ -338,7 +338,7 @@ export function createInitialSimulationState(
         number: t.number,
         trainClass: t.trainClass,
         direction: t.direction,
-        cars: t.cars,
+        cars: t.cars > 0 ? t.cars : 4,
         trainsetId: t.trainsetId,
         dutyNumber: t.dutyNumber,
         isDeadhead: t.isDeadhead,
@@ -794,7 +794,25 @@ export function stepSimulation(
         if (le) remLegDistM += leg[k].stopAtProgressM ?? le.lengthM;
       }
 
-      const remSchedSec = nextStop.arrivalSec - state.timeSec;
+      // 通過時刻未設定の通過駅はスキップし、次の停車または時刻指定通過駅を定時調整目標とする
+      let paceStopIdx = Math.min(train.currentStopIndex + 1, stops.length - 1);
+      let paceDistM = remLegDistM;
+      while (
+        paceStopIdx < stops.length - 1 &&
+        stops[paceStopIdx].pass &&
+        !stops[paceStopIdx].passTimeSpecified
+      ) {
+        const nextLeg = train.legPaths?.[paceStopIdx];
+        if (nextLeg) {
+          for (const st of nextLeg) {
+            const le = edgeById.get(st.edgeId);
+            if (le) paceDistM += st.stopAtProgressM ?? le.lengthM;
+          }
+        }
+        paceStopIdx++;
+      }
+      const paceStop = stops[paceStopIdx];
+      const remSchedSec = paceStop.arrivalSec - state.timeSec;
       let targetSpeedKmh = eff.limitKmh;
       let limitReason = eff.reason;
       if (authority.activeSignalAspect && authority.signalLimitKmh <= eff.limitKmh + 1) {
@@ -817,8 +835,8 @@ export function stepSimulation(
         }
       }
 
-      if (!authority.blockedByIncident && remSchedSec > 8 && train.delaySec <= 15 && remLegDistM > 60) {
-        const reqMps = remLegDistM / Math.max(6, remSchedSec - 4);
+      if (!authority.blockedByIncident && remSchedSec > 8 && train.delaySec <= 15 && paceDistM > 60) {
+        const reqMps = paceDistM / Math.max(6, remSchedSec - 4);
         const pacingKmh = Math.max(28, Math.round(mpsToKmh(reqMps) * 1.12));
         if (pacingKmh < targetSpeedKmh) {
           targetSpeedKmh = pacingKmh;

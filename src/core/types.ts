@@ -194,10 +194,27 @@ export interface TrainStop {
   arrivalSec: number;
   departureSec: number;
   pass: boolean;
+  /** 通過駅で通過時刻を明示指定しているか（既定 false = 自動補間・時刻未設定） */
+  passTimeSpecified?: boolean;
   platform: number;
   overtakeWait?: boolean;
   turnback?: boolean;
   viaWaypoints?: RouteWaypoint[];
+}
+
+export interface TrainClassStationRule {
+  /** true = 停車, false = 通過（始発・終着駅は常に停車扱い） */
+  stop: boolean;
+  /** 下り（outbound）任意到着番線（1始まり、未指定時は自動最適） */
+  outboundPlatform?: number;
+  /** 上り（inbound）任意到着番線（1始まり、未指定時は自動最適） */
+  inboundPlatform?: number;
+}
+
+export interface TrainClassPreset {
+  trainClass: TrainClass;
+  /** stationGroupId -> 停車・到着番線設定 */
+  stationRules: Record<string, TrainClassStationRule>;
 }
 
 export interface TrainSchedule {
@@ -245,6 +262,8 @@ export interface Timetable {
   trains: TrainSchedule[];
   /** 独立管理する車両編成リスト（未定義時は後方互換のため trains から導出） */
   trainsets?: TrainsetSpec[];
+  /** 列車種別ごとの停車駅・任意到着番線プリセット */
+  classPresets?: Partial<Record<TrainClass, TrainClassPreset>>;
 }
 
 export type IncidentType =

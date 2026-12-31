@@ -2476,6 +2476,21 @@ export function detectNetworkConflicts(
     }
   }
 
+  // 空き独立編成（担当列車0本）の所属留置スロット重複も検出
+  if (timetable.trainsets) {
+    for (const ts of timetable.trainsets) {
+      if (ts.assignedTrainIds.length > 0 || !ts.homeNodeId) continue;
+      const hn = getNodeById(graph, ts.homeNodeId);
+      if (hn && hn.kind === "depot" && hn.stablingSlot !== undefined) {
+        const owners = startSlotOwners.get(hn.id) ?? [];
+        if (!owners.includes(ts.id)) {
+          owners.push(ts.id);
+          startSlotOwners.set(hn.id, owners);
+        }
+      }
+    }
+  }
+
   for (const [nodeId, owners] of startSlotOwners.entries()) {
     if (owners.length > 1) {
       const node = getNodeById(graph, nodeId);
@@ -2483,7 +2498,7 @@ export function detectNetworkConflicts(
         id: `cf-slot-${seq++}`,
         severity: "warning",
         kind: "depot_slot_overlap",
-        message: `車庫留置線「${node?.name ?? nodeId}（${node?.stablingSlot}番線）」に複数編成（${owners.join(", ")}）が重複配置されています。`,
+        message: `車庫留置線「${node?.name ?? nodeId}（${node?.stablingSlot}番線）」に複数編成（${owners.join(", ")}）が重複配置されています。「時刻表・運用」→「車両編成・割当」で留置番線を変更するか、重複自動解消を実行してください。`,
         nodeIds: [nodeId],
         edgeIds: [],
         trainIds: [],

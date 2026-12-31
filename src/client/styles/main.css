@@ -405,9 +405,23 @@ button.active {
 
 .pane-body {
   flex: 1;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: 8px;
   min-height: 0;
+}
+
+.tab-panel {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+#panel-timetable {
+  overflow: hidden;
 }
 
 /* スジ図・系統切替・運用サブタブ */
@@ -503,12 +517,50 @@ table.ledger-table tr.row-cancelled {
   font-size: 0.72rem;
 }
 
-/* 時刻表・配線2カラム分割 */
+/* 時刻表・配線2カラム分割（左右均等フルハイト） */
 .split-grid {
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
+  grid-template-columns: minmax(290px, 345px) minmax(0, 1fr);
   gap: 10px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.split-grid > .panel-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.panel-scroll-box {
+  flex: 1 1 auto;
+  min-height: 84px;
+  overflow: auto;
+}
+
+.panel-fixed-foot {
+  flex: 0 0 auto;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pass-mark {
+  display: inline-block;
+  font-weight: 700;
+  color: var(--ink-muted);
+  padding: 0 6px;
+}
+
+.class-preset-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
 }
 
 .edit-grid {
@@ -919,9 +971,24 @@ table.ledger-table tr.row-cancelled {
     min-height: 360px;
   }
 
+  .pane-body {
+    display: block;
+    overflow: auto;
+  }
+
+  #panel-timetable {
+    overflow: visible;
+  }
+
   .split-grid,
   .reach-layout {
     grid-template-columns: 1fr;
+    flex: none;
+  }
+
+  .panel-scroll-box {
+    flex: none;
+    max-height: 250px;
   }
 
   .desktop-rec-note {

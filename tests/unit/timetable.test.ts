@@ -4,19 +4,24 @@ import { generateProceduralDemandMap, sampleDemandField } from "../../src/core/d
 import {
   appendDutyTrip,
   assignTrainToTrainset,
+  autoResolveDepotSlotOverlaps,
+  changeTrainStopPlatform,
   createCustomTrainSchedule,
   createTrainset,
   deleteTrainset,
+  ensureClassPresets,
   ensureTrainsets,
   evaluateTimetableKpis,
   getTrainsetDuties,
   getUnassignedTrains,
   reorderTrainInDuty,
+  updateClassStationRule,
+  updateTrainsetSpec,
   updateTrainStopTimes,
 } from "../../src/core/timetable";
 import { extractDiagramLines, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
 import { tryParseTimeToSec } from "../../src/client/format";
-import { getStationDisplayGroups } from "../../src/core/topology";
+import { detectNetworkConflicts, getStationDisplayGroups } from "../../src/core/topology";
 
 describe("広域連続需要マップ・物理1線自動生成・経由地ダイヤ", () => {
   it("広域マップ(25.2x15.75km, 112x70)が異なるシードで異なる連続分布を生成する", () => {
@@ -201,5 +206,92 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     expect(tryParseTimeToSec("０７：１５")).toBe(7 * 3600 + 15 * 60);
     expect(tryParseTimeToSec("25:00")).toBeNull();
     expect(tryParseTimeToSec("abc")).toBeNull();
+  });
+
+  it("種別停車プリセット・通過時刻任意化・編成連動両数・車庫留置番線変更/自動解消が動作する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    let tt = autoGenerateTimetable(demand, graph);
+    const mainStations = getStationDisplayGroups(graph)
+      .filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"))
+      .sort((a, b) => a.km - b.km);
+    const west = mainStations[0];
+    const east = mainStations[mainStations.length - 1];
+    const mid = mainStations[1];
+
+    // 1) 種別停車設定: express で途中駅 mid を通過に設定 → 通過時は passTimeSpecified=false かつ普通より速達
+    tt = updateClassStationRule(graph, tt, "express", mid.id, { stop: false });
+    const presets = ensureClassPresets(graph, tt);
+    const localTrain = createCustomTrainSchedule(graph, {
+      number: "191M",
+      trainClass: "local",
+      startNodeId: west.representativeNodeId,
+      endNodeId: east.representativeNodeId,
+      departSec: 8 * 3600,
+      classPreset: presets.local,
+    })!;
+    const expressTrain = createCustomTrainSchedule(graph, {
+      number: "991M",
+      trainClass: "express",
+      startNodeId: west.representativeNodeId,
+      endNodeId: east.representativeNodeId,
+      departSec: 8 * 3600,
+      classPreset: presets.express,
+    })!;
+
+    // 両数は未割当スジなら 0（割当編成で決定）
+    expect(expressTrain.cars).toBe(0);
+    expect(expressTrain.capacity).toBe(0);
+
+    // 途中駅通過はデフォルトで passTimeSpecified=false、所要時間は普通より短い
+    const midPassStop = expressTrain.stops.find((s) => s.pass);
+    expect(midPassStop).toBeDefined();
+    expect(midPassStop!.passTimeSpecified).toBe(false);
+    const localDur = localTrain.stops[localTrain.stops.length - 1].arrivalSec - localTrain.stops[0].departureSec;
+    const expDur = expressTrain.stops[expressTrain.stops.length - 1].arrivalSec - expressTrain.stops[0].departureSec;
+    expect(expDur).toBeLessThan(localDur);
+
+    // 割当編成の両数がスジへ反映され、解除で 0 へ戻る
+    const ttWithExp = { ...tt, trains: [...tt.trains, expressTrain] };
+    const ts6 = createTrainset(graph, ttWithExp, { dutyNumber: "66運用", cars: 6, homeNodeId: west.representativeNodeId });
+    const assigned = assignTrainToTrainset(graph, ts6.timetable, expressTrain.id, ts6.created.id);
+    expect(assigned.trains.find((t) => t.id === expressTrain.id)?.cars).toBe(6);
+    expect(assigned.trains.find((t) => t.id === expressTrain.id)?.capacity).toBe(6 * 145);
+    const unassignedBack = assignTrainToTrainset(graph, assigned, expressTrain.id, null);
+    expect(unassignedBack.trains.find((t) => t.id === expressTrain.id)?.cars).toBe(0);
+
+    // 通過時刻の任意指定 → クリアで自動補間へ戻る
+    const passIdx = expressTrain.stops.findIndex((s) => s.pass);
+    const pinned = updateTrainStopTimes(
+      { ...tt, trains: [expressTrain] },
+      expressTrain.id,
+      passIdx,
+      { pass: true, passTimeSpecified: true, arrivalSec: 8 * 3600 + 300, departureSec: 8 * 3600 + 300 },
+    );
+    expect(pinned.trains[0].stops[passIdx].passTimeSpecified).toBe(true);
+    expect(pinned.trains[0].stops[passIdx].departureSec).toBe(8 * 3600 + 300);
+    const cleared = updateTrainStopTimes(pinned, expressTrain.id, passIdx, { pass: true, passTimeSpecified: false });
+    expect(cleared.trains[0].stops[passIdx].passTimeSpecified).toBe(false);
+
+    // 2) 車庫留置線の重複 → changeTrainStopPlatform & updateTrainsetSpec & autoResolveDepotSlotOverlaps で解消
+    const westSlots = graph.nodes
+      .filter((n) => n.depotGroupId === "depot-west" && n.kind === "depot")
+      .sort((a, b) => (a.stablingSlot ?? 0) - (b.stablingSlot ?? 0));
+    expect(westSlots.length).toBeGreaterThanOrEqual(4);
+
+    // F02 を F01 と同じ s1 に故意に重複配置
+    const dupTt = updateTrainsetSpec(graph, tt, "F02", { homeNodeId: westSlots[0].id });
+    expect(detectNetworkConflicts(graph, dupTt).some((c) => c.kind === "depot_slot_overlap")).toBe(true);
+
+    // 方法A: changeTrainStopPlatform で車庫始発番線を 4番線へ変更
+    const f02FirstId = dupTt.trainsets!.find((s) => s.id === "F02")!.assignedTrainIds[0];
+    const movedByPlat = changeTrainStopPlatform(graph, dupTt, f02FirstId, 0, 4);
+    expect(movedByPlat.trains.find((t) => t.id === f02FirstId)?.stops[0].nodeId).toBe(westSlots[3].id);
+    expect(detectNetworkConflicts(graph, movedByPlat).some((c) => c.kind === "depot_slot_overlap")).toBe(false);
+
+    // 方法B: autoResolveDepotSlotOverlaps で一括解消
+    const resolved = autoResolveDepotSlotOverlaps(graph, dupTt);
+    expect(resolved.movedCount).toBeGreaterThanOrEqual(1);
+    expect(detectNetworkConflicts(graph, resolved.timetable).some((c) => c.kind === "depot_slot_overlap")).toBe(false);
   });
 });
