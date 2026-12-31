@@ -2607,6 +2607,43 @@ interface EdgeTraversal {
   toNodeId: string;
 }
 
+const crossingPairsCache = new WeakMap<
+  TrackGraph,
+  Array<{ edgeA: string; edgeB: string; tA: number; tB: number }>
+>();
+
+function getCachedCrossingPairs(
+  graph: TrackGraph,
+): Array<{ edgeA: string; edgeB: string; tA: number; tB: number }> {
+  const hit = crossingPairsCache.get(graph);
+  if (hit) return hit;
+  const pairs: Array<{ edgeA: string; edgeB: string; tA: number; tB: number }> = [];
+  for (let i = 0; i < graph.edges.length; i++) {
+    for (let j = i + 1; j < graph.edges.length; j++) {
+      const x = findCrossingWithParams(graph.edges[i], graph.edges[j]);
+      if (x) {
+        pairs.push({
+          edgeA: graph.edges[i].id,
+          edgeB: graph.edges[j].id,
+          tA: x.tA,
+          tB: x.tB,
+        });
+      }
+    }
+  }
+  crossingPairsCache.set(graph, pairs);
+  return pairs;
+}
+
+const conflictPathCacheByGraph = new WeakMap<
+  TrackGraph,
+  Map<string, ReturnType<typeof computeRoutePathWithWaypoints>>
+>();
+const conflictAmbigCacheByGraph = new WeakMap<
+  TrackGraph,
+  Map<string, ReturnType<typeof detectRouteAmbiguity>>
+>();
+
 /**
  * ダイヤと線路網から競合・デッドロック・曲率半径逸脱・車庫容量超過・到達不能・複数経路を検出する。
  */
@@ -2617,6 +2654,21 @@ export function detectNetworkConflicts(
 ): NetworkConflict[] {
   const conflicts: NetworkConflict[] = [];
   let seq = 1;
+  const displayGroups = getStationDisplayGroups(graph);
+  const displayGroupById = new Map(displayGroups.map((g) => [g.id, g]));
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const edgeByIdMap = new Map(graph.edges.map((e) => [e.id, e]));
+
+  let legPathCache = conflictPathCacheByGraph.get(graph);
+  if (!legPathCache) {
+    legPathCache = new Map();
+    conflictPathCacheByGraph.set(graph, legPathCache);
+  }
+  let ambigCache = conflictAmbigCacheByGraph.get(graph);
+  if (!ambigCache) {
+    ambigCache = new Map();
+    conflictAmbigCacheByGraph.set(graph, ambigCache);
+  }
 
   // 1) 曲率半径逸脱警告
   for (const edge of graph.edges) {
@@ -2651,7 +2703,7 @@ export function detectNetworkConflicts(
       depotAssigned.set(gId, s);
     }
   }
-  const depotGroups = getStationDisplayGroups(graph).filter((g) => g.kind === "depot");
+  const depotGroups = displayGroups.filter((g) => g.kind === "depot");
   for (const depot of depotGroups) {
     const cap = depot.stablingCapacity ?? depot.trackCount ?? 4;
     const count = depotAssigned.get(depot.id)?.size ?? 0;
@@ -2696,7 +2748,18 @@ export function detectNetworkConflicts(
       if (i < train.stops.length - 1) {
         const nextStop = train.stops[i + 1];
         const wps = stop.viaWaypoints ?? (i === 0 ? train.waypoints : undefined);
-        const path = computeRoutePathWithWaypoints(graph, stop.nodeId, nextStop.nodeId, wps ?? []);
+        let path: ReturnType<typeof computeRoutePathWithWaypoints>;
+        if (!wps || wps.length === 0) {
+          const pk = `${stop.nodeId}>${nextStop.nodeId}`;
+          if (legPathCache.has(pk)) {
+            path = legPathCache.get(pk)!;
+          } else {
+            path = computeRoutePathWithWaypoints(graph, stop.nodeId, nextStop.nodeId, []);
+            legPathCache.set(pk, path);
+          }
+        } else {
+          path = computeRoutePathWithWaypoints(graph, stop.nodeId, nextStop.nodeId, wps);
+        }
         if (!path || (stop.nodeId !== nextStop.nodeId && path.length === 0)) {
           conflicts.push({
             id: `cf-unreach-${seq++}`,
@@ -2729,11 +2792,16 @@ export function detectNetworkConflicts(
       }
     }
 
-    // 複数経路（支線・環状線等）の曖昧チェック（先頭〜末尾の代表区間）
+    // 複数経路（支線・環状線等）の曖昧チェック（先頭〜末尾の代表区間・グラフ単位キャッシュ）
     if (train.stops.length >= 2 && (!train.waypoints || train.waypoints.length === 0)) {
       const s0 = train.stops[0];
       const sLast = train.stops[train.stops.length - 1];
-      const amb = detectRouteAmbiguity(graph, s0.nodeId, sLast.nodeId, train.waypoints ?? []);
+      const ak = `${s0.nodeId}>${sLast.nodeId}`;
+      let amb = ambigCache.get(ak);
+      if (!amb) {
+        amb = detectRouteAmbiguity(graph, s0.nodeId, sLast.nodeId, []);
+        ambigCache.set(ak, amb);
+      }
       if (amb.ambiguous) {
         conflicts.push({
           id: `cf-ambig-${seq++}`,
@@ -2749,13 +2817,23 @@ export function detectNetworkConflicts(
   }
 
   for (const [groupId, list] of stationOccupancies.entries()) {
-    const group = getStationDisplayGroups(graph).find((g) => g.id === groupId);
-    const nodeName = group?.name ?? getNodeById(graph, groupId)?.name ?? groupId;
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i];
-        const b = list[j];
-        if (a.platform === b.platform && a.start < b.end && b.start < a.end) {
+    const group = displayGroupById.get(groupId);
+    const nodeName = group?.name ?? nodeById.get(groupId)?.name ?? groupId;
+    // 番線ごとにバケット化し開始時刻順スイープラインで O(K log K) 判定
+    const byPlat = new Map<number, typeof list>();
+    for (const item of list) {
+      const pl = byPlat.get(item.platform);
+      if (pl) pl.push(item);
+      else byPlat.set(item.platform, [item]);
+    }
+    for (const pl of byPlat.values()) {
+      if (pl.length < 2) continue;
+      pl.sort((a, b) => a.start - b.start);
+      for (let i = 0; i < pl.length; i++) {
+        const a = pl[i];
+        for (let j = i + 1; j < pl.length; j++) {
+          const b = pl[j];
+          if (b.start >= a.end) break;
           conflicts.push({
             id: `cf-plat-${seq++}`,
             severity: "fatal",
@@ -2770,19 +2848,26 @@ export function detectNetworkConflicts(
     }
   }
 
-  // 4) 単線区間の逆方向同時進入（複線・複々線は衝突なし）
-  const singleEdges = new Set(graph.edges.filter((e) => e.tracks === 1).map((e) => e.id));
-  for (let i = 0; i < edgeTraversals.length; i++) {
-    for (let j = i + 1; j < edgeTraversals.length; j++) {
-      const a = edgeTraversals[i];
-      const b = edgeTraversals[j];
-      if (!singleEdges.has(a.edgeId) || a.edgeId !== b.edgeId) continue;
-      if (a.trainId === b.trainId) continue;
-      if (a.fromNodeId !== b.toNodeId) continue;
-      if (a.startSec < b.endSec && b.startSec < a.endSec) {
-        const edge = graph.edges.find((e) => e.id === a.edgeId)!;
-        const fromName = getNodeById(graph, edge.fromNodeId)?.name ?? edge.fromNodeId;
-        const toName = getNodeById(graph, edge.toNodeId)?.name ?? edge.toNodeId;
+  // 4) 単線区間の逆方向同時進入（エッジ別バケット＋スイープライン O(M log M)）
+  const travByEdge = new Map<string, EdgeTraversal[]>();
+  for (const trv of edgeTraversals) {
+    const list = travByEdge.get(trv.edgeId);
+    if (list) list.push(trv);
+    else travByEdge.set(trv.edgeId, [trv]);
+  }
+  for (const [edgeId, list] of travByEdge.entries()) {
+    const edge = edgeByIdMap.get(edgeId);
+    if (!edge || edge.tracks !== 1 || list.length < 2) continue;
+    list.sort((a, b) => a.startSec - b.startSec);
+    const fromName = nodeById.get(edge.fromNodeId)?.name ?? edge.fromNodeId;
+    const toName = nodeById.get(edge.toNodeId)?.name ?? edge.toNodeId;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        if (b.startSec >= a.endSec) break;
+        if (a.trainId === b.trainId) continue;
+        if (a.fromNodeId !== b.toNodeId) continue;
         conflicts.push({
           id: `cf-single-${seq++}`,
           severity: "fatal",
@@ -2796,53 +2881,44 @@ export function detectNetworkConflicts(
     }
   }
 
-  // 4b) 平面交差（両渡り・ダイヤモンドクロッシング）での同時刻帯通過チェック
-  const edgeByIdMap = new Map(graph.edges.map((e) => [e.id, e]));
-  const crossingPairs: Array<{ edgeA: string; edgeB: string; tA: number; tB: number }> = [];
-  for (let i = 0; i < graph.edges.length; i++) {
-    for (let j = i + 1; j < graph.edges.length; j++) {
-      const hit = findCrossingWithParams(graph.edges[i], graph.edges[j]);
-      if (hit) {
-        crossingPairs.push({
-          edgeA: graph.edges[i].id,
-          edgeB: graph.edges[j].id,
-          tA: hit.tA,
-          tB: hit.tB,
-        });
-      }
-    }
-  }
+  // 4b) 平面交差（両渡り・ダイヤモンドクロッシング）での同時刻帯通過チェック（交差キャッシュ＋2ポインタ O(N log N)）
+  const crossingPairs = getCachedCrossingPairs(graph);
   if (crossingPairs.length > 0) {
-    const travByEdge = new Map<string, EdgeTraversal[]>();
-    for (const trv of edgeTraversals) {
-      const list = travByEdge.get(trv.edgeId);
-      if (list) list.push(trv);
-      else travByEdge.set(trv.edgeId, [trv]);
-    }
     for (const cp of crossingPairs) {
       const listA = travByEdge.get(cp.edgeA);
       const listB = travByEdge.get(cp.edgeB);
       if (!listA || !listB) continue;
       const eA = edgeByIdMap.get(cp.edgeA)!;
       const eB = edgeByIdMap.get(cp.edgeB)!;
-      for (const a of listA) {
-        const fracA = a.fromNodeId === eA.fromNodeId ? cp.tA : 1 - cp.tA;
-        const passTimeA = a.startSec + (a.endSec - a.startSec) * fracA;
-        for (const b of listB) {
-          if (a.trainId === b.trainId) continue;
-          const fracB = b.fromNodeId === eB.fromNodeId ? cp.tB : 1 - cp.tB;
-          const passTimeB = b.startSec + (b.endSec - b.startSec) * fracB;
-          if (Math.abs(passTimeA - passTimeB) <= 20) {
-            conflicts.push({
-              id: `cf-xing-${seq++}`,
-              severity: "fatal",
-              kind: "crossing_collision",
-              message: `平面交差（${cp.edgeA}×${cp.edgeB}）で列車 ${a.trainNumber}・${b.trainNumber} が同時刻に交差通過しています。`,
-              nodeIds: [],
-              edgeIds: [cp.edgeA, cp.edgeB],
-              trainIds: [a.trainId, b.trainId],
-            });
-          }
+      const timesA = listA
+        .map((a) => ({
+          trv: a,
+          t: a.startSec + (a.endSec - a.startSec) * (a.fromNodeId === eA.fromNodeId ? cp.tA : 1 - cp.tA),
+        }))
+        .sort((x, y) => x.t - y.t);
+      const timesB = listB
+        .map((b) => ({
+          trv: b,
+          t: b.startSec + (b.endSec - b.startSec) * (b.fromNodeId === eB.fromNodeId ? cp.tB : 1 - cp.tB),
+        }))
+        .sort((x, y) => x.t - y.t);
+      let jStart = 0;
+      for (let i = 0; i < timesA.length; i++) {
+        const a = timesA[i];
+        while (jStart < timesB.length && timesB[jStart].t < a.t - 20) jStart++;
+        for (let j = jStart; j < timesB.length; j++) {
+          const b = timesB[j];
+          if (b.t > a.t + 20) break;
+          if (a.trv.trainId === b.trv.trainId) continue;
+          conflicts.push({
+            id: `cf-xing-${seq++}`,
+            severity: "fatal",
+            kind: "crossing_collision",
+            message: `平面交差（${cp.edgeA}×${cp.edgeB}）で列車 ${a.trv.trainNumber}・${b.trv.trainNumber} が同時刻に交差通過しています。`,
+            nodeIds: [],
+            edgeIds: [cp.edgeA, cp.edgeB],
+            trainIds: [a.trv.trainId, b.trv.trainId],
+          });
         }
       }
     }

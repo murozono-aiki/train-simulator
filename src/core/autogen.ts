@@ -4,6 +4,7 @@ import {
   solveCubicConnection,
 } from "./bezier";
 import { createSignalAspectConfig, getEdgeAllowedDirections } from "./control";
+import { generateUniqueTownName, sampleCorridorSpine } from "./demand";
 import {
   computePhysicsLegTravelSec,
   computeRecommendedDwellSec,
@@ -45,198 +46,34 @@ export interface TimetableAutogenOptions {
   rushHeadwayMin?: number;
 }
 
-/**
- * 大規模都市圏（10〜30駅）の直線〜緩曲線コリドー路線を生成する。
- * 4駅ごとに4線待避駅、両端に12線総合基地、全エッジ R >= 160m、複線＋閉塞信号付き。
- */
-function autoGenerateLargeUrbanNetwork(
-  demandMap: DemandMap,
-  targetStationCount: number,
-  options?: TrackAutogenOptions,
-): TrackGraph {
-  const n = Math.max(10, Math.min(30, Math.round(targetStationCount)));
-  const yMid = demandMap.heightMeters * 0.5;
-  const usableW = Math.max(18000, demandMap.widthMeters - 14000);
-  const startX = (demandMap.widthMeters - usableW) * 0.5;
-  const spacingM = usableW / Math.max(1, n - 1);
-
-  const townNames = demandMap.demandField?.towns?.map((t) => t.name) ?? [];
-  let graph: TrackGraph = {
-    nodes: [],
-    edges: [],
-    crossovers: [],
-    signals: [],
-    stationGroups: [],
-    platforms: [],
-  };
-
-  const stationRes: ReturnType<typeof buildStationTopology>[] = [];
-  for (let i = 0; i < n; i++) {
-    const isEnd = i === 0 || i === n - 1;
-    const isPassing = isEnd || i % 4 === 2;
-    const tc = isPassing ? 4 : 2;
-    const nm = townNames[i] ?? `新駅${i + 1}`;
-    const res = buildStationTopology(graph, {
-      id: `st-${i + 1}`,
-      name: nm,
-      position: { x: Math.round(startX + i * spacingM), y: Math.round(yMid) },
-      orientationRad: 0,
-      trackCount: tc,
-      arrangement: "island",
-      km: Number(((i * spacingM) / 1000).toFixed(2)),
-      maxSpeedKmh: 110,
-      controlSystem: "ATC",
-    });
-    graph = res.graph;
-    stationRes.push(res);
-  }
-
-  // 両端12線車庫（各ターミナルの最も外側ホームと接続しやすい位置）
-  const westDepot = buildDepotTopology(graph, {
-    id: "dep-west",
-    name: "西総合基地",
-    entryPosition: { x: Math.round(startX - 1800), y: Math.round(yMid + 1100) },
-    orientationRad: Math.PI,
-    stablingCapacity: 12,
-    km: -1.8,
-  });
-  graph = westDepot.graph;
-  const eastDepot = buildDepotTopology(graph, {
-    id: "dep-east",
-    name: "東総合基地",
-    entryPosition: { x: Math.round(startX + usableW + 1800), y: Math.round(yMid + 1100) },
-    orientationRad: 0,
-    stablingCapacity: 12,
-    km: Number(((usableW + 1800) / 1000).toFixed(2)),
-  });
-  graph = eastDepot.graph;
-
-  const newEdges: TrackEdge[] = [];
-  const newSignals: TrackSignal[] = [...(graph.signals ?? [])];
-  let eSeq = 1;
-  let sSeq = 1;
-
-  const connectMain = (from: TrackNode, to: TrackNode, dir: "forward" | "backward") => {
-    const eid = `e-urb-${eSeq++}`;
-    const dx = to.position.x - from.position.x;
-    const dy = to.position.y - from.position.y;
-    const len = Math.max(100, Math.hypot(dx, dy));
-    const edge = refreshEdgeGeometry({
-      id: eid,
-      fromNodeId: from.id,
-      toNodeId: to.id,
-      p0: { ...from.position },
-      p1: { x: from.position.x + dx * 0.33, y: from.position.y + dy * 0.33 },
-      p2: { x: to.position.x - dx * 0.33, y: to.position.y - dy * 0.33 },
-      p3: { ...to.position },
-      tracks: 1,
-      gradePermille: 0,
-      controlSystem: "ATC",
-      maxSpeedKmh: 110,
-      minCurveRadiusM: 999999,
-      lengthM: len,
-      blockCount: Math.max(1, Math.round(len / 1200)),
-      edgeRole: "mainline",
-    });
-    newEdges.push(edge);
-    const sigCount = Math.max(1, Math.min(3, Math.floor(len / 1200)));
-    for (let k = 1; k <= sigCount; k++) {
-      const frac = k / (sigCount + 1);
-      newSignals.push({
-        id: `sig-urb-${sSeq++}`,
-        name: `U${sSeq}`,
-        edgeId: eid,
-        t: dir === "forward" ? frac : 1 - frac,
-        direction: dir,
-        aspectConfig: createSignalAspectConfig("4-aspect"),
-      });
-    }
-  };
-
-  for (let i = 0; i < n - 1; i++) {
-    const a = stationRes[i];
-    const b = stationRes[i + 1];
-    // 下り本線（0番線） / 上り本線（末尾番線）
-    connectMain(a.eastNodes[0], b.westNodes[0], "forward");
-    connectMain(a.eastNodes[a.eastNodes.length - 1], b.westNodes[b.westNodes.length - 1], "backward");
-    // 任意: 都心部複々線（中央 1/3 区間かつ双方4線駅の場合）
-    if (
-      options?.includeQuadTrackCore &&
-      i >= Math.floor(n / 3) &&
-      i < Math.floor((n * 2) / 3) &&
-      a.eastNodes.length >= 4 &&
-      b.westNodes.length >= 4
-    ) {
-      connectMain(a.eastNodes[1], b.westNodes[1], "forward");
-      connectMain(a.eastNodes[2], b.westNodes[2], "backward");
-    }
-  }
-
-  // 車庫連絡線（滑らかな S 字・双方向）
-  const linkDepot = (depotEntry: TrackNode, stNode: TrackNode, dir: "forward" | "backward") => {
-    const eid = `e-urb-dep-${eSeq++}`;
-    const dx = stNode.position.x - depotEntry.position.x;
-    const dy = stNode.position.y - depotEntry.position.y;
-    const edge = refreshEdgeGeometry({
-      id: eid,
-      fromNodeId: depotEntry.id,
-      toNodeId: stNode.id,
-      p0: { ...depotEntry.position },
-      p1: { x: depotEntry.position.x + dx * 0.45, y: depotEntry.position.y },
-      p2: { x: stNode.position.x - dx * 0.45, y: stNode.position.y },
-      p3: { ...stNode.position },
-      tracks: 1,
-      gradePermille: 0,
-      controlSystem: "ATS",
-      maxSpeedKmh: 45,
-      minCurveRadiusM: 999999,
-      lengthM: Math.max(200, Math.hypot(dx, dy)),
-      blockCount: 1,
-      edgeRole: "depot_lead",
-    });
-    newEdges.push(edge);
-    newSignals.push({
-      id: `sig-urb-d-${sSeq++}`,
-      name: `UD${sSeq}`,
-      edgeId: eid,
-      t: dir === "forward" ? 0.5 : 0.5,
-      direction: "forward",
-      aspectConfig: createSignalAspectConfig("3-aspect"),
-      allowBackEntry: true,
-    });
-    newSignals.push({
-      id: `sig-urb-d-${sSeq++}`,
-      name: `UD${sSeq}`,
-      edgeId: eid,
-      t: 0.5,
-      direction: "backward",
-      aspectConfig: createSignalAspectConfig("3-aspect"),
-      allowBackEntry: true,
-    });
-  };
-  linkDepot(westDepot.entryNode, stationRes[0].westNodes[0], "forward");
-  linkDepot(eastDepot.entryNode, stationRes[n - 1].eastNodes[stationRes[n - 1].eastNodes.length - 1], "backward");
-
-  return {
-    ...graph,
-    edges: [...graph.edges, ...newEdges],
-    signals: newSignals,
+function makeAutogenRng(seed: number): () => number {
+  let x = (Math.floor(seed) >>> 0) || 1;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 4294967296;
   };
 }
 
 /**
- * 広域連続需要マップ（25.2km × 15.75km）から、物理1線エッジを基本単位とする
- * 真の配線トポロジ（複線・複々線・1単位番線数の駅・梯子分岐車庫・両渡りシーサス・単線支線・信号機）を自動生成する。
+ * 広域連続需要マップ（標準 8 駅〜大都市圏 30 駅）から、物理1線エッジを基本単位とする
+ * 真の配線トポロジ（複線・複々線・複数番線スロート分岐・両端車庫・両渡りシーサス・端ホーム接続の単線支線・信号機）を自動生成する。
  */
 export function autoGenerateTrackNetwork(
   demandMap: DemandMap,
   options?: TrackAutogenOptions,
 ): TrackGraph {
-  if (options?.stationCount && options.stationCount >= 10) {
-    return autoGenerateLargeUrbanNetwork(demandMap, options.stationCount, options);
-  }
-  const sourcePoints = demandMap.demandField?.towns?.length
-    ? demandMap.demandField.towns.map((t) => ({
+  const seed = (Math.floor(demandMap.seed ?? demandMap.demandField?.seed ?? 20261230) >>> 0) || 1;
+  const rng = makeAutogenRng(seed ^ 0x9e3779b9);
+  const W = demandMap.widthMeters;
+  const H = demandMap.heightMeters;
+  const isLargeUrban = Boolean(options?.stationCount && options.stationCount >= 10);
+  const includeBranches = options?.includeBranches ?? true;
+
+  const hasDemandFieldTowns = Boolean(demandMap.demandField?.towns?.length);
+  const sourcePoints = hasDemandFieldTowns
+    ? demandMap.demandField!.towns.map((t) => ({
         name: t.name,
         position: t.position,
         isMajor: t.kind === "cbd" || t.kind === "city",
@@ -251,24 +88,95 @@ export function autoGenerateTrackNetwork(
         kind: z.category === "office" ? ("cbd" as const) : ("city" as const),
       }));
 
-  const midY = demandMap.heightMeters * 0.5;
-  const byCorridor = [...sourcePoints].sort(
-    (a, b) => Math.abs(a.position.y - midY) - Math.abs(b.position.y - midY),
-  );
-  const mainTowns = byCorridor
-    .slice(0, Math.min(8, sourcePoints.length))
-    .sort((a, b) => a.position.x - b.position.x);
-  const branchCandidates = byCorridor
-    .slice(mainTowns.length)
-    .sort((a, b) => Math.abs(a.position.y - midY) - Math.abs(b.position.y - midY));
+  // 支線数と各支線駅数をシードと規模に応じて決定（1〜2本・各1〜3駅）
+  let mainCount: number;
+  let branchSizes: number[];
+  if (isLargeUrban) {
+    const totalTarget = Math.max(10, Math.min(30, Math.round(options!.stationCount!)));
+    if (!includeBranches) {
+      branchSizes = [];
+    } else if (totalTarget >= 18) {
+      branchSizes = seed % 3 === 0 ? [3] : [2, 2];
+    } else {
+      branchSizes = [2];
+    }
+    const branchTotal = branchSizes.reduce((sum, v) => sum + v, 0);
+    mainCount = Math.max(8, totalTarget - branchTotal);
+  } else {
+    mainCount = Math.min(8, Math.max(2, sourcePoints.length));
+    if (!includeBranches || mainCount < 4) {
+      branchSizes = [];
+    } else if (seed === 20261230) {
+      branchSizes = [2];
+    } else {
+      branchSizes = seed % 3 === 2 ? [2, 1] : [2];
+    }
+  }
 
-  let graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+  const usedNames = new Set<string>();
+  const claimName = (preferred?: string): string => {
+    if (preferred && !usedNames.has(preferred) && !/^新駅\d+$/.test(preferred)) {
+      usedNames.add(preferred);
+      return preferred;
+    }
+    return generateUniqueTownName(rng, usedNames);
+  };
 
-  const mainStations: ReturnType<typeof buildStationTopology>[] = [];
-  // 8駅幹線: 2面4線/5線の待避・緩急接続駅（st-3, st-5, st-7）＋3線中線駅（st-6）＋2線通過駅（st-2, st-4）
-  const mainTrackCounts = [3, 2, 5, 2, 4, 3, 4, 3];
+  interface MainTownPt {
+    name: string;
+    position: { x: number; y: number };
+    isMajor: boolean;
+    isCbd: boolean;
+  }
+  const mainTowns: MainTownPt[] = [];
+  const unusedBranchCandidates: Array<{ name: string; position: { x: number; y: number } }> = [];
 
-  let cumulativeKm = 0;
+  if (isLargeUrban) {
+    // 10〜30 駅規模: コリドースパイン（斜め・J字・逆J字・S字）に沿って均等間隔で配置し、
+    // 駅間距離を確実に確保しつつ需要マップの地名（不足時は固有地名生成）を割り当てる
+    for (let i = 0; i < mainCount; i++) {
+      const frac = i / Math.max(1, mainCount - 1);
+      const sp = sampleCorridorSpine(seed, W, H, frac);
+      const name = claimName(sourcePoints[i]?.name);
+      mainTowns.push({
+        name,
+        position: { x: Math.round(sp.x), y: Math.round(sp.y) },
+        isMajor: i === 0 || i === mainCount - 1 || i % 4 === 2,
+        isCbd: i === Math.floor(mainCount * 0.5),
+      });
+    }
+    for (let i = mainCount; i < sourcePoints.length; i++) {
+      unusedBranchCandidates.push({
+        name: sourcePoints[i].name,
+        position: { ...sourcePoints[i].position },
+      });
+    }
+  } else {
+    // 標準 8 駅: demandField.towns の先頭 mainCount 件は既にコリドー順に並んでいる
+    const orderedMain = hasDemandFieldTowns
+      ? sourcePoints.slice(0, mainCount)
+      : [...sourcePoints]
+          .sort((a, b) => Math.abs(a.position.y - H * 0.5) - Math.abs(b.position.y - H * 0.5))
+          .slice(0, mainCount)
+          .sort((a, b) => a.position.x - b.position.x);
+    for (const pt of orderedMain) {
+      mainTowns.push({
+        name: claimName(pt.name),
+        position: { x: Math.round(pt.position.x), y: Math.round(pt.position.y) },
+        isMajor: pt.isMajor,
+        isCbd: pt.isCbd,
+      });
+    }
+    const usedPtSet = new Set(orderedMain);
+    for (const pt of sourcePoints) {
+      if (!usedPtSet.has(pt)) {
+        unusedBranchCandidates.push({ name: pt.name, position: { ...pt.position } });
+      }
+    }
+  }
+
+  // 各本線駅の向き（接線角）を事前算出（±68°まで許容し斜め・J字・S字に自然に追従）
+  const mainAngles: number[] = [];
   for (let i = 0; i < mainTowns.length; i++) {
     const pt = mainTowns[i];
     const prev = i > 0 ? mainTowns[i - 1] : null;
@@ -278,24 +186,132 @@ export function autoGenerateTrackNetwork(
     let angle = Math.atan2(ty, tx);
     if (angle > Math.PI / 2) angle -= Math.PI;
     if (angle < -Math.PI / 2) angle += Math.PI;
-    angle = Math.max(-0.28, Math.min(0.28, angle));
+    angle = Math.max(-1.18, Math.min(1.18, angle));
+    mainAngles.push(angle);
+  }
 
+  // 支線ハブ計画: 駅生成前に接続ハブ・接続側（-1=1番線側 / +1=最終番線側）・分岐方向を決定する
+  interface BranchHubPlan {
+    hubIdx: number;
+    side: -1 | 1;
+    dirSign: 1 | -1;
+    stationCount: number;
+  }
+  const branchPlans: BranchHubPlan[] = [];
+  const hubPlanByIdx = new Map<number, BranchHubPlan>();
+
+  const rayClearanceToBorder = (
+    origin: { x: number; y: number },
+    dx: number,
+    dy: number,
+    margin = 2200,
+  ): number => {
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    let maxD = Number.POSITIVE_INFINITY;
+    if (ux > 1e-6) maxD = Math.min(maxD, (W - margin - origin.x) / ux);
+    else if (ux < -1e-6) maxD = Math.min(maxD, (margin - origin.x) / ux);
+    if (uy > 1e-6) maxD = Math.min(maxD, (H - margin - origin.y) / uy);
+    else if (uy < -1e-6) maxD = Math.min(maxD, (margin - origin.y) / uy);
+    return Math.max(0, maxD);
+  };
+
+  for (let bIdx = 0; bIdx < branchSizes.length; bIdx++) {
+    let hubIdx: number;
+    if (branchSizes.length === 1) {
+      hubIdx =
+        mainTowns.length === 8
+          ? 2
+          : Math.max(2, Math.min(mainTowns.length - 3, Math.floor(mainTowns.length * 0.35)));
+    } else if (bIdx === 0) {
+      hubIdx = Math.max(2, Math.min(mainTowns.length - 5, Math.floor(mainTowns.length * 0.28)));
+    } else {
+      const prevHub = branchPlans[0]?.hubIdx ?? 2;
+      hubIdx = Math.max(
+        prevHub + 3,
+        Math.min(mainTowns.length - 3, Math.floor(mainTowns.length * 0.68)),
+      );
+    }
+    if (hubIdx < 2 || hubIdx > mainTowns.length - 3 || hubPlanByIdx.has(hubIdx)) continue;
+
+    const hubPos = mainTowns[hubIdx].position;
+    const ang = mainAngles[hubIdx];
+    const c = Math.cos(ang);
+    const s = Math.sin(ang);
+    // side = -1 -> 1番線外側法線 (+sin, -cos) / side = +1 -> 末尾番線外側法線 (-sin, +cos)
+    const clearNeg = rayClearanceToBorder(hubPos, s, -c);
+    const clearPos = rayClearanceToBorder(hubPos, -s, c);
+
+    let side: -1 | 1;
+    if (bIdx === 1 && branchPlans[0]) {
+      const opp: -1 | 1 = branchPlans[0].side === -1 ? 1 : -1;
+      const oppClear = opp === -1 ? clearNeg : clearPos;
+      side = oppClear >= 4500 ? opp : clearNeg >= clearPos ? -1 : 1;
+    } else {
+      if (Math.abs(clearNeg - clearPos) < 1200) {
+        side = (seed + bIdx) % 2 === 0 ? -1 : 1;
+      } else {
+        side = clearNeg >= clearPos ? -1 : 1;
+      }
+    }
+
+    const nx = side === -1 ? s : -s;
+    const ny = side === -1 ? -c : c;
+    const clearEast = rayClearanceToBorder(hubPos, c * 0.65 + nx * 0.76, s * 0.65 + ny * 0.76);
+    const clearWest = rayClearanceToBorder(hubPos, -c * 0.65 + nx * 0.76, -s * 0.65 + ny * 0.76);
+    const dirSign: 1 | -1 = clearEast >= clearWest ? 1 : -1;
+
+    const plan: BranchHubPlan = {
+      hubIdx,
+      side,
+      dirSign,
+      stationCount: branchSizes[bIdx],
+    };
+    branchPlans.push(plan);
+    hubPlanByIdx.set(hubIdx, plan);
+  }
+
+  let graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+
+  const mainStations: ReturnType<typeof buildStationTopology>[] = [];
+  // 標準 8 駅幹線: st-3(支線ハブ5線)・st-5/st-7(4線待避)・st-6(3線)・両端(3線)
+  const stdTrackCounts = [3, 2, 5, 2, 4, 3, 4, 3];
+
+  let cumulativeKm = 0;
+  for (let i = 0; i < mainTowns.length; i++) {
+    const pt = mainTowns[i];
     if (i > 0) {
       cumulativeKm +=
         Math.hypot(pt.position.x - mainTowns[i - 1].position.x, pt.position.y - mainTowns[i - 1].position.y) / 1000;
     }
 
-    const tc = mainTrackCounts[i] ?? 2;
+    let tc: number;
+    if (hubPlanByIdx.has(i)) {
+      // 支線接続ハブは 5 番線（端の 1 番線 or 5 番線を支線専用端ホーム、残り 4 線を本線 2 面 4 線）
+      tc = 5;
+    } else if (!isLargeUrban) {
+      tc = stdTrackCounts[i] ?? 2;
+    } else if (i === 0 || i === mainTowns.length - 1) {
+      // 大都市圏ターミナルは 4 番線（交互発着・両渡り折返し対応）
+      tc = 4;
+    } else if (i === 1 || i === mainTowns.length - 2 || hubPlanByIdx.has(i - 1) || hubPlanByIdx.has(i + 1)) {
+      // ターミナル隣接駅・ハブ隣接駅は 2 番線にしてスロート干渉を防止
+      tc = 2;
+    } else {
+      tc = i % 4 === 2 ? 4 : 2;
+    }
+
     const stRes = buildStationTopology(graph, {
       id: `st-${i + 1}`,
       name: pt.name,
       position: { ...pt.position },
-      orientationRad: angle,
+      orientationRad: mainAngles[i],
       trackCount: tc,
       arrangement: "island",
       km: Number(cumulativeKm.toFixed(2)),
       maxSpeedKmh: 110,
-      controlSystem: i >= 2 ? "ATC" : "ATS",
+      controlSystem: isLargeUrban || i >= 2 ? "ATC" : "ATS",
     });
     graph = stRes.graph;
     mainStations.push(stRes);
@@ -396,6 +412,138 @@ export function autoGenerateTrackNetwork(
     return solved;
   };
 
+  const addMainlineSignalsOnEdge = (
+    edge: TrackEdge,
+    opts: {
+      dir: "forward" | "backward" | "both";
+      preset: "3-aspect" | "4-aspect";
+      leaveTerminalThroatFree?: "start" | "end" | "none";
+    },
+  ) => {
+    const isLongCore = edge.lengthM > 2600 && (opts.leaveTerminalThroatFree ?? "none") === "none";
+    const tFwdStarter = opts.leaveTerminalThroatFree === "start" ? 0.34 : 0.16;
+    const tFwdBlock = 0.48;
+    const tFwdHome1 = isLongCore ? 0.74 : 0.78;
+    const tFwdHome2 = 0.90;
+
+    const tBwdStarter = opts.leaveTerminalThroatFree === "end" ? 0.66 : 0.84;
+    const tBwdBlock = 0.52;
+    const tBwdHome1 = isLongCore ? 0.26 : 0.22;
+    const tBwdHome2 = 0.10;
+
+    const newSigs: TrackSignal[] = [];
+    if (opts.dir === "forward" || opts.dir === "both") {
+      newSigs.push({
+        id: `sig-${sigSeq++}`,
+        name: `S${sigSeq - 1}`,
+        edgeId: edge.id,
+        t: tFwdStarter,
+        direction: "forward",
+        aspectConfig: createSignalAspectConfig(opts.preset),
+        kind: "starter",
+      });
+      if (edge.lengthM > 1700) {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `S${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tFwdBlock,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig(opts.preset),
+          kind: "block",
+        });
+      }
+      if (isLongCore) {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `1場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tFwdHome1,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("5-aspect"),
+          kind: "home",
+        });
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `2場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tFwdHome2,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      } else if (edge.lengthM > 900 && opts.leaveTerminalThroatFree !== "end") {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: opts.leaveTerminalThroatFree === "start" ? 0.86 : tFwdHome1,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      }
+    }
+    if (opts.dir === "backward" || opts.dir === "both") {
+      newSigs.push({
+        id: `sig-${sigSeq++}`,
+        name: `S${sigSeq - 1}`,
+        edgeId: edge.id,
+        t: tBwdStarter,
+        direction: "backward",
+        aspectConfig: createSignalAspectConfig(opts.preset),
+        kind: "starter",
+      });
+      if (edge.lengthM > 1700) {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `S${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tBwdBlock,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig(opts.preset),
+          kind: "block",
+        });
+      }
+      if (isLongCore) {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `1場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tBwdHome1,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("5-aspect"),
+          kind: "home",
+        });
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `2場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: tBwdHome2,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      } else if (edge.lengthM > 900 && opts.leaveTerminalThroatFree !== "start") {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `場${sigSeq - 1}`,
+          edgeId: edge.id,
+          t: opts.leaveTerminalThroatFree === "end" ? 0.14 : tBwdHome1,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      }
+    }
+    if (newSigs.length > 0) {
+      graph = {
+        ...graph,
+        signals: [...(graph.signals ?? []), ...newSigs],
+      };
+    }
+  };
+
   const connectPair = (
     fromNode: TrackNode,
     toNode: TrackNode,
@@ -405,6 +553,7 @@ export function autoGenerateTrackNetwork(
       dir: "forward" | "backward" | "both";
       preset: "3-aspect" | "4-aspect";
       leaveTerminalThroatFree?: "start" | "end" | "none";
+      deferSignals?: boolean;
     },
   ): TrackEdge => {
     const startTan = { x: Math.cos(fromNode.orientationRad ?? 0), y: Math.sin(fromNode.orientationRad ?? 0) };
@@ -428,134 +577,17 @@ export function autoGenerateTrackNetwork(
       blockCount: 2,
       edgeRole: "mainline",
     });
-
-    // 両端シーサス渡り線の外側に信号を置く（スロート区間を双方向フリーにして折返し進入を可能にする）
-    const isLongCore = edge.lengthM > 2600 && opts.leaveTerminalThroatFree === "none";
-    const tFwdStarter = opts.leaveTerminalThroatFree === "start" ? 0.34 : 0.16;
-    const tFwdBlock = 0.46;
-    const tFwdHome1 = isLongCore ? 0.74 : 0.70;
-    const tFwdHome2 = 0.90;
-
-    const tBwdStarter = opts.leaveTerminalThroatFree === "end" ? 0.62 : 0.84;
-    const tBwdBlock = 0.54;
-    const tBwdHome1 = isLongCore ? 0.26 : 0.30;
-    const tBwdHome2 = 0.10;
-
-    const newSigs: TrackSignal[] = [];
-    if (opts.dir === "forward" || opts.dir === "both") {
-      newSigs.push({
-        id: `sig-${sigSeq++}`,
-        name: `S${sigSeq - 1}`,
-        edgeId: eid,
-        t: tFwdStarter,
-        direction: "forward",
-        aspectConfig: createSignalAspectConfig(opts.preset),
-        kind: "starter",
-      });
-      if (edge.lengthM > 2000) {
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `S${sigSeq - 1}`,
-          edgeId: eid,
-          t: tFwdBlock,
-          direction: "forward",
-          aspectConfig: createSignalAspectConfig(opts.preset),
-          kind: "block",
-        });
-      }
-      if (isLongCore) {
-        // 第1場内（5現示: R/YY/Y/YG/G）→ 第2場内（短閉塞で YY 警戒を現示）
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `1場${sigSeq - 1}`,
-          edgeId: eid,
-          t: tFwdHome1,
-          direction: "forward",
-          aspectConfig: createSignalAspectConfig("5-aspect"),
-          kind: "home",
-        });
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `2場${sigSeq - 1}`,
-          edgeId: eid,
-          t: tFwdHome2,
-          direction: "forward",
-          aspectConfig: createSignalAspectConfig("4-aspect"),
-          kind: "home",
-        });
-      } else if (edge.lengthM > 1800 && opts.leaveTerminalThroatFree !== "end") {
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `場${sigSeq - 1}`,
-          edgeId: eid,
-          t: opts.leaveTerminalThroatFree === "start" ? 0.86 : tFwdHome1,
-          direction: "forward",
-          aspectConfig: createSignalAspectConfig("4-aspect"),
-          kind: "home",
-        });
-      }
-    }
-    if (opts.dir === "backward" || opts.dir === "both") {
-      newSigs.push({
-        id: `sig-${sigSeq++}`,
-        name: `S${sigSeq - 1}`,
-        edgeId: eid,
-        t: tBwdStarter,
-        direction: "backward",
-        aspectConfig: createSignalAspectConfig(opts.preset),
-        kind: "starter",
-      });
-      if (edge.lengthM > 2000) {
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `S${sigSeq - 1}`,
-          edgeId: eid,
-          t: tBwdBlock,
-          direction: "backward",
-          aspectConfig: createSignalAspectConfig(opts.preset),
-          kind: "block",
-        });
-      }
-      if (isLongCore) {
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `1場${sigSeq - 1}`,
-          edgeId: eid,
-          t: tBwdHome1,
-          direction: "backward",
-          aspectConfig: createSignalAspectConfig("5-aspect"),
-          kind: "home",
-        });
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `2場${sigSeq - 1}`,
-          edgeId: eid,
-          t: tBwdHome2,
-          direction: "backward",
-          aspectConfig: createSignalAspectConfig("4-aspect"),
-          kind: "home",
-        });
-      } else if (edge.lengthM > 1800 && opts.leaveTerminalThroatFree !== "start") {
-        newSigs.push({
-          id: `sig-${sigSeq++}`,
-          name: `場${sigSeq - 1}`,
-          edgeId: eid,
-          t: opts.leaveTerminalThroatFree === "end" ? 0.14 : tBwdHome1,
-          direction: "backward",
-          aspectConfig: createSignalAspectConfig("4-aspect"),
-          kind: "home",
-        });
-      }
-    }
     graph = {
       ...graph,
       edges: [...graph.edges, edge],
-      signals: [...(graph.signals ?? []), ...newSigs],
     };
+    if (!opts.deferSignals) {
+      addMainlineSignalsOnEdge(edge, opts);
+    }
     return edge;
   };
 
-  // 3番線以上の駅は直前・直後に複線↔複数ホームの分岐/合流スロートを挟み、駅間は常に複線に統一する
+  // 3番線以上の駅は直前・直後に複線↔複数ホームの分岐/合流スロートを挟み、駅間は複線（任意で中央複々線）に統一する
   const stationPorts: Array<{
     westOut: TrackNode;
     westIn: TrackNode;
@@ -579,12 +611,34 @@ export function autoGenerateTrackNetwork(
     const ang = st.group.orientationRad;
     const c = Math.cos(ang);
     const s = Math.sin(ang);
+    const hubPlan = hubPlanByIdx.get(i);
+    const branchOuterIdx =
+      hubPlan && k >= 5 ? (hubPlan.side === -1 ? 0 : k - 1) : -1;
+    const mainOutIdx = branchOuterIdx === 0 ? 1 : 0;
+    const mainInIdx = branchOuterIdx === k - 1 ? k - 2 : k - 1;
+
     const spanDy = Math.hypot(
-      st.westNodes[k - 1].position.x - st.westNodes[0].position.x,
-      st.westNodes[k - 1].position.y - st.westNodes[0].position.y,
+      st.westNodes[mainInIdx].position.x - st.westNodes[mainOutIdx].position.x,
+      st.westNodes[mainInIdx].position.y - st.westNodes[mainOutIdx].position.y,
     );
-    // S字分岐で R >= 220m を十分確保できるスロート長
-    const throatLenM = Math.max(420, Math.ceil(34 * Math.sqrt(spanDy)));
+    const distPrev =
+      i > 0
+        ? Math.hypot(
+            st.group.position.x - mainStations[i - 1].group.position.x,
+            st.group.position.y - mainStations[i - 1].group.position.y,
+          )
+        : 4000;
+    const distNext =
+      i < mainStations.length - 1
+        ? Math.hypot(
+            mainStations[i + 1].group.position.x - st.group.position.x,
+            mainStations[i + 1].group.position.y - st.group.position.y,
+          )
+        : 4000;
+    const minNeighbor = Math.min(distPrev, distNext);
+    const maxThroat = Math.max(300, Math.min(460, Math.floor(minNeighbor * 0.24)));
+    // S字分岐で R >= 175m を確保しつつ隣接駅と干渉しないスロート長
+    const throatLenM = Math.max(300, Math.min(maxThroat, Math.ceil(32 * Math.sqrt(Math.max(40, spanDy)))));
 
     const offsetAlong = (n: TrackNode, dist: number) => ({
       x: Math.round((n.position.x + c * dist) * 10) / 10,
@@ -595,7 +649,7 @@ export function autoGenerateTrackNetwork(
       id: `${st.group.id}-tw-out`,
       name: `${st.group.name}西分岐(下)`,
       kind: "junction",
-      position: offsetAlong(st.westNodes[0], -throatLenM),
+      position: offsetAlong(st.westNodes[mainOutIdx], -throatLenM),
       tracks: 1,
       hasPassingSiding: false,
       canTurnback: false,
@@ -607,7 +661,7 @@ export function autoGenerateTrackNetwork(
       id: `${st.group.id}-tw-in`,
       name: `${st.group.name}西分岐(上)`,
       kind: "junction",
-      position: offsetAlong(st.westNodes[k - 1], -throatLenM),
+      position: offsetAlong(st.westNodes[mainInIdx], -throatLenM),
       tracks: 1,
       hasPassingSiding: false,
       canTurnback: false,
@@ -619,7 +673,7 @@ export function autoGenerateTrackNetwork(
       id: `${st.group.id}-te-out`,
       name: `${st.group.name}東分岐(下)`,
       kind: "junction",
-      position: offsetAlong(st.eastNodes[0], throatLenM),
+      position: offsetAlong(st.eastNodes[mainOutIdx], throatLenM),
       tracks: 1,
       hasPassingSiding: false,
       canTurnback: false,
@@ -631,7 +685,7 @@ export function autoGenerateTrackNetwork(
       id: `${st.group.id}-te-in`,
       name: `${st.group.name}東分岐(上)`,
       kind: "junction",
-      position: offsetAlong(st.eastNodes[k - 1], throatLenM),
+      position: offsetAlong(st.eastNodes[mainInIdx], throatLenM),
       tracks: 1,
       hasPassingSiding: false,
       canTurnback: false,
@@ -649,7 +703,7 @@ export function autoGenerateTrackNetwork(
       toN: TrackNode,
       role: "mainline" | "turnout",
     ) => {
-      const solved = solveSafeEdgeGeometry(fromN.position, tan, toN.position, tan, 180);
+      const solved = solveSafeEdgeGeometry(fromN.position, tan, toN.position, tan, 175);
       throatEdges.push(
         refreshEdgeGeometry({
           id,
@@ -673,16 +727,17 @@ export function autoGenerateTrackNetwork(
       );
     };
 
-    // 主本線（外側1番線・k番線）は直線通過
-    mkThroatEdge(`${st.group.id}-thw-out-0`, twOut, st.westNodes[0], "mainline");
-    mkThroatEdge(`${st.group.id}-the-out-0`, st.eastNodes[0], teOut, "mainline");
-    mkThroatEdge(`${st.group.id}-thw-in-${k - 1}`, twIn, st.westNodes[k - 1], "mainline");
-    mkThroatEdge(`${st.group.id}-the-in-${k - 1}`, st.eastNodes[k - 1], teIn, "mainline");
+    // 主本線は直線通過
+    mkThroatEdge(`${st.group.id}-thw-out-${mainOutIdx}`, twOut, st.westNodes[mainOutIdx], "mainline");
+    mkThroatEdge(`${st.group.id}-the-out-${mainOutIdx}`, st.eastNodes[mainOutIdx], teOut, "mainline");
+    mkThroatEdge(`${st.group.id}-thw-in-${mainInIdx}`, twIn, st.westNodes[mainInIdx], "mainline");
+    mkThroatEdge(`${st.group.id}-the-in-${mainInIdx}`, st.eastNodes[mainInIdx], teIn, "mainline");
 
-    // 副本線・中線（内側番線）は複線スロートから分岐・合流（奇数の真ん中は上下共用）
-    const outMaxIdx = Math.floor((k - 1) / 2);
-    const inMinIdx = Math.ceil((k - 1) / 2);
-    for (let idx = 1; idx < k - 1; idx++) {
+    // 副本線・中線（本線ホームの内側）は複線スロートから分岐・合流（奇数の真ん中は上下共用）
+    const midSpan = mainInIdx - mainOutIdx;
+    const outMaxIdx = mainOutIdx + Math.floor(midSpan / 2);
+    const inMinIdx = mainOutIdx + Math.ceil(midSpan / 2);
+    for (let idx = mainOutIdx + 1; idx < mainInIdx; idx++) {
       if (idx <= outMaxIdx) {
         mkThroatEdge(`${st.group.id}-thw-out-${idx}`, twOut, st.westNodes[idx], "turnout");
         mkThroatEdge(`${st.group.id}-the-out-${idx}`, st.eastNodes[idx], teOut, "turnout");
@@ -690,6 +745,17 @@ export function autoGenerateTrackNetwork(
       if (idx >= inMinIdx) {
         mkThroatEdge(`${st.group.id}-thw-in-${idx}`, twIn, st.westNodes[idx], "turnout");
         mkThroatEdge(`${st.group.id}-the-in-${idx}`, st.eastNodes[idx], teIn, "turnout");
+      }
+    }
+
+    // 支線用端ホーム（1番線 or 最終番線）は非支線側のスロートへ渡り分岐を設け、本線直通・回送にも対応
+    if (hubPlan && branchOuterIdx >= 0) {
+      const throatW = branchOuterIdx === 0 ? twOut : twIn;
+      const throatE = branchOuterIdx === 0 ? teOut : teIn;
+      if (hubPlan.dirSign > 0) {
+        mkThroatEdge(`${st.group.id}-thw-br-${branchOuterIdx}`, throatW, st.westNodes[branchOuterIdx], "turnout");
+      } else {
+        mkThroatEdge(`${st.group.id}-the-br-${branchOuterIdx}`, st.eastNodes[branchOuterIdx], throatE, "turnout");
       }
     }
 
@@ -713,27 +779,30 @@ export function autoGenerateTrackNetwork(
     const pB = stationPorts[i + 1];
     const isFirstSeg = i === 0;
     const isLastSeg = i === mainStations.length - 2;
-    const throatFree = isFirstSeg ? "start" : isLastSeg ? "end" : "none";
-    const ctrl: TrackEdge["controlSystem"] = i === 1 || i === 2 ? "ATC" : "ATS";
+    const willTryScissors = isFirstSeg || isLastSeg;
+    const ctrl: TrackEdge["controlSystem"] = isLargeUrban || i === 1 || i === 2 ? "ATC" : "ATS";
 
-    // 駅間は常に複線（下り1本・上り1本）に統一
+    // 駅間は複線（下り1本・上り1本）を接続。両端区間はシーサス分割後に外側本線へ信号を配置する
     const fwdEdge = connectPair(pA.eastOut, pB.westOut, {
       maxSpeedKmh: 110,
       controlSystem: ctrl,
       dir: "forward",
       preset: "4-aspect",
-      leaveTerminalThroatFree: throatFree,
+      deferSignals: willTryScissors,
     });
     const bwdEdge = connectPair(pA.eastIn, pB.westIn, {
       maxSpeedKmh: 110,
       controlSystem: ctrl,
       dir: "backward",
       preset: "4-aspect",
-      leaveTerminalThroatFree: throatFree,
+      deferSignals: willTryScissors,
     });
 
-    // 両端駅外側に実シーサスクロッシング（両渡り線 2 本交差・スパン>=520m で R>=160m 保証）
-    if ((isFirstSeg || isLastSeg) && fwdEdge.lengthM > 1600 && bwdEdge.lengthM > 1600) {
+    // 両端駅外側に実シーサスクロッシング（両渡り線 2 本交差・スパン確保で R>=165m 保証）
+    // 分割後の「シーサスより外側」の本線サブエッジのみに信号を置くことで、
+    // ターミナル全番線↔上下本線間の折返し経路を 100% 双方向フリー＋対向分岐防護済みとする
+    let placedScissors = false;
+    if (willTryScissors && fwdEdge.lengthM >= 620 && bwdEdge.lengthM >= 620) {
       const evalPt = (e: TrackEdge, t: number) => {
         const u = 1 - t;
         return {
@@ -754,11 +823,10 @@ export function autoGenerateTrackNetwork(
         const len = Math.hypot(dx, dy) || 1;
         return { x: dx / len, y: dy / len };
       };
-      const spanDist = Math.max(540, Math.min(820, fwdEdge.lengthM * 0.22));
-      const t1 = isFirstSeg ? 0.06 : Math.max(0.55, 0.92 - spanDist / fwdEdge.lengthM);
-      const t2Adj = isFirstSeg
-        ? Math.min(0.32, t1 + spanDist / fwdEdge.lengthM)
-        : 0.92;
+      const minLen = Math.min(fwdEdge.lengthM, bwdEdge.lengthM);
+      const spanDist = Math.min(Math.max(460, Math.min(820, minLen * 0.28)), minLen * 0.62);
+      const t1 = isFirstSeg ? 0.05 : Math.max(0.28, 0.95 - spanDist / minLen);
+      const t2Adj = isFirstSeg ? Math.min(0.72, t1 + spanDist / minLen) : 0.95;
 
       const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
       const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
@@ -830,200 +898,418 @@ export function autoGenerateTrackNetwork(
           { id: `xo-sc-${xo2Id}`, nodeId: realB1.id, edgeId: xo2Id, kind: "scissors", turnoutNumber: 12 },
         ],
       };
+
+      // シーサス外側の本線サブエッジへ信号機を設置（内側の渡り線・スロートは完全に双方向フリー）
+      const outerFwdId = isFirstSeg ? `${fwdEdge.id}-b-b` : `${fwdEdge.id}-a`;
+      const outerBwdId = isFirstSeg ? `${bwdEdge.id}-b-b` : `${bwdEdge.id}-a`;
+      const outerFwd = graph.edges.find((e) => e.id === outerFwdId);
+      const outerBwd = graph.edges.find((e) => e.id === outerBwdId);
+      if (outerFwd) {
+        addMainlineSignalsOnEdge(outerFwd, {
+          dir: "forward",
+          preset: "4-aspect",
+          leaveTerminalThroatFree: "none",
+        });
+      }
+      if (outerBwd) {
+        addMainlineSignalsOnEdge(outerBwd, {
+          dir: "backward",
+          preset: "4-aspect",
+          leaveTerminalThroatFree: "none",
+        });
+      }
+      placedScissors = true;
+    }
+
+    if (willTryScissors && !placedScissors) {
+      addMainlineSignalsOnEdge(fwdEdge, { dir: "forward", preset: "4-aspect", leaveTerminalThroatFree: "none" });
+      addMainlineSignalsOnEdge(bwdEdge, { dir: "backward", preset: "4-aspect", leaveTerminalThroatFree: "none" });
     }
   }
 
-  // 両端駅（始端・終端）に実車庫ヤード（西6線・東3線）を構築し、緩曲線の入出庫線で接続
+  // 両端駅（始端・終端）に実車庫ヤードを構築し、上下両スロート（全番線）へ滑らかな入出庫線で接続
   const firstSt = mainStations[0];
   const lastSt = mainStations[mainStations.length - 1];
-  if (firstSt) {
-    const targetPort = firstSt.westNodes[firstSt.westNodes.length - 1];
-    const entryX = Math.max(2800, targetPort.position.x - 1400);
-    const dx = Math.abs(targetPort.position.x - entryX);
-    const dy = Math.min(380, Math.max(240, dx * 0.3));
-    const entryY = Math.min(demandMap.heightMeters - 1800, targetPort.position.y + dy);
+  if (firstSt && stationPorts[0]) {
+    const portOut = stationPorts[0].westOut;
+    const portIn = stationPorts[0].westIn;
+    const ang0 = firstSt.group.orientationRad;
+    const c0 = Math.cos(ang0);
+    const s0 = Math.sin(ang0);
+    const midX = (portOut.position.x + portIn.position.x) * 0.5;
+    const midY = (portOut.position.y + portIn.position.y) * 0.5;
+    const entryX = Math.max(1800, Math.min(W - 1800, Math.round(midX - c0 * 1350)));
+    const entryY = Math.max(1800, Math.min(H - 1800, Math.round(midY - s0 * 1350)));
+    const depotAng = Math.atan2(entryY - midY, entryX - midX);
+    const exitTan = { x: -Math.cos(depotAng), y: -Math.sin(depotAng) };
     const westDepot = buildDepotTopology(graph, {
       id: "depot-west",
       name: `${firstSt.group.name}車両基地`,
       entryPosition: { x: entryX, y: entryY },
-      orientationRad: Math.PI,
-      stablingCapacity: 8,
+      orientationRad: depotAng,
+      stablingCapacity: isLargeUrban ? 16 : 8,
       km: 0,
     });
     graph = westDepot.graph;
-    const sLead = solveSafeEdgeGeometry(
-      westDepot.entryNode.position,
-      { x: 1, y: 0 },
-      targetPort.position,
-      { x: Math.cos(firstSt.group.orientationRad), y: Math.sin(firstSt.group.orientationRad) },
-      175,
-    );
-    const leadEdge = refreshEdgeGeometry({
-      id: `e-depot-west-lead`,
-      fromNodeId: westDepot.entryNode.id,
-      toNodeId: targetPort.id,
-      p0: sLead.p0,
-      p1: sLead.p1,
-      p2: sLead.p2,
-      p3: sLead.p3,
-      tracks: 1,
-      gradePermille: 0,
-      controlSystem: "ATS",
-      maxSpeedKmh: 45,
-      minCurveRadiusM: sLead.minRadiusM,
-      lengthM: sLead.lengthM,
-      blockCount: 1,
-      edgeRole: "depot_lead",
-      turnoutNumber: 10,
+
+    const westTargets = portOut.id === portIn.id ? [portOut] : [portOut, portIn];
+    const leadEdges: TrackEdge[] = westTargets.map((targetPort, idx) => {
+      const sLead = solveSafeEdgeGeometry(
+        westDepot.entryNode.position,
+        exitTan,
+        targetPort.position,
+        { x: c0, y: s0 },
+        175,
+      );
+      return refreshEdgeGeometry({
+        id: idx === 0 ? "e-depot-west-lead-out" : "e-depot-west-lead-in",
+        fromNodeId: westDepot.entryNode.id,
+        toNodeId: targetPort.id,
+        p0: sLead.p0,
+        p1: sLead.p1,
+        p2: sLead.p2,
+        p3: sLead.p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 45,
+        minCurveRadiusM: sLead.minRadiusM,
+        lengthM: sLead.lengthM,
+        blockCount: 1,
+        edgeRole: "depot_lead",
+        turnoutNumber: 10,
+      });
     });
-    graph = { ...graph, edges: [...graph.edges, leadEdge] };
+    graph = { ...graph, edges: [...graph.edges, ...leadEdges] };
   }
 
-  if (lastSt) {
-    const targetPort = lastSt.eastNodes[lastSt.eastNodes.length - 1];
-    const entryX = Math.min(demandMap.widthMeters - 2300, targetPort.position.x + 1400);
-    const dx = Math.abs(entryX - targetPort.position.x);
-    const dy = Math.min(380, Math.max(240, dx * 0.3));
-    const entryY = Math.min(demandMap.heightMeters - 1800, targetPort.position.y + dy);
+  if (lastSt && stationPorts[stationPorts.length - 1]) {
+    const portOut = stationPorts[stationPorts.length - 1].eastOut;
+    const portIn = stationPorts[stationPorts.length - 1].eastIn;
+    const angL = lastSt.group.orientationRad;
+    const cL = Math.cos(angL);
+    const sL = Math.sin(angL);
+    const midX = (portOut.position.x + portIn.position.x) * 0.5;
+    const midY = (portOut.position.y + portIn.position.y) * 0.5;
+    const entryX = Math.max(1800, Math.min(W - 1800, Math.round(midX + cL * 1350)));
+    const entryY = Math.max(1800, Math.min(H - 1800, Math.round(midY + sL * 1350)));
+    const depotAng = Math.atan2(entryY - midY, entryX - midX);
+    const enterTan = { x: Math.cos(depotAng), y: Math.sin(depotAng) };
     const eastDepot = buildDepotTopology(graph, {
       id: "depot-east",
       name: `${lastSt.group.name}電留線`,
       entryPosition: { x: entryX, y: entryY },
-      orientationRad: 0,
-      stablingCapacity: 6,
+      orientationRad: depotAng,
+      stablingCapacity: isLargeUrban ? 16 : 6,
       km: Number((lastSt.group.km + 1.2).toFixed(2)),
     });
     graph = eastDepot.graph;
-    const sLead = solveSafeEdgeGeometry(
-      targetPort.position,
-      { x: Math.cos(lastSt.group.orientationRad), y: Math.sin(lastSt.group.orientationRad) },
-      eastDepot.entryNode.position,
-      { x: 1, y: 0 },
-      175,
-    );
-    const leadEdge = refreshEdgeGeometry({
-      id: `e-depot-east-lead`,
-      fromNodeId: targetPort.id,
-      toNodeId: eastDepot.entryNode.id,
-      p0: sLead.p0,
-      p1: sLead.p1,
-      p2: sLead.p2,
-      p3: sLead.p3,
-      tracks: 1,
-      gradePermille: 0,
-      controlSystem: "ATS",
-      maxSpeedKmh: 45,
-      minCurveRadiusM: sLead.minRadiusM,
-      lengthM: sLead.lengthM,
-      blockCount: 1,
-      edgeRole: "depot_lead",
-      turnoutNumber: 10,
+
+    const eastTargets = portOut.id === portIn.id ? [portOut] : [portOut, portIn];
+    const leadEdges: TrackEdge[] = eastTargets.map((targetPort, idx) => {
+      const sLead = solveSafeEdgeGeometry(
+        targetPort.position,
+        { x: cL, y: sL },
+        eastDepot.entryNode.position,
+        enterTan,
+        175,
+      );
+      return refreshEdgeGeometry({
+        id: idx === 0 ? "e-depot-east-lead-out" : "e-depot-east-lead-in",
+        fromNodeId: targetPort.id,
+        toNodeId: eastDepot.entryNode.id,
+        p0: sLead.p0,
+        p1: sLead.p1,
+        p2: sLead.p2,
+        p3: sLead.p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 45,
+        minCurveRadiusM: sLead.minRadiusM,
+        lengthM: sLead.lengthM,
+        blockCount: 1,
+        edgeRole: "depot_lead",
+        turnoutNumber: 10,
+      });
     });
-    graph = { ...graph, edges: [...graph.edges, leadEdge] };
+    graph = { ...graph, edges: [...graph.edges, ...leadEdges] };
   }
 
-  // 単線支線を1本自動生成（st-3 の中線 p3 から十分な距離の都市へ接続し R >= 160m を保証）
-  if (mainStations.length >= 3 && branchCandidates.length >= 1) {
-    const hub = mainStations[2];
-    const brTown =
-      branchCandidates.find(
-        (t) => Math.hypot(t.position.x - hub.group.position.x, t.position.y - hub.group.position.y) >= 3200,
-      ) ?? branchCandidates[0];
-    const brAngle = Math.atan2(
-      brTown.position.y - hub.group.position.y,
-      brTown.position.x - hub.group.position.x,
-    );
-    let normAngle = brAngle;
-    if (normAngle > Math.PI / 2) normAngle -= Math.PI;
-    if (normAngle < -Math.PI / 2) normAngle += Math.PI;
-    normAngle = Math.max(-0.42, Math.min(0.42, normAngle));
-    const brDistKm = Math.hypot(
-      brTown.position.x - hub.group.position.x,
-      brTown.position.y - hub.group.position.y,
-    ) / 1000;
+  // 単線支線を 1〜2 本（各 1〜3 駅）自動生成:
+  // ハブ駅の端ホーム（1番線 or 最終番線）から外側法線側へ緩やかに分岐させ、
+  // 本線・既存エッジとの平面交差ゼロ＆適度な駅間距離（2.4〜4.2km）＆ R >= 175m を保証する
+  const existingMainAndDepotEdges = [...graph.edges];
+  const createdBranchEdges: TrackEdge[] = [];
+  const usedBranchCandIdx = new Set<number>();
+  let branchStationSeq = 1;
+  let branchEdgeSeq = 1;
 
-    const brStation = buildStationTopology(graph, {
-      id: "st-branch-1",
-      name: brTown.name,
-      position: { ...brTown.position },
-      orientationRad: normAngle,
-      trackCount: 2,
-      arrangement: "island",
-      km: Number((hub.group.km + brDistKm).toFixed(2)),
-      maxSpeedKmh: 85,
-      controlSystem: "ATS",
-    });
-    graph = brStation.graph;
+  for (const plan of branchPlans) {
+    const hub = mainStations[plan.hubIdx];
+    if (!hub) continue;
+    const hubAng = hub.group.orientationRad;
+    const hc = Math.cos(hubAng);
+    const hs = Math.sin(hubAng);
+    const nx = plan.side === -1 ? hs : -hs;
+    const ny = plan.side === -1 ? -hc : hc;
+    const outerPlatIdx = plan.side === -1 ? 0 : hub.eastNodes.length - 1;
 
-    const midIdx = Math.floor(hub.eastNodes.length / 2);
-    const hubBranchPort =
-      brTown.position.x >= hub.group.position.x
-        ? hub.eastNodes[midIdx]
-        : hub.westNodes[midIdx];
-    const brTargetPort =
-      brTown.position.x >= hub.group.position.x ? brStation.westNodes[0] : brStation.eastNodes[0];
+    let prevPort = plan.dirSign > 0 ? hub.eastNodes[outerPlatIdx] : hub.westNodes[outerPlatIdx];
+    let prevTan = { x: plan.dirSign * hc, y: plan.dirSign * hs };
+    let cumBrKm = hub.group.km;
 
-    const brSolved = solveSafeEdgeGeometry(
-      hubBranchPort.position,
-      {
-        x: brTown.position.x >= hub.group.position.x ? Math.cos(hub.group.orientationRad) : -Math.cos(hub.group.orientationRad),
-        y: brTown.position.x >= hub.group.position.x ? Math.sin(hub.group.orientationRad) : -Math.sin(hub.group.orientationRad),
-      },
-      brTargetPort.position,
-      {
-        x: brTown.position.x >= hub.group.position.x ? Math.cos(normAngle) : -Math.cos(normAngle),
-        y: brTown.position.x >= hub.group.position.x ? Math.sin(normAngle) : -Math.sin(normAngle),
-      },
-      175,
-    );
-    const brEdgeId = `e-branch-1`;
-    const brEdge = refreshEdgeGeometry({
-      id: brEdgeId,
-      fromNodeId: hubBranchPort.id,
-      toNodeId: brTargetPort.id,
-      p0: brSolved.p0,
-      p1: brSolved.p1,
-      p2: brSolved.p2,
-      p3: brSolved.p3,
-      tracks: 1,
-      gradePermille: 8,
-      controlSystem: "ATS",
-      maxSpeedKmh: 85,
-      minCurveRadiusM: brSolved.minRadiusM,
-      lengthM: brSolved.lengthM,
-      blockCount: 2,
-      edgeRole: "mainline",
-    });
-    const brSegCount = Math.max(3, Math.min(8, Math.round(brEdge.lengthM / 2200)));
-    const brSignals: TrackSignal[] = [];
-    for (let s = 1; s < brSegCount; s++) {
-      const tPos = Number((s / brSegCount).toFixed(2));
-      brSignals.push(
-        {
-          id: `sig-${sigSeq++}`,
-          name: `支下${s}`,
-          edgeId: brEdgeId,
-          t: tPos,
-          direction: "forward",
-          aspectConfig: createSignalAspectConfig("3-aspect"),
-          kind: "block",
-        },
-        {
-          id: `sig-${sigSeq++}`,
-          name: `支上${brSegCount - s}`,
-          edgeId: brEdgeId,
-          t: tPos,
-          direction: "backward",
-          aspectConfig: createSignalAspectConfig("3-aspect"),
-          kind: "block",
-        },
+    for (let step = 0; step < plan.stationCount; step++) {
+      // まず同サイドの近傍需要都市（距離 2.4〜4.6km・本線非交差）があれば優先採用
+      let chosenPos: { x: number; y: number } | null = null;
+      let chosenName: string | undefined;
+      let chosenAngle = 0;
+      let chosenEdge: TrackEdge | null = null;
+      let chosenGoingEast = true;
+
+      const testPlacement = (
+        candPos: { x: number; y: number },
+      ): { ok: boolean; edge: TrackEdge; normAngle: number; goingEast: boolean } | null => {
+        const dx = candPos.x - prevPort.position.x;
+        const dy = candPos.y - prevPort.position.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 1800) return null;
+        // 必ずハブの外側法線側（本線をまたがない側）に留める
+        const sideDot = (candPos.x - hub.group.position.x) * nx + (candPos.y - hub.group.position.y) * ny;
+        if (sideDot < 1100) return null;
+
+        let normAngle = Math.atan2(dy, dx);
+        if (normAngle > Math.PI / 2) normAngle -= Math.PI;
+        if (normAngle < -Math.PI / 2) normAngle += Math.PI;
+        normAngle = Math.max(-1.18, Math.min(1.18, normAngle));
+        const ex = Math.cos(normAngle);
+        const ey = Math.sin(normAngle);
+        const goingEast = dx * ex + dy * ey >= 0;
+        const halfPlat = 200;
+        const endPortPos = {
+          x: candPos.x + (goingEast ? -ex : ex) * halfPlat,
+          y: candPos.y + (goingEast ? -ey : ey) * halfPlat,
+        };
+        const endTan = goingEast ? { x: ex, y: ey } : { x: -ex, y: -ey };
+        const solved = solveSafeEdgeGeometry(prevPort.position, prevTan, endPortPos, endTan, 175);
+        if (solved.minRadiusM < 165) return null;
+        const testEdge = refreshEdgeGeometry({
+          id: "tmp-br",
+          fromNodeId: prevPort.id,
+          toNodeId: "tmp-br-to",
+          p0: solved.p0,
+          p1: solved.p1,
+          p2: solved.p2,
+          p3: solved.p3,
+          tracks: 1,
+          gradePermille: 8,
+          controlSystem: "ATS",
+          maxSpeedKmh: 85,
+          minCurveRadiusM: solved.minRadiusM,
+          lengthM: solved.lengthM,
+          blockCount: 2,
+          edgeRole: "mainline",
+        });
+        // 本線・スロート・既存支線との平面交差を厳密検査（端点共有を除く）
+        for (const exEdge of existingMainAndDepotEdges) {
+          if (findCrossingWithParams(testEdge, exEdge)) return null;
+        }
+        for (const exBr of createdBranchEdges) {
+          if (findCrossingWithParams(testEdge, exBr)) return null;
+        }
+        return { ok: true, edge: testEdge, normAngle, goingEast };
+      };
+
+      // 近傍の需要都市候補をチェック
+      let bestCandIdx = -1;
+      let bestCandDist = Number.POSITIVE_INFINITY;
+      for (let ci = 0; ci < unusedBranchCandidates.length; ci++) {
+        if (usedBranchCandIdx.has(ci)) continue;
+        const cand = unusedBranchCandidates[ci];
+        const d = Math.hypot(cand.position.x - prevPort.position.x, cand.position.y - prevPort.position.y);
+        if (d < 2400 || d > 4600) continue;
+        const forwardDot =
+          ((cand.position.x - prevPort.position.x) * prevTan.x +
+            (cand.position.y - prevPort.position.y) * prevTan.y) /
+          d;
+        if (forwardDot < 0.15) continue;
+        const res = testPlacement(cand.position);
+        if (res && d < bestCandDist) {
+          bestCandDist = d;
+          bestCandIdx = ci;
+          chosenPos = { x: Math.round(cand.position.x), y: Math.round(cand.position.y) };
+          chosenName = cand.name;
+          chosenAngle = res.normAngle;
+          chosenEdge = res.edge;
+          chosenGoingEast = res.goingEast;
+        }
+      }
+      if (bestCandIdx >= 0) {
+        usedBranchCandIdx.add(bestCandIdx);
+      }
+
+      // 該当する近傍候補がなければ、外側法線方向へ自然な距離（2.6〜3.4km）で配置
+      if (!chosenPos || !chosenEdge) {
+        const angleMixes: Array<[number, number]> =
+          step === 0
+            ? [
+                [0.64, 0.77],
+                [0.45, 0.89],
+                [0.78, 0.62],
+                [0.25, 0.97],
+              ]
+            : [
+                [0.82, 0.57],
+                [0.95, 0.31],
+                [0.60, 0.80],
+                [0.35, 0.94],
+              ];
+        const hopDists = [3300, 2800, 2400];
+        outerSearch: for (const hop of hopDists) {
+          for (const [tw, nw] of angleMixes) {
+            const vx = prevTan.x * tw + nx * nw;
+            const vy = prevTan.y * tw + ny * nw;
+            const vn = Math.hypot(vx, vy) || 1;
+            const candPos = {
+              x: Math.round(Math.max(2000, Math.min(W - 2000, prevPort.position.x + (vx / vn) * hop))),
+              y: Math.round(Math.max(2000, Math.min(H - 2000, prevPort.position.y + (vy / vn) * hop))),
+            };
+            const res = testPlacement(candPos);
+            if (res) {
+              chosenPos = candPos;
+              chosenAngle = res.normAngle;
+              chosenEdge = res.edge;
+              chosenGoingEast = res.goingEast;
+              break outerSearch;
+            }
+          }
+        }
+      }
+
+      // 最終フォールバック（マップ極端狭小時の安全配置）
+      if (!chosenPos || !chosenEdge) {
+        const vx = prevTan.x * 0.4 + nx * 0.92;
+        const vy = prevTan.y * 0.4 + ny * 0.92;
+        const vn = Math.hypot(vx, vy) || 1;
+        chosenPos = {
+          x: Math.round(Math.max(2000, Math.min(W - 2000, prevPort.position.x + (vx / vn) * 2400))),
+          y: Math.round(Math.max(2000, Math.min(H - 2000, prevPort.position.y + (vy / vn) * 2400))),
+        };
+        const dx = chosenPos.x - prevPort.position.x;
+        const dy = chosenPos.y - prevPort.position.y;
+        let normAngle = Math.atan2(dy, dx);
+        if (normAngle > Math.PI / 2) normAngle -= Math.PI;
+        if (normAngle < -Math.PI / 2) normAngle += Math.PI;
+        chosenAngle = Math.max(-1.18, Math.min(1.18, normAngle));
+        chosenGoingEast = dx * Math.cos(chosenAngle) + dy * Math.sin(chosenAngle) >= 0;
+      }
+
+      // 駅名: 近傍未採用都市名があれば優先、なければ固有地名生成（新駅Nは使わない）
+      if (!chosenName) {
+        let nearestIdx = -1;
+        let nearestD = Number.POSITIVE_INFINITY;
+        for (let ci = 0; ci < unusedBranchCandidates.length; ci++) {
+          if (usedBranchCandIdx.has(ci)) continue;
+          const d = Math.hypot(
+            unusedBranchCandidates[ci].position.x - chosenPos.x,
+            unusedBranchCandidates[ci].position.y - chosenPos.y,
+          );
+          if (d < nearestD) {
+            nearestD = d;
+            nearestIdx = ci;
+          }
+        }
+        if (nearestIdx >= 0 && nearestD < 6000) {
+          usedBranchCandIdx.add(nearestIdx);
+          chosenName = unusedBranchCandidates[nearestIdx].name;
+        }
+      }
+      const brName = claimName(chosenName);
+      const distKm =
+        Math.hypot(chosenPos.x - prevPort.position.x, chosenPos.y - prevPort.position.y) / 1000;
+      cumBrKm += distKm;
+
+      const brStation = buildStationTopology(graph, {
+        id: `st-branch-${branchStationSeq++}`,
+        name: brName,
+        position: { ...chosenPos },
+        orientationRad: chosenAngle,
+        trackCount: 2,
+        arrangement: "island",
+        km: Number(cumBrKm.toFixed(2)),
+        maxSpeedKmh: 85,
+        controlSystem: "ATS",
+      });
+      graph = brStation.graph;
+
+      const brEntryPort = chosenGoingEast ? brStation.westNodes[0] : brStation.eastNodes[0];
+      const brExitPort = chosenGoingEast ? brStation.eastNodes[0] : brStation.westNodes[0];
+      const brTan = chosenGoingEast
+        ? { x: Math.cos(chosenAngle), y: Math.sin(chosenAngle) }
+        : { x: -Math.cos(chosenAngle), y: -Math.sin(chosenAngle) };
+
+      const brSolved = solveSafeEdgeGeometry(
+        prevPort.position,
+        prevTan,
+        brEntryPort.position,
+        brTan,
+        175,
       );
+      const brEdgeId = `e-branch-${branchEdgeSeq++}`;
+      const brEdge = refreshEdgeGeometry({
+        id: brEdgeId,
+        fromNodeId: prevPort.id,
+        toNodeId: brEntryPort.id,
+        p0: brSolved.p0,
+        p1: brSolved.p1,
+        p2: brSolved.p2,
+        p3: brSolved.p3,
+        tracks: 1,
+        gradePermille: 8,
+        controlSystem: "ATS",
+        maxSpeedKmh: 85,
+        minCurveRadiusM: brSolved.minRadiusM,
+        lengthM: brSolved.lengthM,
+        blockCount: 2,
+        edgeRole: "mainline",
+      });
+
+      const brSegCount = Math.max(2, Math.min(6, Math.round(brEdge.lengthM / 1800)));
+      const brSignals: TrackSignal[] = [];
+      for (let s = 1; s < brSegCount; s++) {
+        const tPos = Number((s / brSegCount).toFixed(2));
+        brSignals.push(
+          {
+            id: `sig-${sigSeq++}`,
+            name: `支下${s}`,
+            edgeId: brEdgeId,
+            t: tPos,
+            direction: "forward",
+            aspectConfig: createSignalAspectConfig("3-aspect"),
+            kind: "block",
+          },
+          {
+            id: `sig-${sigSeq++}`,
+            name: `支上${brSegCount - s}`,
+            edgeId: brEdgeId,
+            t: tPos,
+            direction: "backward",
+            aspectConfig: createSignalAspectConfig("3-aspect"),
+            kind: "block",
+          },
+        );
+      }
+
+      createdBranchEdges.push(brEdge);
+      graph = {
+        ...graph,
+        edges: [...graph.edges, brEdge],
+        signals: [...(graph.signals ?? []), ...brSignals],
+      };
+
+      prevPort = brExitPort;
+      prevTan = brTan;
     }
-    graph = {
-      ...graph,
-      edges: [...graph.edges, brEdge],
-      signals: [...(graph.signals ?? []), ...brSignals],
-    };
   }
 
   // 複数番線駅の各ホーム出口（epe / epw）に、外部接続方向を保持する出発信号機を自動設置する
@@ -1142,6 +1428,185 @@ function hasIntervalConflict(
 }
 
 /**
+ * 支線専用端ホーム（e-branch-* が直接接続するハブ駅番線ノード ID）を抽出する。
+ * 本線列車の番線選定から除外することで、支線シャトルと本線列車の番線競合を防止する。
+ */
+function detectDedicatedBranchPlatformIds(graph: TrackGraph): Set<string> {
+  const result = new Set<string>();
+  const branchPortIds = new Set<string>();
+  for (const e of graph.edges) {
+    if (e.id.startsWith("e-branch-")) {
+      branchPortIds.add(e.fromNodeId);
+      branchPortIds.add(e.toNodeId);
+    }
+  }
+  if (branchPortIds.size === 0) return result;
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  for (const portId of branchPortIds) {
+    const port = nodeById.get(portId);
+    if (!port || !port.stationGroupId || port.stationGroupId.startsWith("st-branch")) continue;
+    const platNum = port.platformNumber;
+    if (!platNum) continue;
+    const center = graph.nodes.find(
+      (n) =>
+        n.stationGroupId === port.stationGroupId &&
+        n.kind === "station" &&
+        n.platformNumber === platNum,
+    );
+    if (center) result.add(center.id);
+  }
+  return result;
+}
+
+interface BranchChainInfo {
+  hubGroup: ReturnType<typeof getStationDisplayGroups>[number];
+  hubPort: TrackNode;
+  chainGroups: Array<ReturnType<typeof getStationDisplayGroups>[number]>;
+  chainNodes: TrackNode[];
+}
+
+/**
+ * 複数の支線・複数駅の支線（hub → br1 → br2 → ...）を連結鎖として検出し、
+ * ハブ駅の接続端ホームと各支線駅の代表ホーム列を返す。
+ */
+function detectBranchChains(
+  graph: TrackGraph,
+  mainGroups: ReturnType<typeof getStationDisplayGroups>,
+  branchGroups: ReturnType<typeof getStationDisplayGroups>,
+  getCachedPath: (fromId: string, toId: string) => ReturnType<typeof computeRoutePathWithWaypoints>,
+): BranchChainInfo[] {
+  if (branchGroups.length === 0 || mainGroups.length === 0) return [];
+  const mainGroupIds = new Set(mainGroups.map((g) => g.id));
+  const branchGroupById = new Map(branchGroups.map((g) => [g.id, g]));
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+
+  // 駅グループ間の直接隣接関係（支線駅↔支線駅、本線ハブ↔支線駅）を構築
+  const adjBranch = new Map<string, Set<string>>();
+  const hubCandidatesForBranch = new Map<string, Array<{ hubGroupId: string; hubPortNodeId: string }>>();
+
+  const groupOfNode = (nodeId: string): string | null => {
+    const nd = nodeById.get(nodeId);
+    return nd?.stationGroupId ?? null;
+  };
+
+  for (const e of graph.edges) {
+    if (e.edgeRole === "platform" || e.edgeRole === "stabling") continue;
+    const gA = groupOfNode(e.fromNodeId);
+    const gB = groupOfNode(e.toNodeId);
+    if (!gA || !gB || gA === gB) continue;
+    const aIsBr = branchGroupById.has(gA);
+    const bIsBr = branchGroupById.has(gB);
+    if (aIsBr && bIsBr) {
+      if (!adjBranch.has(gA)) adjBranch.set(gA, new Set());
+      if (!adjBranch.has(gB)) adjBranch.set(gB, new Set());
+      adjBranch.get(gA)!.add(gB);
+      adjBranch.get(gB)!.add(gA);
+    } else if (aIsBr && mainGroupIds.has(gB)) {
+      const port = nodeById.get(e.toNodeId);
+      const center = port?.platformNumber
+        ? graph.nodes.find((n) => n.stationGroupId === gB && n.kind === "station" && n.platformNumber === port.platformNumber)
+        : undefined;
+      const list = hubCandidatesForBranch.get(gA) ?? [];
+      list.push({ hubGroupId: gB, hubPortNodeId: center?.id ?? mainGroups.find((m) => m.id === gB)!.representativeNodeId });
+      hubCandidatesForBranch.set(gA, list);
+    } else if (bIsBr && mainGroupIds.has(gA)) {
+      const port = nodeById.get(e.fromNodeId);
+      const center = port?.platformNumber
+        ? graph.nodes.find((n) => n.stationGroupId === gA && n.kind === "station" && n.platformNumber === port.platformNumber)
+        : undefined;
+      const list = hubCandidatesForBranch.get(gB) ?? [];
+      list.push({ hubGroupId: gA, hubPortNodeId: center?.id ?? mainGroups.find((m) => m.id === gA)!.representativeNodeId });
+      hubCandidatesForBranch.set(gB, list);
+    }
+  }
+
+  const visited = new Set<string>();
+  const chains: BranchChainInfo[] = [];
+
+  for (const br of branchGroups) {
+    if (visited.has(br.id)) continue;
+    // BFS で連結成分を収集
+    const comp: string[] = [];
+    const q = [br.id];
+    visited.add(br.id);
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      comp.push(cur);
+      for (const nxt of adjBranch.get(cur) ?? []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+
+    // ハブに直結している支線入口駅を探す
+    let entryBrId = comp.find((id) => (hubCandidatesForBranch.get(id)?.length ?? 0) > 0);
+    let hubGroup: ReturnType<typeof getStationDisplayGroups>[number] | null = null;
+    let hubPort: TrackNode | null = null;
+
+    if (entryBrId) {
+      const cand = hubCandidatesForBranch.get(entryBrId)![0];
+      hubGroup = mainGroups.find((g) => g.id === cand.hubGroupId) ?? null;
+      hubPort = nodeById.get(cand.hubPortNodeId) ?? null;
+    }
+
+    // 手動配線などで中間ジャンクションを挟んでいる場合のフォールバック: 最短往復経路のハブを探索
+    if (!hubGroup || !hubPort) {
+      let bestRoundTripM = Number.POSITIVE_INFINITY;
+      for (const brId of comp) {
+        const bg = branchGroupById.get(brId)!;
+        const brHome = nodeById.get(bg.representativeNodeId);
+        if (!brHome) continue;
+        for (const mg of mainGroups) {
+          for (const nid of mg.nodeIds) {
+            const pOut = getCachedPath(brHome.id, nid);
+            const pIn = getCachedPath(nid, brHome.id);
+            if (!pOut || !pIn) continue;
+            const totalM =
+              pOut.reduce((s, st) => s + st.edge.lengthM, 0) +
+              pIn.reduce((s, st) => s + st.edge.lengthM, 0);
+            if (totalM < bestRoundTripM) {
+              bestRoundTripM = totalM;
+              entryBrId = brId;
+              hubGroup = mg;
+              hubPort = nodeById.get(nid) ?? null;
+            }
+          }
+        }
+      }
+    }
+    if (!entryBrId || !hubGroup || !hubPort) continue;
+
+    // entryBrId から奥側終端まで BFS 順に並べる
+    const orderedIds: string[] = [];
+    const seenOrder = new Set<string>([entryBrId]);
+    const oq = [entryBrId];
+    while (oq.length > 0) {
+      const cur = oq.shift()!;
+      orderedIds.push(cur);
+      for (const nxt of adjBranch.get(cur) ?? []) {
+        if (!seenOrder.has(nxt)) {
+          seenOrder.add(nxt);
+          oq.push(nxt);
+        }
+      }
+    }
+    const chainGroups = orderedIds
+      .map((id) => branchGroupById.get(id))
+      .filter((g): g is ReturnType<typeof getStationDisplayGroups>[number] => Boolean(g));
+    const chainNodes = chainGroups
+      .map((g) => nodeById.get(g.representativeNodeId))
+      .filter((n): n is TrackNode => Boolean(n));
+    if (chainNodes.length === 0) continue;
+
+    chains.push({ hubGroup, hubPort, chainGroups, chainNodes });
+  }
+
+  return chains;
+}
+
+/**
  * 既存路線網（任意の手動編集・単線・平面交差・複数支線を含む）に対して、
  * 資源予約型スケジューラで 03:00〜26:00 終日ダイヤ（始発05時台〜終電24時台、支線増発、
  * ラッシュ停車時分延長・交互発着・待避/緩急接続・開始遅延ゼロ・fatal競合ゼロ）を自動生成する。
@@ -1186,17 +1651,22 @@ export function autoGenerateTimetable(
     }
   }
 
+  const dedicatedBranchPlatIds = detectDedicatedBranchPlatformIds(graph);
+
   const getGroupNodes = (g: (typeof mainGroups)[number]) =>
     g.nodeIds
       .map((id) => graph.nodes.find((n) => n.id === id))
-      .filter((n): n is TrackNode => Boolean(n));
+      .filter((n): n is TrackNode => Boolean(n))
+      .sort((a, b) => (a.platformNumber ?? 1) - (b.platformNumber ?? 1));
 
   const pickPlatform = (
     g: (typeof mainGroups)[number],
     dir: "outbound" | "inbound",
     useSiding = false,
   ): TrackNode | null => {
-    const members = getGroupNodes(g);
+    const allMembers = getGroupNodes(g);
+    const nonBranch = allMembers.filter((m) => !dedicatedBranchPlatIds.has(m.id));
+    const members = nonBranch.length >= 2 ? nonBranch : allMembers;
     if (members.length === 0) return null;
     if (members.length === 1) return members[0];
     if (dir === "outbound") {
@@ -1878,30 +2348,14 @@ export function autoGenerateTimetable(
     }
   }
 
-  // 3) 支線シャトル（全検出支線について最短実経路長の隣接ハブ駅へ 05:15〜24:15 に大幅増発）
+  // 3) 支線シャトル（複数駅支線チェーンにも対応し、各支線ごとに端ホーム↔終端駅を 05:18〜24:10 往復）
+  const branchChains = detectBranchChains(graph, mainGroups, branchGroups, getCachedPath);
   let brIdx = 1;
-  for (const br of branchGroups) {
-    const brHome = graph.nodes.find((n) => n.id === br.representativeNodeId);
-    if (!brHome) continue;
-    let hubGroup: (typeof mainGroups)[number] | null = null;
-    let hubPort: TrackNode | null = null;
-    let bestRoundTripM = Number.POSITIVE_INFINITY;
-    for (const mg of mainGroups) {
-      for (const node of getGroupNodes(mg)) {
-        const pOut = getCachedPath(brHome.id, node.id);
-        const pIn = getCachedPath(node.id, brHome.id);
-        if (!pOut || !pIn) continue;
-        const lenOut = pOut.reduce((sum, st) => sum + st.edge.lengthM, 0);
-        const lenIn = pIn.reduce((sum, st) => sum + st.edge.lengthM, 0);
-        const totalM = lenOut + lenIn;
-        if (totalM < bestRoundTripM) {
-          bestRoundTripM = totalM;
-          hubGroup = mg;
-          hubPort = node;
-        }
-      }
-    }
-    if (!hubGroup || !hubPort) continue;
+  for (const chain of branchChains) {
+    const { hubGroup, hubPort, chainGroups, chainNodes } = chain;
+    const endGroup = chainGroups[chainGroups.length - 1];
+    const inSeq = [...chainNodes].reverse().concat([hubPort]);
+    const outSeq = [hubPort, ...chainNodes];
 
     const setId = `F${20 + brIdx}`;
     const dutyNumber = `${20 + brIdx}運用`;
@@ -1931,16 +2385,16 @@ export function autoGenerateTimetable(
       const inLeg = buildScheduledLeg({
         id: `tr-${setId}-in-${k + 1}`,
         number: `${500 + brIdx * 100 + k * 2 + 2}M`,
-        name: `支線普通（${br.name}→${hubGroup.name}）`,
+        name: `支線普通（${endGroup.name}→${hubGroup.name}）`,
         trainClass: "local",
         direction: "inbound",
-        seqNodes: [brHome, hubPort],
+        seqNodes: inSeq,
         departSec: targetDep,
         cars: 2,
         trainsetId: setId,
         dutyNumber,
         dutyOrder: order++,
-        expectedTailLayoverSec: 280,
+        expectedTailLayoverSec: 260,
       });
       if (!inLeg) break;
       brChain.push(inLeg);
@@ -1949,10 +2403,10 @@ export function autoGenerateTimetable(
       const outLeg = buildScheduledLeg({
         id: `tr-${setId}-out-${k + 1}`,
         number: `${500 + brIdx * 100 + k * 2 + 1}M`,
-        name: `支線普通（${hubGroup.name}→${br.name}）`,
+        name: `支線普通（${hubGroup.name}→${endGroup.name}）`,
         trainClass: "local",
         direction: "outbound",
-        seqNodes: [hubPort, brHome],
+        seqNodes: outSeq,
         departSec: inArrSec + 240,
         cars: 2,
         trainsetId: setId,
@@ -2015,148 +2469,678 @@ export function autoGenerateTimetable(
 }
 
 /**
- * パターン式・都市高密度終日ダイヤ（日中 8〜10 分間隔・ラッシュ 4〜6 分間隔）を生成する。
- * 複線専用レール上で致命競合ゼロ（fatal=0）となるよう下り/上り番線を厳密分離し、
- * 普通・快速の混在および終日 05:00〜24:00 営業列車を構築する。
+ * パターン式・都市高密度終日ダイヤ（日中 8〜10 分間隔・ラッシュ 5〜6 分間隔）を生成する。
+ * 両端車両基地（depot-west / depot-east）から出庫回送→両端シーサス経由の交互番線折返し循環→入庫回送
+ * まで一貫運用し、ターミナル同一番線への重複留置ゼロ・支線シャトル完備・致命競合ゼロ（fatal=0）を保証する。
  */
 function autoGenerateUrbanDenseTimetable(
   graph: TrackGraph,
   options?: TimetableAutogenOptions,
 ): Timetable {
   const endSec = TIMETABLE_MAX_SEC;
-  const stationGroups = getStationDisplayGroups(graph)
-    .filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"))
+  const groups = getStationDisplayGroups(graph);
+  const stationGroups = groups.filter((g) => g.kind === "station");
+  const depotGroups = groups.filter((g) => g.kind === "depot");
+
+  const mainGroups = stationGroups
+    .filter((g) => !g.id.startsWith("st-branch"))
     .sort((a, b) => a.km - b.km);
-  if (stationGroups.length < 2) {
+  const branchGroups = stationGroups.filter((g) => g.id.startsWith("st-branch"));
+  if (mainGroups.length < 2) {
     return { startSec: 5 * 3600, endSec, trains: [] };
   }
 
-  const outNodes: TrackNode[] = [];
-  const inNodes: TrackNode[] = [];
-  for (const g of stationGroups) {
-    const members = g.nodeIds
-      .map((id) => graph.nodes.find((nd) => nd.id === id))
-      .filter((nd): nd is TrackNode => Boolean(nd))
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const dedicatedBranchPlatIds = detectDedicatedBranchPlatformIds(graph);
+
+  const getGroupNodes = (g: (typeof groups)[number]) =>
+    g.nodeIds
+      .map((id) => nodeById.get(id))
+      .filter((n): n is TrackNode => Boolean(n))
       .sort((a, b) => (a.platformNumber ?? 1) - (b.platformNumber ?? 1));
-    if (members.length === 0) continue;
-    outNodes.push(members[0]);
-    inNodes.push(members[members.length - 1]);
-  }
-  const inNodesRev = [...inNodes].reverse();
 
-  const legSecOut: number[] = [];
-  for (let i = 0; i < outNodes.length - 1; i++) {
-    const p = computeRoutePathWithWaypoints(graph, outNodes[i].id, outNodes[i + 1].id, [], { allowSwitchback: false });
-    legSecOut.push(
+  const pickMainPlatform = (g: (typeof mainGroups)[number], dir: "outbound" | "inbound"): TrackNode | null => {
+    const all = getGroupNodes(g);
+    const nonBr = all.filter((m) => !dedicatedBranchPlatIds.has(m.id));
+    const list = nonBr.length >= 2 ? nonBr : all;
+    if (list.length === 0) return null;
+    return dir === "outbound" ? list[0] : list[list.length - 1];
+  };
+
+  const pathCache = new Map<string, ReturnType<typeof computeRoutePathWithWaypoints>>();
+  const getCachedPath = (fromId: string, toId: string) => {
+    const k = `${fromId}>${toId}`;
+    if (!pathCache.has(k)) {
+      pathCache.set(k, computeRoutePathWithWaypoints(graph, fromId, toId, [], { allowSwitchback: false }));
+    }
+    return pathCache.get(k) ?? null;
+  };
+
+  // 平面交差索引（両渡り線シーサス等での同時通過回避）
+  const crossingsByEdge = new Map<string, Array<{ crossingKey: string; frac: number }>>();
+  for (let i = 0; i < graph.edges.length; i++) {
+    const eA = graph.edges[i];
+    for (let j = i + 1; j < graph.edges.length; j++) {
+      const eB = graph.edges[j];
+      const hit = findCrossingWithParams(eA, eB);
+      if (!hit) continue;
+      const key = eA.id < eB.id ? `${eA.id}|${eB.id}` : `${eB.id}|${eA.id}`;
+      const lA = crossingsByEdge.get(eA.id) ?? [];
+      lA.push({ crossingKey: key, frac: hit.tA });
+      crossingsByEdge.set(eA.id, lA);
+      const lB = crossingsByEdge.get(eB.id) ?? [];
+      lB.push({ crossingKey: key, frac: hit.tB });
+      crossingsByEdge.set(eB.id, lB);
+    }
+  }
+
+  const westGroup = mainGroups[0];
+  const eastGroup = mainGroups[mainGroups.length - 1];
+  const midOutNodes = mainGroups
+    .slice(1, mainGroups.length - 1)
+    .map((g) => pickMainPlatform(g, "outbound"))
+    .filter((n): n is TrackNode => Boolean(n));
+  const midInNodes = [...mainGroups]
+    .reverse()
+    .slice(1, mainGroups.length - 1)
+    .map((g) => pickMainPlatform(g, "inbound"))
+    .filter((n): n is TrackNode => Boolean(n));
+
+  const westDepot = depotGroups[0];
+  const eastDepot = depotGroups.length > 1 ? depotGroups[depotGroups.length - 1] : undefined;
+  const westSlots = westDepot ? getGroupNodes(westDepot) : [];
+  const eastSlots = eastDepot ? getGroupNodes(eastDepot) : [];
+
+  const nextOutAfterWest = midOutNodes[0] ?? pickMainPlatform(eastGroup, "outbound")!;
+  const prevInBeforeWest = midInNodes[midInNodes.length - 1] ?? pickMainPlatform(eastGroup, "inbound")!;
+  const prevOutBeforeEast = midOutNodes[midOutNodes.length - 1] ?? pickMainPlatform(westGroup, "outbound")!;
+  const nextInAfterEast = midInNodes[0] ?? pickMainPlatform(westGroup, "inbound")!;
+
+  const westAll = getGroupNodes(westGroup);
+  const eastAll = getGroupNodes(eastGroup);
+  const westTurnPlats = westAll.filter(
+    (p) =>
+      Boolean(getCachedPath(p.id, nextOutAfterWest.id)) &&
+      Boolean(getCachedPath(prevInBeforeWest.id, p.id)) &&
+      (westSlots.length === 0 ||
+        (Boolean(getCachedPath(westSlots[0].id, p.id)) && Boolean(getCachedPath(p.id, westSlots[0].id)))),
+  );
+  const eastTurnPlats = eastAll.filter(
+    (p) =>
+      Boolean(getCachedPath(prevOutBeforeEast.id, p.id)) &&
+      Boolean(getCachedPath(p.id, nextInAfterEast.id)) &&
+      (eastSlots.length === 0 ||
+        (Boolean(getCachedPath(eastSlots[0].id, p.id)) && Boolean(getCachedPath(p.id, eastSlots[0].id)))),
+  );
+  const usableWestPlats = westTurnPlats.length > 0 ? westTurnPlats : [pickMainPlatform(westGroup, "outbound")!];
+  const usableEastPlats = eastTurnPlats.length > 0 ? eastTurnPlats : [pickMainPlatform(eastGroup, "inbound")!];
+
+  // 物理所要時間キャッシュ
+  const legSecCache = new Map<string, number>();
+  const getLegSec = (fromId: string, toId: string, cls: TrainClass): number => {
+    const k = `${fromId}>${toId}:${cls}`;
+    const hit = legSecCache.get(k);
+    if (hit !== undefined) return hit;
+    const p = getCachedPath(fromId, toId);
+    const sec =
       p && p.length > 0
-        ? computePhysicsLegTravelSec(p, "local", true, true, 12 * 3600)
-        : 150,
-    );
-  }
-  const legSecIn: number[] = [];
-  for (let i = 0; i < inNodesRev.length - 1; i++) {
-    const p = computeRoutePathWithWaypoints(graph, inNodesRev[i].id, inNodesRev[i + 1].id, [], { allowSwitchback: false });
-    legSecIn.push(
-      p && p.length > 0
-        ? computePhysicsLegTravelSec(p, "local", true, true, 12 * 3600)
-        : 150,
-    );
+        ? computePhysicsLegTravelSec(p, cls, true, true, 12 * 3600)
+        : 150;
+    legSecCache.set(k, sec);
+    return sec;
+  };
+
+  const timeline = createResourceTimeline();
+  type BookingItem = {
+    kind: "plat" | "edge" | "xing";
+    key: string;
+    start: number;
+    end: number;
+    dir?: "forward" | "backward";
+    trainsetId?: string;
+  };
+
+  const evalUrbanBooking = (
+    stops: TrainStop[],
+    legPaths: Array<NonNullable<ReturnType<typeof computeRoutePathWithWaypoints>>>,
+    shiftSec: number,
+    trainsetId: string,
+    prevArrSec?: number,
+    tailLayoverSec = 0,
+  ): { ok: boolean; bookings: BookingItem[] } => {
+    const bookings: BookingItem[] = [];
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      if (!s.pass) {
+        const gId = getNodeGroupId(graph, s.nodeId);
+        const key = `${gId}:${s.platform}`;
+        const st =
+          i === 0 && prevArrSec !== undefined
+            ? Math.min(s.arrivalSec + shiftSec, prevArrSec)
+            : s.arrivalSec + shiftSec;
+        const en =
+          i === stops.length - 1
+            ? s.departureSec + shiftSec + tailLayoverSec
+            : s.departureSec + shiftSec;
+        if (hasIntervalConflict(timeline.platforms.get(key), st, en, 30, undefined, trainsetId)) {
+          return { ok: false, bookings: [] };
+        }
+        bookings.push({ kind: "plat", key, start: st, end: en, trainsetId });
+      }
+      if (i < legPaths.length) {
+        const p = legPaths[i];
+        const tStart = stops[i].departureSec + shiftSec;
+        const tEnd = stops[i + 1].arrivalSec + shiftSec;
+        const totalLen = Math.max(1, p.reduce((sum, st) => sum + Math.max(1, st.edge.lengthM), 0));
+        let acc = 0;
+        for (const step of p) {
+          const frac0 = acc / totalLen;
+          acc += Math.max(1, step.edge.lengthM);
+          const frac1 = acc / totalLen;
+          const eSt = tStart + (tEnd - tStart) * frac0;
+          const eEn = tStart + (tEnd - tStart) * frac1;
+          const dir: "forward" | "backward" = step.reversed ? "backward" : "forward";
+          if (
+            step.edge.tracks === 1 &&
+            step.edge.edgeRole !== "platform" &&
+            step.edge.edgeRole !== "stabling"
+          ) {
+            if (
+              hasIntervalConflict(timeline.edges.get(step.edge.id), eSt, eEn, 45, {
+                dir,
+                tracks: 1,
+                sameDirBufferSec: 30,
+              })
+            ) {
+              return { ok: false, bookings: [] };
+            }
+            bookings.push({ kind: "edge", key: step.edge.id, start: eSt, end: eEn, dir });
+          }
+          const xings = crossingsByEdge.get(step.edge.id);
+          if (xings) {
+            for (const x of xings) {
+              const xt = eSt + (eEn - eSt) * (step.reversed ? 1 - x.frac : x.frac);
+              if (hasIntervalConflict(timeline.crossings.get(x.crossingKey), xt - 22, xt + 22, 30)) {
+                return { ok: false, bookings: [] };
+              }
+              bookings.push({ kind: "xing", key: x.crossingKey, start: xt - 22, end: xt + 22 });
+            }
+          }
+        }
+      }
+    }
+    return { ok: true, bookings };
+  };
+
+  const commitUrbanBookings = (bookings: BookingItem[]) => {
+    for (const b of bookings) {
+      if (b.kind === "plat") pushInterval(timeline.platforms, b.key, { start: b.start, end: b.end, trainsetId: b.trainsetId });
+      else if (b.kind === "edge") pushInterval(timeline.edges, b.key, { start: b.start, end: b.end, dir: b.dir });
+      else pushInterval(timeline.crossings, b.key, { start: b.start, end: b.end });
+    }
+  };
+
+  const buildUrbanLeg = (args: {
+    id: string;
+    number: string;
+    name: string;
+    trainClass: TrainClass;
+    direction: "outbound" | "inbound";
+    seqNodes: TrackNode[];
+    departSec: number;
+    cars: number;
+    trainsetId: string;
+    dutyNumber: string;
+    dutyOrder: number;
+    originDepotNodeId?: string;
+    returnDepotNodeId?: string;
+    isDeadhead?: boolean;
+    prevArrSec?: number;
+    tailLayoverSec?: number;
+    maxShiftSteps?: number;
+    shiftStepSec?: number;
+    dryRun?: boolean;
+  }): { leg: TrainSchedule; bookings: BookingItem[]; shiftSec: number } | null => {
+    const { seqNodes } = args;
+    if (seqNodes.length < 2) return null;
+    const legPaths: Array<NonNullable<ReturnType<typeof computeRoutePathWithWaypoints>>> = [];
+    const baseStops: TrainStop[] = [];
+    let cur = args.departSec;
+    for (let i = 0; i < seqNodes.length; i++) {
+      const nd = seqNodes[i];
+      const isEnd = i === 0 || i === seqNodes.length - 1;
+      if (i > 0) {
+        const p = getCachedPath(seqNodes[i - 1].id, nd.id);
+        if (!p || p.length === 0) return null;
+        legPaths.push(p);
+        cur += getLegSec(seqNodes[i - 1].id, nd.id, args.trainClass);
+      }
+      const arr = cur;
+      const dwell = args.isDeadhead ? (isEnd ? 20 : 0) : isEnd ? 30 : 28;
+      const dep = arr + dwell;
+      cur = dep;
+      baseStops.push({
+        nodeId: nd.id,
+        arrivalSec: arr,
+        departureSec: dep,
+        pass: false,
+        platform: nd.platformNumber ?? 1,
+      });
+    }
+
+    const maxSteps = args.maxShiftSteps ?? 10;
+    const stepSec = args.shiftStepSec ?? 45;
+    for (let stIdx = 0; stIdx <= maxSteps; stIdx++) {
+      const shift = stIdx * stepSec;
+      const lastArr = baseStops[baseStops.length - 1].arrivalSec + shift;
+      if (lastArr > endSec - 60) return null;
+      const check = evalUrbanBooking(
+        baseStops,
+        legPaths,
+        shift,
+        args.trainsetId,
+        args.prevArrSec,
+        args.tailLayoverSec ?? 0,
+      );
+      if (!check.ok) continue;
+      const shiftedStops = baseStops.map((s) => ({
+        ...s,
+        arrivalSec: s.arrivalSec + shift,
+        departureSec: s.departureSec + shift,
+      }));
+      const leg: TrainSchedule = {
+        id: args.id,
+        number: args.number,
+        name: args.name,
+        trainClass: args.trainClass,
+        direction: args.direction,
+        cars: args.cars,
+        capacity: args.isDeadhead ? 0 : args.cars * 145,
+        trainsetId: args.trainsetId,
+        dutyNumber: args.dutyNumber,
+        dutyOrder: args.dutyOrder,
+        originDepotNodeId: args.originDepotNodeId,
+        returnDepotNodeId: args.returnDepotNodeId,
+        isDeadhead: args.isDeadhead,
+        stops: shiftedStops,
+      };
+      if (!args.dryRun) {
+        commitUrbanBookings(check.bookings);
+      }
+      return { leg, bookings: check.bookings, shiftSec: shift };
+    }
+    return null;
+  };
+
+  interface FleetUnit {
+    setId: string;
+    dutyNumber: string;
+    home: "west" | "east";
+    slotNode: TrackNode;
+    state: "in_depot" | "at_west" | "at_east" | "returned";
+    readySec: number;
+    currentNode: TrackNode | null;
+    order: number;
+    trips: TrainSchedule[];
   }
 
-  const daytimeHw = Math.max(300, Math.round((options?.daytimeHeadwayMin ?? 9) * 60));
-  const rushHw = Math.max(240, Math.round((options?.rushHeadwayMin ?? 6) * 60));
-  const trains: TrainSchedule[] = [];
-  let seq = 1;
+  const fleet: FleetUnit[] = [];
+  let setSeq = 1;
+  for (const slot of westSlots) {
+    const id = `F${String(setSeq).padStart(2, "0")}`;
+    fleet.push({
+      setId: id,
+      dutyNumber: `${String(setSeq).padStart(2, "0")}運用`,
+      home: "west",
+      slotNode: slot,
+      state: "in_depot",
+      readySec: 0,
+      currentNode: null,
+      order: 1,
+      trips: [],
+    });
+    setSeq++;
+  }
+  for (const slot of eastSlots) {
+    const id = `F${String(setSeq).padStart(2, "0")}`;
+    fleet.push({
+      setId: id,
+      dutyNumber: `${String(setSeq).padStart(2, "0")}運用`,
+      home: "east",
+      slotNode: slot,
+      state: "in_depot",
+      readySec: 0,
+      currentNode: null,
+      order: 1,
+      trips: [],
+    });
+    setSeq++;
+  }
 
-  for (let t = 5 * 3600; t <= 23.5 * 3600 && trains.length < 240; ) {
+  // 発車イベント列を 05:00〜22:15 の範囲で生成（日中 8〜10 分、ラッシュ 5〜6 分間隔）
+  const daytimeHw = Math.max(360, Math.round((options?.daytimeHeadwayMin ?? 8) * 60));
+  const rushHw = Math.max(300, Math.round((options?.rushHeadwayMin ?? 6) * 60));
+  interface DispatchEvent {
+    timeSec: number;
+    dir: "outbound" | "inbound";
+  }
+  const events: DispatchEvent[] = [];
+  for (let t = 5 * 3600; t <= 22 * 3600 + 15 * 60; ) {
     const h = t / 3600;
     const isRush = (h >= 7 && h < 9.5) || (h >= 17 && h < 20);
-    const hw = isRush ? rushHw : h >= 9.5 && h < 17 ? daytimeHw : 1200;
-    // 2線区間（待避線のない区間）では同一種別の等間隔パターンにして fatal 競合ゼロを保つ
-    const hasQuad = graph.edges.filter((e) => e.edgeRole === "mainline").length > (stationGroups.length - 1) * 2;
-    const isRapid = hasQuad && stationGroups.length >= 6 && seq % 3 === 0;
-
-    // 下り
-    {
-      let cur = t;
-      const stops: TrainStop[] = outNodes.map((nd, idx) => {
-        const isEnd = idx === 0 || idx === outNodes.length - 1;
-        const pass = isRapid && !isEnd && idx % 2 === 1;
-        if (idx > 0) cur += isRapid ? Math.max(60, Math.round(legSecOut[idx - 1] * 0.85)) : legSecOut[idx - 1];
-        const arr = cur;
-        const dep = pass ? cur : cur + 30;
-        cur = dep;
-        return {
-          nodeId: nd.id,
-          arrivalSec: arr,
-          departureSec: dep,
-          pass,
-          passTimeSpecified: pass ? false : undefined,
-          platform: nd.platformNumber ?? 1,
-        };
-      });
-      if (stops[stops.length - 1].arrivalSec <= endSec) {
-        trains.push({
-          id: `tr-ud-o-${seq}`,
-          number: `${isRapid ? 300 : 100 + seq * 2 - 1}${isRapid ? seq * 2 - 1 : ""}M`,
-          name: `${isRapid ? "快速" : "普通"} 下り`,
-          trainClass: isRapid ? "rapid" : "local",
-          direction: "outbound",
-          cars: 6,
-          capacity: 870,
-          stops,
-        });
-      }
-    }
-
-    // 上り（少しオフセットして見やすく）
-    {
-      let cur = t + Math.round(hw * 0.45);
-      const stops: TrainStop[] = inNodesRev.map((nd, idx) => {
-        const isEnd = idx === 0 || idx === inNodesRev.length - 1;
-        const pass = isRapid && !isEnd && idx % 2 === 1;
-        if (idx > 0) cur += isRapid ? Math.max(60, Math.round(legSecIn[idx - 1] * 0.85)) : legSecIn[idx - 1];
-        const arr = cur;
-        const dep = pass ? cur : cur + 30;
-        cur = dep;
-        return {
-          nodeId: nd.id,
-          arrivalSec: arr,
-          departureSec: dep,
-          pass,
-          passTimeSpecified: pass ? false : undefined,
-          platform: nd.platformNumber ?? 2,
-        };
-      });
-      if (stops[stops.length - 1].arrivalSec <= endSec) {
-        trains.push({
-          id: `tr-ud-i-${seq}`,
-          number: `${isRapid ? 300 : 100 + seq * 2}${isRapid ? seq * 2 : ""}M`,
-          name: `${isRapid ? "快速" : "普通"} 上り`,
-          trainClass: isRapid ? "rapid" : "local",
-          direction: "inbound",
-          cars: 6,
-          capacity: 870,
-          stops,
-        });
-      }
-    }
-
+    const hw = isRush ? rushHw : h >= 9.5 && h < 17 ? daytimeHw : 1080;
+    events.push({ timeSec: t, dir: "outbound" });
+    events.push({ timeSec: t + Math.round(hw * 0.5), dir: "inbound" });
     t += hw;
-    seq++;
+  }
+  events.sort((a, b) => a.timeSec - b.timeSec);
+
+  let outNumSeq = 1;
+  let inNumSeq = 1;
+  let dhNumSeq = 1;
+  let westPlatRot = 0;
+  let eastPlatRot = 0;
+
+  const pickBestEndPlatform = (
+    cands: TrackNode[],
+    rotIdx: number,
+    builder: (endPlat: TrackNode) => ReturnType<typeof buildUrbanLeg>,
+  ): { res: NonNullable<ReturnType<typeof buildUrbanLeg>>; plat: TrackNode } | null => {
+    let best: { res: NonNullable<ReturnType<typeof buildUrbanLeg>>; plat: TrackNode } | null = null;
+    for (let k = 0; k < cands.length; k++) {
+      const plat = cands[(rotIdx + k) % cands.length];
+      const trial = builder(plat);
+      if (!trial) continue;
+      if (!best || trial.shiftSec < best.res.shiftSec) {
+        best = { res: trial, plat };
+        if (trial.shiftSec === 0) break;
+      }
+    }
+    return best;
+  };
+
+  for (const ev of events) {
+    const isOut = ev.dir === "outbound";
+    const neededState = isOut ? "at_west" : "at_east";
+    const homeSide: "west" | "east" = isOut ? "west" : "east";
+    const startPlats = isOut ? usableWestPlats : usableEastPlats;
+    const endPlats = isOut ? usableEastPlats : usableWestPlats;
+
+    // 1) すでに該当ターミナルに待機中の編成（折返し最小 240 秒確保）を FIFO で再利用
+    let unit = fleet
+      .filter((u) => u.state === neededState && u.readySec <= ev.timeSec - 240 && u.currentNode)
+      .sort((a, b) => a.readySec - b.readySec)[0];
+
+    // 2) 待機中編成がなければ、該当ターミナル側車庫から新規編成を出庫回送
+    if (!unit) {
+      const fresh = fleet.find((u) => u.state === "in_depot" && u.home === homeSide);
+      if (!fresh) continue;
+
+      const rot = isOut ? westPlatRot++ : eastPlatRot++;
+      let pulledOut = false;
+      for (let k = 0; k < startPlats.length; k++) {
+        const startPlat = startPlats[(rot + k) % startPlats.length];
+        const dhRunSec = getLegSec(fresh.slotNode.id, startPlat.id, "deadhead");
+        const dhDep = Math.max(TIMETABLE_MIN_SEC, ev.timeSec - dhRunSec - 180);
+        const dhRes = buildUrbanLeg({
+          id: `tr-${fresh.setId}-dhout`,
+          number: `回${800 + dhNumSeq * 2 + (isOut ? 1 : 0)}M`,
+          name: `${(isOut ? westDepot : eastDepot)?.name ?? "車庫"}→${(isOut ? westGroup : eastGroup).name} 出庫回送`,
+          trainClass: "deadhead",
+          direction: ev.dir,
+          seqNodes: [fresh.slotNode, startPlat],
+          departSec: dhDep,
+          cars: 6,
+          trainsetId: fresh.setId,
+          dutyNumber: fresh.dutyNumber,
+          dutyOrder: fresh.order,
+          originDepotNodeId: fresh.slotNode.id,
+          returnDepotNodeId: fresh.slotNode.id,
+          isDeadhead: true,
+          tailLayoverSec: 180,
+          maxShiftSteps: 6,
+          shiftStepSec: 30,
+        });
+        if (dhRes) {
+          dhNumSeq++;
+          fresh.trips.push(dhRes.leg);
+          fresh.order++;
+          fresh.state = neededState;
+          fresh.currentNode = startPlat;
+          fresh.readySec = dhRes.leg.stops[dhRes.leg.stops.length - 1].arrivalSec;
+          unit = fresh;
+          pulledOut = true;
+          break;
+        }
+      }
+      if (!pulledOut || !unit) continue;
+    }
+
+    const startNode = unit.currentNode!;
+    const departTarget = Math.max(ev.timeSec, unit.readySec + (unit.trips.length === 1 ? 120 : 240));
+    const endRot = isOut ? eastPlatRot++ : westPlatRot++;
+    const picked = pickBestEndPlatform(endPlats, endRot, (endPlat) =>
+      buildUrbanLeg({
+        id: `tr-${unit!.setId}-${isOut ? "o" : "i"}-${unit!.order}`,
+        number: isOut ? `${1000 + outNumSeq * 2 - 1}M` : `${1000 + inNumSeq * 2}M`,
+        name: `普通 ${isOut ? "下り" : "上り"}（${unit!.dutyNumber}）`,
+        trainClass: "local",
+        direction: ev.dir,
+        seqNodes: isOut ? [startNode, ...midOutNodes, endPlat] : [startNode, ...midInNodes, endPlat],
+        departSec: departTarget,
+        cars: 6,
+        trainsetId: unit!.setId,
+        dutyNumber: unit!.dutyNumber,
+        dutyOrder: unit!.order,
+        originDepotNodeId: unit!.slotNode.id,
+        returnDepotNodeId: unit!.slotNode.id,
+        prevArrSec: unit!.readySec,
+        tailLayoverSec: 260,
+        maxShiftSteps: 6,
+        shiftStepSec: 45,
+        dryRun: true,
+      }),
+    );
+    if (!picked) continue;
+    commitUrbanBookings(picked.res.bookings);
+    if (isOut) outNumSeq++;
+    else inNumSeq++;
+    unit.trips.push(picked.res.leg);
+    unit.order++;
+    unit.state = isOut ? "at_east" : "at_west";
+    unit.currentNode = picked.plat;
+    unit.readySec = picked.res.leg.stops[picked.res.leg.stops.length - 1].arrivalSec;
   }
 
-  // 列車番号の重複を安全に一意化
+  // 3) 終電後の帰庫処理: 相手側ターミナルにいる編成はホーム側へ1本戻してから全編成を入庫回送
+  const activeUnits = fleet
+    .filter((u) => u.state !== "in_depot" && u.state !== "returned" && u.currentNode)
+    .sort((a, b) => a.readySec - b.readySec);
+  for (const unit of activeUnits) {
+    if (!unit.currentNode) continue;
+    const atHome =
+      (unit.home === "west" && unit.state === "at_west") ||
+      (unit.home === "east" && unit.state === "at_east");
+    if (!atHome) {
+      const returnIsOut = unit.home === "east";
+      const targetPlats = returnIsOut ? usableEastPlats : usableWestPlats;
+      const rot = returnIsOut ? eastPlatRot++ : westPlatRot++;
+      const backPicked = pickBestEndPlatform(targetPlats, rot, (endPlat) =>
+        buildUrbanLeg({
+          id: `tr-${unit.setId}-ret-${unit.order}`,
+          number: returnIsOut ? `${1000 + outNumSeq * 2 - 1}M` : `${1000 + inNumSeq * 2}M`,
+          name: `普通 ${returnIsOut ? "下り" : "上り"}（${unit.dutyNumber}）`,
+          trainClass: "local",
+          direction: returnIsOut ? "outbound" : "inbound",
+          seqNodes: returnIsOut
+            ? [unit.currentNode!, ...midOutNodes, endPlat]
+            : [unit.currentNode!, ...midInNodes, endPlat],
+          departSec: unit.readySec + 240,
+          cars: 6,
+          trainsetId: unit.setId,
+          dutyNumber: unit.dutyNumber,
+          dutyOrder: unit.order,
+          originDepotNodeId: unit.slotNode.id,
+          returnDepotNodeId: unit.slotNode.id,
+          prevArrSec: unit.readySec,
+          tailLayoverSec: 120,
+          maxShiftSteps: 40,
+          shiftStepSec: 45,
+          dryRun: true,
+        }),
+      );
+      if (backPicked) {
+        commitUrbanBookings(backPicked.res.bookings);
+        if (returnIsOut) outNumSeq++;
+        else inNumSeq++;
+        unit.trips.push(backPicked.res.leg);
+        unit.order++;
+        unit.state = unit.home === "west" ? "at_west" : "at_east";
+        unit.currentNode = backPicked.plat;
+        unit.readySec = backPicked.res.leg.stops[backPicked.res.leg.stops.length - 1].arrivalSec;
+      }
+    }
+
+    const nowAtHome =
+      (unit.home === "west" && unit.state === "at_west") ||
+      (unit.home === "east" && unit.state === "at_east");
+    if (nowAtHome && unit.currentNode) {
+      const dhInRes = buildUrbanLeg({
+        id: `tr-${unit.setId}-dhin`,
+        number: `回${800 + dhNumSeq * 2 + (unit.home === "west" ? 0 : 1)}M`,
+        name: `${(unit.home === "west" ? westGroup : eastGroup).name}→${(unit.home === "west" ? westDepot : eastDepot)?.name ?? "車庫"} 入庫回送`,
+        trainClass: "deadhead",
+        direction: unit.home === "west" ? "inbound" : "outbound",
+        seqNodes: [unit.currentNode, unit.slotNode],
+        departSec: unit.readySec + 90,
+        cars: 6,
+        trainsetId: unit.setId,
+        dutyNumber: unit.dutyNumber,
+        dutyOrder: unit.order,
+        originDepotNodeId: unit.slotNode.id,
+        returnDepotNodeId: unit.slotNode.id,
+        isDeadhead: true,
+        prevArrSec: unit.readySec,
+        maxShiftSteps: 40,
+        shiftStepSec: 45,
+      });
+      if (dhInRes) {
+        dhNumSeq++;
+        unit.trips.push(dhInRes.leg);
+        unit.order++;
+        unit.state = "returned";
+      }
+    }
+  }
+
+  const trains: TrainSchedule[] = [];
+  for (const unit of fleet) {
+    // 完全に出庫→帰庫（または営業完了）した編成を登録
+    if (unit.trips.length >= 2) {
+      for (const tr of unit.trips) trains.push(tr);
+    }
+  }
+
+  // 4) 支線シャトル（複数駅支線チェーンをすべてカバー）
+  const branchChains = detectBranchChains(graph, mainGroups, branchGroups, getCachedPath);
+  let brIdx = 1;
+  for (const chain of branchChains) {
+    const { hubGroup, hubPort, chainGroups, chainNodes } = chain;
+    const endGroup = chainGroups[chainGroups.length - 1];
+    const inSeq = [...chainNodes].reverse().concat([hubPort]);
+    const outSeq = [hubPort, ...chainNodes];
+    const setId = `FB${brIdx}`;
+    const dutyNumber = `支${brIdx}運用`;
+    let order = 1;
+    let cursorSec = 5 * 3600 + 20 * 60;
+    let tripIdx = 1;
+    while (cursorSec <= 23 * 3600 + 15 * 60) {
+      const inRes = buildUrbanLeg({
+        id: `tr-${setId}-in-${tripIdx}`,
+        number: `${5000 + brIdx * 200 + tripIdx * 2}M`,
+        name: `支線普通（${endGroup.name}→${hubGroup.name}）`,
+        trainClass: "local",
+        direction: "inbound",
+        seqNodes: inSeq,
+        departSec: cursorSec,
+        cars: 2,
+        trainsetId: setId,
+        dutyNumber,
+        dutyOrder: order,
+        tailLayoverSec: 220,
+        maxShiftSteps: 6,
+        shiftStepSec: 45,
+      });
+      if (!inRes) break;
+      order++;
+      trains.push(inRes.leg);
+      const inArr = inRes.leg.stops[inRes.leg.stops.length - 1].arrivalSec;
+
+      const outRes = buildUrbanLeg({
+        id: `tr-${setId}-out-${tripIdx}`,
+        number: `${5000 + brIdx * 200 + tripIdx * 2 - 1}M`,
+        name: `支線普通（${hubGroup.name}→${endGroup.name}）`,
+        trainClass: "local",
+        direction: "outbound",
+        seqNodes: outSeq,
+        departSec: inArr + 210,
+        cars: 2,
+        trainsetId: setId,
+        dutyNumber,
+        dutyOrder: order,
+        prevArrSec: inArr,
+        maxShiftSteps: 6,
+        shiftStepSec: 45,
+      });
+      if (!outRes) break;
+      order++;
+      trains.push(outRes.leg);
+      const outArr = outRes.leg.stops[outRes.leg.stops.length - 1].arrivalSec;
+      cursorSec = Math.max(outArr + 240, cursorSec + 1800);
+      tripIdx++;
+    }
+    brIdx++;
+  }
+
+  // 列車番号の一意化
   const usedNum = new Set<string>();
   trains.forEach((tr, idx) => {
     let num = tr.number;
     if (usedNum.has(num)) {
-      const base = tr.trainClass === "rapid" ? 3000 : 1000;
-      num = `${base + idx * 2 + (tr.direction === "outbound" ? 1 : 2)}M`;
+      const prefix = tr.isDeadhead ? "回" : "";
+      const base = tr.isDeadhead ? 8000 : 2000;
+      num = `${prefix}${base + idx * 2 + (tr.direction === "outbound" ? 1 : 2)}M`;
     }
     usedNum.add(num);
     tr.number = num;
   });
+
+  // 残存する致命競合があれば運用連鎖シフトで完全解消
+  for (let iter = 0; iter < 30; iter++) {
+    const fatals = detectNetworkConflicts(graph, { startSec: TIMETABLE_MIN_SEC, endSec, trains }).filter(
+      (c) => c.severity === "fatal" && c.trainIds.length >= 2,
+    );
+    if (fatals.length === 0) break;
+    const cf = fatals[0];
+    const tA = trains.find((t) => t.id === cf.trainIds[0]);
+    const tB = trains.find((t) => t.id === cf.trainIds[1]);
+    if (!tA || !tB) break;
+    const victim = (tB.stops[0]?.departureSec ?? 0) >= (tA.stops[0]?.departureSec ?? 0) ? tB : tA;
+    const victimOrder = victim.dutyOrder ?? 0;
+    const shiftSetId = victim.trainsetId;
+    for (const tr of trains) {
+      if (
+        tr.id === victim.id ||
+        (shiftSetId && tr.trainsetId === shiftSetId && (tr.dutyOrder ?? 0) >= victimOrder)
+      ) {
+        tr.stops = tr.stops.map((s) => ({
+          ...s,
+          arrivalSec: s.arrivalSec + 60,
+          departureSec: s.departureSec + 60,
+        }));
+      }
+    }
+  }
 
   trains.sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
   const startSec = Math.max(TIMETABLE_MIN_SEC, (trains[0]?.stops[0]?.departureSec ?? 5 * 3600) - 120);

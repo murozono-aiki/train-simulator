@@ -361,6 +361,9 @@ class SujimiaApp {
   // 解析・ハイライトキャッシュ（再生中に毎フレーム Dijkstra や全セクタ集計を実行しない）
   private cachedHighlight: { edgeIds: string[]; waypoints: RouteWaypoint[] } = { edgeIds: [], waypoints: [] };
   private cachedEval: ReturnType<typeof evaluateTimetableKpis> | null = null;
+  private cachedDiagnostics: ReturnType<typeof auditTimetableWarnings> | null = null;
+  private cachedDuties: ReturnType<typeof getTrainsetDuties> | null = null;
+  private trainListChunkRaf: number | null = null;
 
   private bannerMsg = "";
   private bannerKind: "ok" | "warn" | "danger" | "info" = "info";
@@ -698,7 +701,6 @@ class SujimiaApp {
     this.primaryView = view;
     if (this.secondaryView !== "map") this.bottomTab = this.secondaryView;
     this.syncWorkspaceLayout();
-    this.invalidateAnalysisCache();
     this.saveUiPrefs();
     this.renderVisibleViews(false, true);
   }
@@ -711,7 +713,6 @@ class SujimiaApp {
     if (view !== "map") this.bottomTab = view;
     this.setBottomCollapsed(false);
     this.syncWorkspaceLayout();
-    this.invalidateAnalysisCache();
     this.saveUiPrefs();
     this.renderVisibleViews(false, true);
   }
@@ -723,7 +724,7 @@ class SujimiaApp {
     if (this.secondaryView !== "map") this.bottomTab = this.secondaryView;
     this.syncWorkspaceLayout();
     this.saveUiPrefs();
-    this.renderVisibleViews();
+    this.renderVisibleViews(false, true);
   }
 
   private setLayoutMode(mode: LayoutMode) {
@@ -733,7 +734,7 @@ class SujimiaApp {
     bp?.classList.toggle("collapsed", this.bottomCollapsed);
     this.syncWorkspaceLayout();
     this.saveUiPrefs();
-    this.renderVisibleViews();
+    this.renderVisibleViews(false, true);
   }
 
   private applyWorkflowPreset(preset: "track" | "timetable" | "dispatch") {
@@ -751,12 +752,37 @@ class SujimiaApp {
     if (this.layoutMode === "single") this.layoutMode = "horizontal";
     this.setBottomCollapsed(false);
     this.syncWorkspaceLayout();
-    this.invalidateAnalysisCache();
     this.saveUiPrefs();
-    this.renderVisibleViews();
+    this.renderVisibleViews(false, true);
   }
 
-  private deferredRenderRafs = new Map<BottomTab, number>();
+  private deferredRenderTokens = new Map<BottomTab, { cancel: () => void }>();
+
+  private scheduleAfterPaint(v: BottomTab, cb: () => void) {
+    const prev = this.deferredRenderTokens.get(v);
+    if (prev) {
+      prev.cancel();
+      this.deferredRenderTokens.delete(v);
+    }
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      if (cancelled) return;
+      raf2 = requestAnimationFrame(() => {
+        if (cancelled) return;
+        this.deferredRenderTokens.delete(v);
+        cb();
+      });
+    });
+    this.deferredRenderTokens.set(v, {
+      cancel: () => {
+        cancelled = true;
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      },
+    });
+  }
 
   private renderSinglePanel(v: BottomTab) {
     if (v === "diagram") this.renderDiagramPane();
@@ -774,22 +800,20 @@ class SujimiaApp {
     for (const v of ["diagram", "timetable", "dispatch", "track"] as BottomTab[]) {
       if (!this.isViewVisible(v)) continue;
       if (!force && !this.dirtyPanels[v]) continue;
-      const prevRaf = this.deferredRenderRafs.get(v);
-      if (prevRaf !== undefined) {
-        cancelAnimationFrame(prevRaf);
-        this.deferredRenderRafs.delete(v);
+      const prev = this.deferredRenderTokens.get(v);
+      if (prev) {
+        prev.cancel();
+        this.deferredRenderTokens.delete(v);
       }
       if (heavy && (v === "diagram" || v === "timetable" || v === "dispatch")) {
         const panel = this.getPanelEl(v);
         if (panel) {
           panel.innerHTML = `<div class="panel-section" style="padding:24px;text-align:center;color:var(--ink-muted)">読み込み中…（${this.timetable.trains.length}本を描画しています）</div>`;
         }
-        const rafId = requestAnimationFrame(() => {
-          this.deferredRenderRafs.delete(v);
+        this.scheduleAfterPaint(v, () => {
           if (!this.isViewVisible(v)) return;
           this.renderSinglePanel(v);
         });
-        this.deferredRenderRafs.set(v, rafId);
       } else {
         this.renderSinglePanel(v);
       }
@@ -1216,6 +1240,12 @@ class SujimiaApp {
 
   private invalidateAnalysisCache() {
     this.cachedEval = null;
+    this.cachedDiagnostics = null;
+    this.cachedDuties = null;
+    this.cachedHighlight = this.computeSelectedTrainHighlight();
+  }
+
+  private refreshSelectedHighlightOnly() {
     this.cachedHighlight = this.computeSelectedTrainHighlight();
   }
 
@@ -1224,6 +1254,20 @@ class SujimiaApp {
       this.cachedEval = evaluateTimetableKpis(this.demandMap, this.trackGraph, this.timetable);
     }
     return this.cachedEval;
+  }
+
+  private getDiagnostics(): ReturnType<typeof auditTimetableWarnings> {
+    if (!this.cachedDiagnostics) {
+      this.cachedDiagnostics = auditTimetableWarnings(this.trackGraph, this.timetable);
+    }
+    return this.cachedDiagnostics;
+  }
+
+  private getDuties(): ReturnType<typeof getTrainsetDuties> {
+    if (!this.cachedDuties) {
+      this.cachedDuties = getTrainsetDuties(this.trackGraph, this.timetable);
+    }
+    return this.cachedDuties;
   }
 
   private resetSimulation() {
@@ -1607,9 +1651,9 @@ class SujimiaApp {
                 <div class="field">
                   <label for="ms-size-preset">マップサイズ</label>
                   <select id="ms-size-preset">
-                    <option value="42x26">標準 42×26.25 km</option>
+                    <option value="42x26">標準 42×26 km</option>
                     <option value="70x44">広域 70×44 km</option>
-                    <option value="100x62">大都市圏 100×62.5 km</option>
+                    <option value="100x62">大都市圏 100×62 km</option>
                     <option value="custom">カスタム指定</option>
                   </select>
                 </div>
@@ -1846,7 +1890,7 @@ class SujimiaApp {
       if (!msW || !msH) return;
       if (msPreset.value === "42x26") { msW.value = "42"; msH.value = "26"; }
       else if (msPreset.value === "70x44") { msW.value = "70"; msH.value = "44"; }
-      else if (msPreset.value === "100x62") { msW.value = "100"; msH.value = "62.5"; }
+      else if (msPreset.value === "100x62") { msW.value = "100"; msH.value = "62"; }
     });
     this.root.querySelector("#btn-close-map-setup")?.addEventListener("click", () => this.toggleMapSetupModal(false));
     this.root.querySelector("#btn-cancel-map-setup")?.addEventListener("click", () => this.toggleMapSetupModal(false));
@@ -1855,8 +1899,8 @@ class SujimiaApp {
     });
     this.root.querySelector("#form-map-setup")?.addEventListener("submit", (e) => {
       e.preventDefault();
-      const widthKm = Math.max(15, Math.min(150, Number(msW?.value || 42)));
-      const heightKm = Math.max(10, Math.min(100, Number(msH?.value || 26)));
+      const widthKm = Math.round(Math.max(15, Math.min(150, Number(msW?.value || 42))));
+      const heightKm = Math.round(Math.max(10, Math.min(100, Number(msH?.value || 26))));
       const mode = (this.root.querySelector("#ms-mode") as HTMLSelectElement).value as "random" | "custom" | "blank";
       const stationCount = Number((this.root.querySelector("#ms-stations") as HTMLSelectElement).value);
       const ttMode = (this.root.querySelector("#ms-timetable") as HTMLSelectElement).value as "none" | "standard" | "urban-dense";
@@ -1867,9 +1911,13 @@ class SujimiaApp {
       if (mode === "blank") {
         this.demandMap = createBlankDemandMap(widthKm * 1000, heightKm * 1000, "カスタム地域");
       } else {
+        const mainTownCount = Math.max(8, Math.min(30, stationCount || 8));
+        const branchTownCount = Math.max(6, Math.min(12, Math.round(mainTownCount * 0.4)));
         this.demandMap = generateProceduralDemandMap(seed, {
           widthMeters: widthKm * 1000,
           heightMeters: heightKm * 1000,
+          mainTownCount,
+          branchTownCount,
         });
       }
 
@@ -3102,14 +3150,17 @@ class SujimiaApp {
   }
 
   private bindDiagramTrainClicks(container: HTMLElement) {
-    container.querySelectorAll<SVGElement>("[data-train-id]").forEach((node) => {
-      node.addEventListener("click", () => {
-        this.selectedTrainId = node.dataset.trainId ?? null;
-        this.invalidateAnalysisCache();
-        this.markPanelsDirty(["timetable"]);
-        this.renderCanvas();
-        this.refreshDiagramSvgOnly();
-      });
+    const wrap = container.classList.contains("diagram-wrap")
+      ? container
+      : container.querySelector<HTMLElement>(".diagram-wrap") ?? container;
+    wrap.addEventListener("click", (e) => {
+      const target = (e.target as Element | null)?.closest<SVGElement>("[data-train-id]");
+      if (!target) return;
+      this.selectedTrainId = target.dataset.trainId ?? null;
+      this.refreshSelectedHighlightOnly();
+      this.markPanelsDirty(["timetable"]);
+      this.renderCanvas();
+      this.refreshDiagramSvgOnly();
     });
   }
 
@@ -3129,9 +3180,22 @@ class SujimiaApp {
 
   private bindTimetableSubTabButtons(el: HTMLElement) {
     const switchTo = (tab: typeof this.timetableSubTab) => {
+      if (this.timetableSubTab === tab) return;
       this.timetableSubTab = tab;
-      this.invalidateAnalysisCache();
-      this.renderTimetablePane();
+      if (this.timetable.trains.length >= 25 && (tab === "trains" || tab === "duties" || tab === "box-duty" || tab === "station-tt" || tab === "reachability")) {
+        const panel = this.getPanelEl("timetable");
+        if (panel) {
+          panel.innerHTML = `${this.buildTimetableSubTabHtml()}<div class="panel-section" style="padding:24px;text-align:center;color:var(--ink-muted)">読み込み中…</div>`;
+          this.bindTimetableSubTabButtons(panel);
+        }
+        this.scheduleAfterPaint("timetable", () => {
+          if (!this.isViewVisible("timetable")) return;
+          this.renderTimetablePane();
+          this.dirtyPanels.timetable = false;
+        });
+      } else {
+        this.renderTimetablePane();
+      }
       this.renderCanvas();
     };
     el.querySelector("#btn-subtab-trains")?.addEventListener("click", () => switchTo("trains"));
@@ -3147,7 +3211,7 @@ class SujimiaApp {
     const groups = getStationDisplayGroups(this.trackGraph);
     const depots = groups.filter((g) => g.kind === "depot");
     const stations = groups.filter((g) => g.kind === "station");
-    const duties = getTrainsetDuties(this.trackGraph, this.timetable);
+    const duties = this.getDuties();
     const ownerByNodeId = new Map<string, string[]>();
     for (const d of duties) {
       if (excludeTrainsetId && d.trainsetId === excludeTrainsetId) continue;
@@ -3267,29 +3331,32 @@ class SujimiaApp {
         this.timetable.trains.length > 0 &&
         this.selectedBatchTrainIds.size === this.timetable.trains.length;
 
-      const trainListRows = this.timetable.trains
-        .map((tr) => {
-          const firstName = this.trackGraph.nodes.find((n) => n.id === tr.stops[0]?.nodeId)?.name ?? "-";
-          const lastName =
-            this.trackGraph.nodes.find((n) => n.id === tr.stops[tr.stops.length - 1]?.nodeId)?.name ?? "-";
-          const carsTxt = tr.cars > 0 ? `${tr.cars}両` : "未割当";
-          const checked = this.selectedBatchTrainIds.has(tr.id);
-          return `<tr class="${tr.id === selectedTrain?.id ? "row-selected" : ""}" data-pick-train="${escapeHtml(tr.id)}" style="cursor:pointer">
-            <td style="text-align:center"><input type="checkbox" data-batch-check="${escapeHtml(tr.id)}" ${checked ? "checked" : ""} aria-label="${escapeHtml(tr.number)}を選択"/></td>
-            <td class="num"><strong>${escapeHtml(tr.number)}</strong></td>
-            <td class="num" style="color:var(--ink-muted)">${escapeHtml(tr.dutyNumber ?? "未割当")}</td>
-            <td>${trainClassLabel(tr.trainClass)} ${carsTxt}</td>
-            <td>${escapeHtml(firstName)}→${escapeHtml(lastName)}</td>
-            <td class="num">${tr.stops[0] ? formatHm(tr.stops[0].departureSec) : "-"}</td>
-          </tr>`;
-        })
-        .join("");
+      const nodeById = new Map(this.trackGraph.nodes.map((n) => [n.id, n]));
+      const buildTrainRowHtml = (tr: TrainSchedule) => {
+        const firstName = nodeById.get(tr.stops[0]?.nodeId ?? "")?.name ?? "-";
+        const lastName = nodeById.get(tr.stops[tr.stops.length - 1]?.nodeId ?? "")?.name ?? "-";
+        const carsTxt = tr.cars > 0 ? `${tr.cars}両` : "未割当";
+        const checked = this.selectedBatchTrainIds.has(tr.id);
+        return `<tr class="${tr.id === selectedTrain?.id ? "row-selected" : ""}" data-pick-train="${escapeHtml(tr.id)}" style="cursor:pointer">
+          <td style="text-align:center"><input type="checkbox" data-batch-check="${escapeHtml(tr.id)}" ${checked ? "checked" : ""} aria-label="${escapeHtml(tr.number)}を選択"/></td>
+          <td class="num"><strong>${escapeHtml(tr.number)}</strong></td>
+          <td class="num" style="color:var(--ink-muted)">${escapeHtml(tr.dutyNumber ?? "未割当")}</td>
+          <td>${trainClassLabel(tr.trainClass)} ${carsTxt}</td>
+          <td>${escapeHtml(firstName)}→${escapeHtml(lastName)}</td>
+          <td class="num">${tr.stops[0] ? formatHm(tr.stops[0].departureSec) : "-"}</td>
+        </tr>`;
+      };
+
+      const INITIAL_TRAIN_CHUNK = 120;
+      const initialTrains = this.timetable.trains.slice(0, INITIAL_TRAIN_CHUNK);
+      const remainingTrains = this.timetable.trains.slice(INITIAL_TRAIN_CHUNK);
+      const trainListRows = initialTrains.map(buildTrainRowHtml).join("");
 
       const legMargins = selectedTrain ? computeTrainLegMargins(this.trackGraph, selectedTrain) : [];
       const stopRows = selectedTrain
         ? selectedTrain.stops
             .map((s, idx) => {
-              const node = this.trackGraph.nodes.find((n) => n.id === s.nodeId);
+              const node = nodeById.get(s.nodeId);
               const isEnd = idx === selectedTrain.stops.length - 1;
               const isStart = idx === 0;
               const maxPlat = node?.kind === "depot" ? 16 : 12;
@@ -3394,7 +3461,7 @@ class SujimiaApp {
           : "編成未割当"
         : "";
       const evalRes = this.getEval();
-      const diagnostics = auditTimetableWarnings(this.trackGraph, this.timetable);
+      const diagnostics = this.getDiagnostics();
       const errDiagCount = diagnostics.filter((d) => d.severity === "error").length;
       const warnDiagCount = diagnostics.length - errDiagCount;
       const warpConflicts = evalRes.conflicts.filter((c) => c.kind === "trainset_warp");
@@ -3463,7 +3530,7 @@ class SujimiaApp {
               <div data-scroll-key="train-list" class="panel-scroll-box">
                 <table class="ledger-table">
                   <thead><tr><th style="width:24px;text-align:center"><input type="checkbox" id="chk-batch-all" ${allBatchSelected ? "checked" : ""} aria-label="全列車選択"/></th><th>列番</th><th>運用</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
-                  <tbody>${trainListRows || `<tr><td colspan="6">列車なし</td></tr>`}</tbody>
+                  <tbody id="tbody-train-list">${trainListRows || `<tr><td colspan="6">列車なし</td></tr>`}</tbody>
                 </table>
               </div>
               <form id="form-add-custom-train" class="inner-add-box">
@@ -3646,13 +3713,13 @@ class SujimiaApp {
           const tid = li.dataset.diagTrain;
           if (!tid) return;
           this.selectedTrainId = tid;
-          this.invalidateAnalysisCache();
+          this.refreshSelectedHighlightOnly();
           this.renderTimetablePane();
           this.renderCanvas();
         });
       });
 
-      // 複数選択チェックボックス＆一括操作
+      // 複数選択チェックボックス＆列車選択はイベント委譲で O(1) バインド
       el.querySelector<HTMLInputElement>("#chk-batch-all")?.addEventListener("change", (e) => {
         const checked = (e.target as HTMLInputElement).checked;
         if (checked) {
@@ -3662,15 +3729,45 @@ class SujimiaApp {
         }
         this.renderTimetablePane();
       });
-      el.querySelectorAll<HTMLInputElement>("[data-batch-check]").forEach((chk) => {
-        chk.addEventListener("click", (e) => e.stopPropagation());
-        chk.addEventListener("change", () => {
-          const tid = chk.dataset.batchCheck!;
-          if (chk.checked) this.selectedBatchTrainIds.add(tid);
-          else this.selectedBatchTrainIds.delete(tid);
-          this.renderTimetablePane();
-        });
+      const tbodyTrainList = el.querySelector<HTMLTableSectionElement>("#tbody-train-list");
+      tbodyTrainList?.addEventListener("click", (e) => {
+        const tgt = e.target as HTMLElement | null;
+        if (tgt?.matches("[data-batch-check]")) return;
+        const row = tgt?.closest<HTMLElement>("[data-pick-train]");
+        if (!row) return;
+        this.selectedTrainId = row.dataset.pickTrain ?? null;
+        this.refreshSelectedHighlightOnly();
+        this.renderTimetablePane();
+        this.renderCanvas();
       });
+      tbodyTrainList?.addEventListener("change", (e) => {
+        const chk = (e.target as HTMLElement | null)?.closest<HTMLInputElement>("[data-batch-check]");
+        if (!chk) return;
+        const tid = chk.dataset.batchCheck!;
+        if (chk.checked) this.selectedBatchTrainIds.add(tid);
+        else this.selectedBatchTrainIds.delete(tid);
+        this.renderTimetablePane();
+      });
+
+      if (this.trainListChunkRaf !== null) {
+        cancelAnimationFrame(this.trainListChunkRaf);
+        this.trainListChunkRaf = null;
+      }
+      if (tbodyTrainList && remainingTrains.length > 0) {
+        let offset = 0;
+        const appendNextChunk = () => {
+          this.trainListChunkRaf = null;
+          if (!tbodyTrainList.isConnected) return;
+          const slice = remainingTrains.slice(offset, offset + INITIAL_TRAIN_CHUNK);
+          if (slice.length === 0) return;
+          tbodyTrainList.insertAdjacentHTML("beforeend", slice.map(buildTrainRowHtml).join(""));
+          offset += slice.length;
+          if (offset < remainingTrains.length) {
+            this.trainListChunkRaf = requestAnimationFrame(appendNextChunk);
+          }
+        };
+        this.trainListChunkRaf = requestAnimationFrame(appendNextChunk);
+      }
       const shiftInp = el.querySelector<HTMLInputElement>("#inp-batch-shift");
       shiftInp?.addEventListener("input", () => {
         this.batchShiftMin = shiftInp.value;
@@ -3731,14 +3828,7 @@ class SujimiaApp {
         this.setBanner(`${ids.length} 本の列車を削除しました（上部「元に戻す」で復元可）。`, "info");
       });
 
-      el.querySelectorAll<HTMLElement>("[data-pick-train]").forEach((row) => {
-        row.addEventListener("click", () => {
-          this.selectedTrainId = row.dataset.pickTrain ?? null;
-          this.invalidateAnalysisCache();
-          this.renderTimetablePane();
-          this.renderCanvas();
-        });
-      });
+      // [data-pick-train] は #tbody-train-list のイベント委譲で処理済み
 
       const editNumInp = el.querySelector("#inp-edit-tr-num") as HTMLInputElement | null;
       const editSetSel = el.querySelector("#sel-edit-tr-set") as HTMLSelectElement | null;
@@ -4422,7 +4512,7 @@ class SujimiaApp {
     el.querySelectorAll<HTMLElement>("[data-stt-train]").forEach((node) => {
       node.addEventListener("click", () => {
         this.selectedTrainId = node.dataset.sttTrain ?? null;
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderCanvas();
         if (this.isViewVisible("diagram")) this.refreshDiagramSvgOnly();
       });
@@ -4430,7 +4520,7 @@ class SujimiaApp {
   }
 
   private renderBoxDutySubPane(el: HTMLElement, subtabHtml: string) {
-    const diagnostics = auditTimetableWarnings(this.trackGraph, this.timetable);
+    const diagnostics = this.getDiagnostics();
     const dutyDiags = diagnostics.filter((d) => d.kind === "duty_continuity" || d.kind === "turnback");
     const trainsets = ensureTrainsets(this.trackGraph, this.timetable);
     const unassigned = getUnassignedTrains(this.trackGraph, this.timetable);
@@ -4500,7 +4590,7 @@ class SujimiaApp {
         this.boxSelectedTrainId = node.dataset.boxTrainId ?? null;
         this.selectedTrainId = this.boxSelectedTrainId;
         this.selectedTrainsetId = node.dataset.boxTrainsetId ?? this.selectedTrainsetId;
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderTimetablePane();
         this.renderCanvas();
       });
@@ -4652,7 +4742,7 @@ class SujimiaApp {
   }
 
   private renderDutiesSubPane(el: HTMLElement, subtabHtml: string) {
-    const duties = getTrainsetDuties(this.trackGraph, this.timetable);
+    const duties = this.getDuties();
     const unassigned = getUnassignedTrains(this.trackGraph, this.timetable);
     const groups = getStationDisplayGroups(this.trackGraph);
     const selectedDuty =
@@ -5002,7 +5092,7 @@ class SujimiaApp {
       btn.addEventListener("click", () => {
         this.selectedTrainId = btn.dataset.dutyEdit ?? null;
         this.timetableSubTab = "trains";
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderTimetablePane();
         this.renderCanvas();
       });
@@ -5227,13 +5317,13 @@ class SujimiaApp {
     el.querySelector("#sel-reach-origin")?.addEventListener("change", (e) => {
       this.reachOriginGroupId = (e.target as HTMLSelectElement).value || null;
       this.reachOriginNodeId = "";
-      this.invalidateAnalysisCache();
+      this.refreshSelectedHighlightOnly();
       this.renderTimetablePane();
       this.renderCanvas();
     });
     el.querySelector("#sel-reach-platform")?.addEventListener("change", (e) => {
       this.reachOriginNodeId = (e.target as HTMLSelectElement).value || "";
-      this.invalidateAnalysisCache();
+      this.refreshSelectedHighlightOnly();
       this.renderTimetablePane();
       this.renderCanvas();
     });
@@ -5243,7 +5333,7 @@ class SujimiaApp {
     });
     el.querySelector("#btn-reach-clear-target")?.addEventListener("click", () => {
       this.reachTargetGroupId = null;
-      this.invalidateAnalysisCache();
+      this.refreshSelectedHighlightOnly();
       this.renderTimetablePane();
       this.renderCanvas();
     });
@@ -5254,7 +5344,7 @@ class SujimiaApp {
         if (!gid) return;
         this.reachOriginGroupId = gid;
         this.reachOriginNodeId = "";
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderTimetablePane();
         this.renderCanvas();
       };
@@ -5274,7 +5364,7 @@ class SujimiaApp {
         this.reachOriginGroupId = fg;
         this.reachOriginNodeId = "";
         this.reachTargetGroupId = fg === tg ? null : tg;
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderTimetablePane();
         this.renderCanvas();
       });
@@ -5294,7 +5384,7 @@ class SujimiaApp {
         this.customTrainDraft.startNodeId = fn;
         this.customTrainDraft.endNodeId = tn;
         this.timetableSubTab = "trains";
-        this.invalidateAnalysisCache();
+        this.refreshSelectedHighlightOnly();
         this.renderTimetablePane();
         this.renderCanvas();
         this.setBanner("選択した区間を「列車追加」フォームへセットしました。", "ok");

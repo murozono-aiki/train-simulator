@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
+import { findCrossingWithParams } from "../../src/core/bezier";
 import {
   addOrUpdateDemandNucleus,
   createBlankDemandMap,
   generateProceduralDemandMap,
   removeDemandNucleus,
 } from "../../src/core/demand";
+import { auditTimetableWarnings } from "../../src/core/timetable";
 import { parseTnet, serializeTnetBinary, serializeTnetJson, TNET_MAX_BYTES } from "../../src/core/tnet";
-import { detectNetworkConflicts, getStationDisplayGroups } from "../../src/core/topology";
+import {
+  computeRoutePathWithWaypoints,
+  detectNetworkConflicts,
+  getStationDisplayGroups,
+} from "../../src/core/topology";
 import type { TnetDocument } from "../../src/core/types";
 
 describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet", () => {
@@ -34,17 +40,44 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
     expect(removed.demandField?.nuclei?.length).toBe(0);
   });
 
-  it("generates a 30-station urban corridor with R>=160m and dense daytime timetable (fatal=0)", () => {
+  it("generates a 30-station urban corridor with R>=160m, authentic names, terminal turnbacks, depot cycling, and fast conflict/audit checks (fatal=0)", () => {
     const dm = generateProceduralDemandMap(20261230, {
       widthMeters: 100_000,
-      heightMeters: 62_500,
+      heightMeters: 62_000,
       mainTownCount: 24,
       branchTownCount: 6,
     });
+    expect(dm.widthMeters).toBe(100_000);
+    expect(dm.heightMeters).toBe(62_000);
+
     const graph = autoGenerateTrackNetwork(dm, { stationCount: 30 });
     const stations = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
     expect(stations.length).toBe(30);
+    // 「新駅(数字)」のフォールバック駅名が一切生成されないこと
+    expect(stations.some((s) => /^新駅\d+$/.test(s.name))).toBe(false);
+    expect(new Set(stations.map((s) => s.name)).size).toBe(30);
     expect(graph.edges.every((e) => e.minCurveRadiusM >= 160)).toBe(true);
+
+    // 両端ターミナルで上下本線間の折返しおよび車庫全番線出入場が可能であること
+    const mainStations = stations.filter((s) => !s.id.startsWith("st-branch")).sort((a, b) => a.km - b.km);
+    const westSt = mainStations[0];
+    const westNext = mainStations[1];
+    const eastSt = mainStations[mainStations.length - 1];
+    const eastPrev = mainStations[mainStations.length - 2];
+    const westPlats = westSt.nodeIds.map((id) => graph.nodes.find((n) => n.id === id)!);
+    const eastPlats = eastSt.nodeIds.map((id) => graph.nodes.find((n) => n.id === id)!);
+    const westNextOut = graph.nodes.find((n) => n.id === westNext.nodeIds[0])!;
+    const westNextIn = graph.nodes.find((n) => n.id === westNext.nodeIds[westNext.nodeIds.length - 1])!;
+    const eastPrevOut = graph.nodes.find((n) => n.id === eastPrev.nodeIds[0])!;
+    const eastPrevIn = graph.nodes.find((n) => n.id === eastPrev.nodeIds[eastPrev.nodeIds.length - 1])!;
+    for (const wp of westPlats) {
+      expect(computeRoutePathWithWaypoints(graph, westNextIn.id, wp.id, [], { allowSwitchback: false })).toBeTruthy();
+      expect(computeRoutePathWithWaypoints(graph, wp.id, westNextOut.id, [], { allowSwitchback: false })).toBeTruthy();
+    }
+    for (const ep of eastPlats) {
+      expect(computeRoutePathWithWaypoints(graph, eastPrevOut.id, ep.id, [], { allowSwitchback: false })).toBeTruthy();
+      expect(computeRoutePathWithWaypoints(graph, ep.id, eastPrevIn.id, [], { allowSwitchback: false })).toBeTruthy();
+    }
 
     const tt = autoGenerateTimetable(dm, graph, { density: "urban-dense", daytimeHeadwayMin: 8 });
     const daytimeTrains = tt.trains.filter((t) => {
@@ -52,9 +85,65 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
       return h >= 10 && h < 16;
     });
     expect(daytimeTrains.length).toBeGreaterThanOrEqual(40);
-    const fatals = detectNetworkConflicts(graph, tt).filter((c) => c.severity === "fatal");
-    expect(fatals.length).toBe(0);
+    // 車庫からの出庫回送・入庫回送が実際に生成され、ターミナル同一番線への重複滞泊がないこと
+    expect(tt.trains.some((t) => t.isDeadhead && t.originDepotNodeId)).toBe(true);
+    const startNodes = new Set<string>();
+    for (const ts of tt.trainsets ?? []) {
+      if (ts.homeNodeId) {
+        expect(startNodes.has(ts.homeNodeId)).toBe(false);
+        startNodes.add(ts.homeNodeId);
+      }
+    }
+
+    const t0 = performance.now();
+    const conflicts = detectNetworkConflicts(graph, tt);
+    const conflictMs = performance.now() - t0;
+    const t1 = performance.now();
+    auditTimetableWarnings(graph, tt);
+    const auditMs = performance.now() - t1;
+
+    expect(conflicts.filter((c) => c.severity === "fatal")).toHaveLength(0);
+    expect(conflicts.filter((c) => c.kind === "depot_slot_overlap")).toHaveLength(0);
+    expect(conflicts.filter((c) => c.kind === "trainset_warp")).toHaveLength(0);
+    expect(conflicts.filter((c) => c.kind === "fleet_balance_mismatch")).toHaveLength(0);
+    expect(conflictMs).toBeLessThan(400);
+    expect(auditMs).toBeLessThan(400);
   }, 30000);
+
+  it("diversifies corridor shapes across seeds and connects multi-station branches from outermost hub platforms without crossing mainline", () => {
+    let sawNonHorizontal = false;
+    for (const seed of [1001, 2025, 4242, 7777, 8888]) {
+      const dm = generateProceduralDemandMap(seed);
+      const graph = autoGenerateTrackNetwork(dm);
+      const groups = getStationDisplayGroups(graph);
+      const mainGroups = groups.filter((g) => g.kind === "station" && !g.id.startsWith("st-branch")).sort((a, b) => a.km - b.km);
+      const ys = mainGroups.map((g) => g.position.y);
+      const ySpread = Math.max(...ys) - Math.min(...ys);
+      if (ySpread > 4000) sawNonHorizontal = true;
+
+      const branchEdges = graph.edges.filter((e) => e.id.startsWith("e-branch-"));
+      const mainEdges = graph.edges.filter((e) => !e.id.startsWith("e-branch-") && e.edgeRole === "mainline");
+      expect(branchEdges.length).toBeGreaterThanOrEqual(2);
+
+      // 支線エッジが本線をまたいで交差しないこと
+      for (const be of branchEdges) {
+        for (const me of mainEdges) {
+          expect(findCrossingWithParams(be, me)).toBeNull();
+        }
+      }
+
+      // ハブ駅の支線接続元は必ず端ホーム（1番線または最終番線）であること
+      const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+      for (const be of branchEdges) {
+        const fromN = nodeById.get(be.fromNodeId);
+        if (fromN?.stationGroupId && !fromN.stationGroupId.startsWith("st-branch")) {
+          const hubGroup = groups.find((g) => g.id === fromN.stationGroupId)!;
+          expect(fromN.platformNumber === 1 || fromN.platformNumber === hubGroup.trackCount).toBe(true);
+        }
+      }
+    }
+    expect(sawNonHorizontal).toBe(true);
+  });
 
   it("uses parametricOnly .tnet serialization to shrink JSON and restores grids seamlessly", async () => {
     const dm = generateProceduralDemandMap(20261230);

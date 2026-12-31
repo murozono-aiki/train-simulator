@@ -2246,18 +2246,46 @@ export function deleteTrainsBatch(timetable: Timetable, trainIds: string[]): Tim
   };
 }
 
+const legPhysicsCacheByGraph = new WeakMap<TrackGraph, Map<string, number | null>>();
+
 /**
  * 列車の各駅間について、設定所要時間と物理基準運転時分（余裕係数なし）を比較する。
  */
 export function computeTrainLegMargins(graph: TrackGraph, train: TrainSchedule): TrainLegMargin[] {
+  let cache = legPhysicsCacheByGraph.get(graph);
+  if (!cache) {
+    cache = new Map();
+    legPhysicsCacheByGraph.set(graph, cache);
+  }
   const margins: TrainLegMargin[] = [];
   for (let i = 0; i < train.stops.length - 1; i++) {
     const a = train.stops[i];
     const b = train.stops[i + 1];
     const scheduledSec = Math.max(0, b.arrivalSec - a.departureSec);
     const wps = a.viaWaypoints ?? (i === 0 && train.stops.length === 2 ? train.waypoints : undefined);
-    const path = computeRoutePathWithWaypoints(graph, a.nodeId, b.nodeId, wps ?? []);
-    if (!path || path.length === 0) {
+    let basePhysicsSec: number | null = null;
+    if (!wps || wps.length === 0) {
+      const h = Math.max(3, Math.min(26, a.departureSec / 3600));
+      const isRush = (h >= 7.0 && h <= 8.9) || (h >= 17.3 && h <= 19.8);
+      const ck = `${a.nodeId}>${b.nodeId}|${train.trainClass}|${!a.pass ? 1 : 0}|${!b.pass ? 1 : 0}|${isRush ? 1 : 0}`;
+      if (cache.has(ck)) {
+        basePhysicsSec = cache.get(ck)!;
+      } else {
+        const path = computeRoutePathWithWaypoints(graph, a.nodeId, b.nodeId, []);
+        if (path && path.length > 0) {
+          const withMarginSec = computePhysicsLegTravelSec(path, train.trainClass, !a.pass, !b.pass, a.departureSec);
+          basePhysicsSec = Math.max(30, Math.round(withMarginSec / 1.1));
+        }
+        cache.set(ck, basePhysicsSec);
+      }
+    } else {
+      const path = computeRoutePathWithWaypoints(graph, a.nodeId, b.nodeId, wps);
+      if (path && path.length > 0) {
+        const withMarginSec = computePhysicsLegTravelSec(path, train.trainClass, !a.pass, !b.pass, a.departureSec);
+        basePhysicsSec = Math.max(30, Math.round(withMarginSec / 1.1));
+      }
+    }
+    if (basePhysicsSec === null) {
       margins.push({
         fromStopIndex: i,
         toStopIndex: i + 1,
@@ -2268,8 +2296,6 @@ export function computeTrainLegMargins(graph: TrackGraph, train: TrainSchedule):
       });
       continue;
     }
-    const withMarginSec = computePhysicsLegTravelSec(path, train.trainClass, !a.pass, !b.pass, a.departureSec);
-    const basePhysicsSec = Math.max(30, Math.round(withMarginSec / 1.1));
     const marginSec = scheduledSec - basePhysicsSec;
     const marginPct = basePhysicsSec > 0 ? Math.round((marginSec / basePhysicsSec) * 100) : 0;
     margins.push({

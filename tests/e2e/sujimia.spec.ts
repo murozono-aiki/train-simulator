@@ -295,10 +295,10 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     // 1) 標準高さ（非拡大・上下分割）の「時刻表・運用」でスクロールして「列車を追加」ボタンが操作できること
     await page.locator("#btn-layout-vertical").click();
     await page.getByRole("tab", { name: "時刻表・運用" }).click();
-    const initialTrainCount = await page.locator("[data-pick-train]").count();
     const addBtn = page.locator('#form-add-custom-train button[type="submit"]');
-    await addBtn.scrollIntoViewIfNeeded();
     await expect(addBtn).toBeVisible();
+    await addBtn.scrollIntoViewIfNeeded();
+    const initialTrainCount = await page.locator("[data-pick-train]").count();
     await addBtn.click();
     await expect(page.locator("[data-pick-train]")).toHaveCount(initialTrainCount + 1);
 
@@ -492,9 +492,14 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await popup2.close();
     await expect(page.locator("#bottom-body")).not.toContainText("別ウィンドウで表示中");
 
-    // 2) マップ設定モーダル & 白紙生成 & 需要編集ツール表示（Phase 5）
+    // 2) マップ設定モーダル: プリセットが整数値になりバリデーションエラーなく送信できること & 白紙生成・需要編集（Phase 5 + v1.5.0）
     await page.locator("#btn-map-setup").click();
     await expect(page.locator("#map-setup-modal")).toBeVisible();
+    await page.locator("#ms-size-preset").selectOption("100x62");
+    await expect(page.locator("#ms-width-km")).toHaveValue("100");
+    await expect(page.locator("#ms-height-km")).toHaveValue("62");
+    await page.locator("#ms-size-preset").selectOption("42x26");
+    await expect(page.locator("#ms-height-km")).toHaveValue("26");
     await page.locator("#ms-mode").selectOption("blank");
     await page.locator("#ms-stations").selectOption("0");
     await page.locator("#ms-timetable").selectOption("none");

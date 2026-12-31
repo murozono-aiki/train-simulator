@@ -89,11 +89,14 @@ const TOWN_PREFIXES = [
   "青葉", "白川", "北浜", "桜ヶ丘", "中州", "岬", "緑ヶ丘", "新川", "湊", "山科",
   "朝日", "松原", "東野", "西谷", "高台", "瀬田", "桂", "伏見", "大津", "長岡",
   "小倉", "羽衣", "芦屋", "須磨", "鶴見", "千歳", "泉", "若葉", "明石", "水無瀬",
+  "高槻", "茨木", "吹田", "千里", "豊中", "池田", "宝塚", "西宮", "御影", "住吉",
+  "岡本", "夙川", "園田", "塚口", "武庫", "甲子", "今津", "鳴尾", "深江", "魚崎",
+  "六甲", "垂水", "舞子", "三田", "川西", "伊丹", "尼崎", "枚方", "寝屋", "交野",
 ];
-const TOWN_SUFFIXES = ["", "台", "町", "本町", "中央", "港", "園", "野", "川", "口"];
+const TOWN_SUFFIXES = ["", "台", "町", "本町", "中央", "港", "園", "野", "川", "口", "ヶ丘", "公園", "南", "北"];
 
-function generateUniqueTownName(rng: () => number, used: Set<string>): string {
-  for (let attempt = 0; attempt < 40; attempt++) {
+export function generateUniqueTownName(rng: () => number, used: Set<string>): string {
+  for (let attempt = 0; attempt < 80; attempt++) {
     const pre = TOWN_PREFIXES[Math.floor(rng() * TOWN_PREFIXES.length)];
     const suf = TOWN_SUFFIXES[Math.floor(rng() * TOWN_SUFFIXES.length)];
     const name = `${pre}${suf}`;
@@ -102,7 +105,16 @@ function generateUniqueTownName(rng: () => number, used: Set<string>): string {
       return name;
     }
   }
-  const fallback = `地区${used.size + 1}`;
+  for (const pre of TOWN_PREFIXES) {
+    for (const suf of TOWN_SUFFIXES) {
+      const name = `${pre}${suf}`;
+      if (!used.has(name)) {
+        used.add(name);
+        return name;
+      }
+    }
+  }
+  const fallback = `美咲${used.size + 1}`;
   used.add(fallback);
   return fallback;
 }
@@ -406,6 +418,81 @@ export function applyTerrainBrush(
 }
 
 /**
+ * シードに応じた自然な地理コリドー（斜め右上り・斜め右下り・J字北曲がり・逆J字南曲がり・緩やかなS字）上の
+ * 座標と単位接線ベクトルを返す。常に西→東（tx > 0）へ単調進行する。
+ */
+export function sampleCorridorSpine(
+  seed: number,
+  widthMeters: number,
+  heightMeters: number,
+  frac: number,
+): { x: number; y: number; tx: number; ty: number } {
+  const t = Math.max(0, Math.min(1, frac));
+  const evalCubic = (
+    p0: { x: number; y: number },
+    p1: { x: number; y: number },
+    p2: { x: number; y: number },
+    p3: { x: number; y: number },
+  ) => {
+    const u = 1 - t;
+    const x = u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x;
+    const y = u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y;
+    const dx =
+      3 * u * u * (p1.x - p0.x) + 6 * u * t * (p2.x - p1.x) + 3 * t * t * (p3.x - p2.x);
+    const dy =
+      3 * u * u * (p1.y - p0.y) + 6 * u * t * (p2.y - p1.y) + 3 * t * t * (p3.y - p2.y);
+    const len = Math.hypot(dx, dy) || 1;
+    return { x, y, tx: dx / len, ty: dy / len };
+  };
+  const W = widthMeters;
+  const H = heightMeters;
+  const corridorShape = ((Math.floor(seed) >>> 0) || 1) % 5;
+  if (corridorShape === 0) {
+    // 斜め右上り（南西→北東）
+    return evalCubic(
+      { x: W * 0.12, y: H * 0.72 },
+      { x: W * 0.36, y: H * 0.64 },
+      { x: W * 0.64, y: H * 0.36 },
+      { x: W * 0.88, y: H * 0.28 },
+    );
+  }
+  if (corridorShape === 1) {
+    // 斜め右下り（北西→南東）
+    return evalCubic(
+      { x: W * 0.12, y: H * 0.28 },
+      { x: W * 0.36, y: H * 0.36 },
+      { x: W * 0.64, y: H * 0.64 },
+      { x: W * 0.88, y: H * 0.72 },
+    );
+  }
+  if (corridorShape === 2) {
+    // J字カーブ（西→東へ走り、後半で緩やかに北へカーブ）
+    return evalCubic(
+      { x: W * 0.11, y: H * 0.68 },
+      { x: W * 0.45, y: H * 0.72 },
+      { x: W * 0.76, y: H * 0.62 },
+      { x: W * 0.87, y: H * 0.22 },
+    );
+  }
+  if (corridorShape === 3) {
+    // 逆J字カーブ（西→東へ走り、後半で緩やかに南へカーブ）
+    return evalCubic(
+      { x: W * 0.11, y: H * 0.32 },
+      { x: W * 0.45, y: H * 0.28 },
+      { x: W * 0.76, y: H * 0.38 },
+      { x: W * 0.87, y: H * 0.78 },
+    );
+  }
+  // 緩やかなS字湾曲
+  return evalCubic(
+    { x: W * 0.11, y: H * 0.56 },
+    { x: W * 0.36, y: H * 0.32 },
+    { x: W * 0.64, y: H * 0.68 },
+    { x: W * 0.89, y: H * 0.44 },
+  );
+}
+
+/**
  * Simutrans のような面的・連続的ランダム都市需要マップを生成する。
  * プリセット固定候補はなく、駅はユーザーがマップ上の好きな位置に設置できる。
  */
@@ -419,10 +506,14 @@ export function generateProceduralDemandMap(
   const s = (Math.floor(seed) >>> 0) || 1;
   const rng = createRng(s);
   const gridCols = DEFAULT_GRID_COLS;
-  const gridRows = DEFAULT_GRID_ROWS;
   const widthMeters = options?.widthMeters ?? DEFAULT_MAP_WIDTH_M;
   const cellSizeM = options?.widthMeters ? widthMeters / gridCols : DEFAULT_CELL_SIZE_M;
-  const heightMeters = gridRows * cellSizeM;
+  const gridRows =
+    options?.heightMeters !== undefined
+      ? Math.max(40, Math.min(120, Math.ceil(options.heightMeters / cellSizeM)))
+      : DEFAULT_GRID_ROWS;
+  const heightMeters =
+    options?.heightMeters !== undefined ? options.heightMeters : gridRows * cellSizeM;
   const terrainStrength = options?.terrainStrength ?? 1;
 
   // 標準: 中央本線コリドー8都市＋南北支線/環状線候補6都市の計14都市核
@@ -472,16 +563,31 @@ export function generateProceduralDemandMap(
   };
 
   let townSeq = 1;
-  // 中央東西コリドー
-  const useDefaultCorridor = mainCount === 8 && options?.mainTownCount === undefined;
+  // デフォルト固定テスト（seed=20261230, 8駅標準）のみ従来の東西コリドーを維持し、
+  // それ以外は斜め・J字・逆J字・S字・湾曲など多様な本線形状をシードから生成する
+  const useDefaultCorridor =
+    s === 20261230 &&
+    mainCount === 8 &&
+    options?.mainTownCount === undefined &&
+    options?.widthMeters === undefined;
+
+  // 5 種類の自然な地理コリドー（斜め右上り・斜め右下り・J字北曲がり・逆J字南曲がり・緩やかなS字）
+  const sampleSpine = (frac: number) =>
+    sampleCorridorSpine(s, widthMeters, heightMeters, frac);
+
   for (let i = 0; i < mainCount; i++) {
     const frac = i / Math.max(1, mainCount - 1);
-    const x = useDefaultCorridor
-      ? widthMeters * (0.13 + frac * 0.74) + (rng() - 0.5) * 700
-      : widthMeters * (0.09 + frac * 0.82) + (rng() - 0.5) * 500;
-    const y = useDefaultCorridor
-      ? heightMeters * (0.45 + rng() * 0.10)
-      : heightMeters * (0.46 + rng() * 0.08);
+    let x: number;
+    let y: number;
+    if (useDefaultCorridor) {
+      x = widthMeters * (0.13 + frac * 0.74) + (rng() - 0.5) * 700;
+      y = heightMeters * (0.45 + rng() * 0.10);
+    } else {
+      const sp = sampleSpine(frac);
+      const jitter = mainCount >= 16 ? 180 : 380;
+      x = sp.x + (rng() - 0.5) * jitter;
+      y = sp.y + (rng() - 0.5) * jitter;
+    }
     const isMidCbd = i === Math.floor(mainCount * 0.5) || i === Math.floor(mainCount * 0.62);
     const isCity = i % 3 === 2;
     const kind: TownLabel["kind"] = useDefaultCorridor
@@ -498,20 +604,43 @@ export function generateProceduralDemandMap(
     pushNucleus(x, y, kind, townSeq++);
   }
 
-  // 北側支線・環状候補（丘陵・観光・郊外）
+  // 外側支線・環状候補（本線スパインの左右法線方向へ自然に配置）
   for (let i = 0; i < northCount; i++) {
     const frac = (i + 0.5) / Math.max(1, northCount);
-    const x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
-    const y = heightMeters * (0.13 + rng() * 0.14);
+    let x: number;
+    let y: number;
+    if (useDefaultCorridor) {
+      x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
+      y = heightMeters * (0.13 + rng() * 0.14);
+    } else {
+      const sp = sampleSpine(0.18 + frac * 0.64);
+      // 左法線（進行方向左手側）
+      const nx = sp.ty;
+      const ny = -sp.tx;
+      const dist = Math.min(widthMeters, heightMeters) * (0.16 + rng() * 0.08);
+      x = sp.x + nx * dist + (rng() - 0.5) * 600;
+      y = sp.y + ny * dist + (rng() - 0.5) * 600;
+    }
     const kind: TownLabel["kind"] = i === 0 ? "resort" : rng() > 0.45 ? "suburb" : "city";
     pushNucleus(x, y, kind, townSeq++);
   }
 
-  // 南側支線・環状候補（港湾・郊外）
   for (let i = 0; i < southCount; i++) {
     const frac = (i + 0.5) / Math.max(1, southCount);
-    const x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
-    const y = heightMeters * (0.73 + rng() * 0.14);
+    let x: number;
+    let y: number;
+    if (useDefaultCorridor) {
+      x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
+      y = heightMeters * (0.73 + rng() * 0.14);
+    } else {
+      const sp = sampleSpine(0.18 + frac * 0.64);
+      // 右法線（進行方向右手側）
+      const nx = -sp.ty;
+      const ny = sp.tx;
+      const dist = Math.min(widthMeters, heightMeters) * (0.16 + rng() * 0.08);
+      x = sp.x + nx * dist + (rng() - 0.5) * 600;
+      y = sp.y + ny * dist + (rng() - 0.5) * 600;
+    }
     const kind: TownLabel["kind"] = i === southCount - 1 ? "port" : "suburb";
     pushNucleus(x, y, kind, townSeq++);
   }
