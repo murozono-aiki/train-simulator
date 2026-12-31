@@ -744,21 +744,45 @@ export function stepSimulation(
   while (remaining > 1e-6) {
     const step = Math.min(remaining, 1.0);
     remaining -= step;
+    const prevTimeSec = state.timeSec;
     state.timeSec += step;
 
-    // 1) 時限インシデント自動復旧
+    // 1) 時限インシデント自動復旧 & 非常停止安全確認完了通知
     for (const inc of state.incidents) {
-      if (inc.resolved || inc.requiresManualConfirm) continue;
+      if (inc.resolved) continue;
+      if (
+        inc.type === "EMERGENCY_STOP" &&
+        inc.confirmAvailableAtSec !== undefined &&
+        prevTimeSec < inc.confirmAvailableAtSec &&
+        state.timeSec >= inc.confirmAvailableAtSec
+      ) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "ok",
+          "現場の安全確認が完了しました。「安全確認・抑止解除」から運行を再開できます。",
+        );
+      }
+      if (inc.requiresManualConfirm) continue;
       if (state.timeSec >= inc.estimatedClearAtSec) {
         inc.resolved = true;
         if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId) {
           const ft = trainById.get(inc.targetTrainId);
           if (ft) {
             ft.faulted = false;
-            if (ft.status === "faulted") ft.status = ft.heldByUser ? "held" : "running";
+            if (ft.status === "faulted") {
+              ft.status = ft.heldByUser ? "held" : ft.edgeId ? "running" : "scheduled";
+            }
           }
+          state.logs = appendLog(
+            state.logs,
+            state.timeSec,
+            "ok",
+            `支障「${inc.title}」は応急処置完了により運転再開可能になりました。`,
+          );
+        } else {
+          state.logs = appendLog(state.logs, state.timeSec, "ok", `支障「${inc.title}」は復旧しました。`);
         }
-        state.logs = appendLog(state.logs, state.timeSec, "ok", `支障「${inc.title}」は復旧しました。`);
       }
     }
 
@@ -826,7 +850,7 @@ export function stepSimulation(
         const surgeInc = state.incidents.some(
           (inc) => !inc.resolved && inc.type === "PASSENGER_SURGE" && inc.targetNodeId === stop.nodeId,
         );
-        const minDwellSec = surgeInc ? 45 : 20;
+        const minDwellSec = surgeInc ? 60 : 20;
         const arrivedAt = train.arrivedAtSec ?? state.timeSec;
         const earliestDepartSec = Math.max(arrivedAt + minDwellSec, stop.departureSec);
 
@@ -1390,9 +1414,9 @@ export function triggerRandomIncident(
         id,
         type: pick,
         title: `旅客集中（${targetStation?.name ?? "主要駅"}）`,
-        description: `${targetStation?.name ?? "主要駅"}で乗降遅延が発生。最低停車時分を45秒へ延長中。`,
+        description: `${targetStation?.name ?? "主要駅"}で乗降遅延が発生。最低停車時分を60秒へ延長中（約8分で緩和）。`,
         startedAtSec: state.timeSec,
-        estimatedClearAtSec: state.timeSec + 420,
+        estimatedClearAtSec: state.timeSec + 480,
         resolved: false,
         targetNodeId: targetStation?.id,
       };
@@ -1402,9 +1426,9 @@ export function triggerRandomIncident(
         id,
         type: pick,
         title: `車両故障（列車 ${candidateTrain?.number ?? "-"}）`,
-        description: `列車 ${candidateTrain?.number ?? "-"} がドア/制御機器故障で抑止中。車両差替（回送）または復旧待ち。`,
+        description: `列車 ${candidateTrain?.number ?? "-"} が車両故障で抑止中。約10分で応急復旧し運転再開可能（車両差替で即時復旧・全運休も可）。`,
         startedAtSec: state.timeSec,
-        estimatedClearAtSec: state.timeSec + 540,
+        estimatedClearAtSec: state.timeSec + 600,
         resolved: false,
         targetTrainId: candidateTrain?.trainId,
       };
@@ -1414,45 +1438,84 @@ export function triggerRandomIncident(
         candidateTrain.speedKmh = 0;
       }
       break;
-    case "EMERGENCY_STOP":
+    case "EMERGENCY_STOP": {
+      const confirmWaitSec = 180;
       incident = {
         id,
         type: pick,
         title: "非常停止ボタン（防護無線）",
-        description: "防護無線発報により区間一斉停止中。「安全確認・解除」で運行を再開してください。",
+        description:
+          "防護無線発報により区間一斉停止中。現場の安全確認（約3分間）が完了すると「安全確認・抑止解除」で運行再開できます。",
         startedAtSec: state.timeSec,
-        estimatedClearAtSec: state.timeSec + 9999,
+        confirmAvailableAtSec: state.timeSec + confirmWaitSec,
+        estimatedClearAtSec: state.timeSec + 86400,
         resolved: false,
         requiresManualConfirm: true,
       };
       break;
+    }
     case "SIGNAL_POINT_FAULT":
       incident = {
         id,
         type: pick,
         title: `信号・ポイント不転換（${targetEdge?.id ?? "本線"}）`,
-        description: `区間 ${targetEdge?.id ?? "本線"} で進路鎖錠故障。手信号代用・徐行 25km/h 規制。`,
+        description: `区間 ${targetEdge?.id ?? "本線"} で進路鎖錠故障。手信号代用・徐行 25km/h 規制（約12分で復旧見込）。`,
         startedAtSec: state.timeSec,
-        estimatedClearAtSec: state.timeSec + 480,
+        estimatedClearAtSec: state.timeSec + 720,
         resolved: false,
         targetEdgeId: targetEdge?.id,
         targetCrossoverId: targetCrossover?.id,
         slowLimitKmh: 25,
       };
       break;
-    case "LINE_SUSPENSION":
+    case "LINE_SUSPENSION": {
+      const mainlinePool = graph.edges.filter(
+        (e) => e.edgeRole === "mainline" || e.edgeRole === "crossover",
+      );
+      const zoneEdge =
+        mainlinePool.length > 0
+          ? mainlinePool[Math.floor(rTarget.value * mainlinePool.length)]
+          : targetEdge;
+      const evalBez = (e: TrackEdge, t: number) => {
+        const u = 1 - t;
+        return {
+          x: u * u * u * e.p0.x + 3 * u * u * t * e.p1.x + 3 * u * t * t * e.p2.x + t * t * t * e.p3.x,
+          y: u * u * u * e.p0.y + 3 * u * u * t * e.p1.y + 3 * u * t * t * e.p2.y + t * t * t * e.p3.y,
+        };
+      };
+      const center = zoneEdge ? evalBez(zoneEdge, 0.5) : { x: 21000, y: 13125 };
+      const rRad = nextRand(state);
+      state.rngState = rRad.nextState;
+      const radiusM = 2800 + Math.round(rRad.value * 1400);
+      const rDur = nextRand(state);
+      state.rngState = rDur.nextState;
+      const durationHours = 12 + Math.floor(rDur.value * 13); // 12〜24時間（半日〜1日）
+
+      const affectedSet = new Set<string>();
+      for (const e of graph.edges) {
+        const samples = [e.p0, evalBez(e, 0.25), evalBez(e, 0.5), evalBez(e, 0.75), e.p3];
+        if (samples.some((pt) => Math.hypot(pt.x - center.x, pt.y - center.y) <= radiusM)) {
+          affectedSet.add(e.id);
+        }
+      }
+      if (zoneEdge) affectedSet.add(zoneEdge.id);
+      const affectedEdgeIds = Array.from(affectedSet);
+
       incident = {
         id,
         type: pick,
-        title: `線区不通・強風規制（${targetEdge?.id ?? "本線区間"}）`,
-        description: `強風規制により区間 ${targetEdge?.id ?? "本線区間"} が不通。山切り（途中折返し）または運休で整理してください。`,
+        title: `強風規制・線区不通（半径${(radiusM / 1000).toFixed(1)}km・${affectedEdgeIds.length}線）`,
+        description: `強風のため指定範囲内の全${affectedEdgeIds.length}線路が通行止め。天候回復まで約${durationHours}時間（半日〜1日）運行再開不可のため、手前駅での山切り（途中折返し）または運休で整理してください。`,
         startedAtSec: state.timeSec,
-        estimatedClearAtSec: state.timeSec + 600,
+        estimatedClearAtSec: state.timeSec + durationHours * 3600,
         resolved: false,
-        targetEdgeId: targetEdge?.id,
+        targetEdgeId: zoneEdge?.id,
+        affectedEdgeIds,
+        affectedZone: { center, radiusM, label: "強風規制エリア" },
         slowLimitKmh: 0,
       };
       break;
+    }
   }
 
   state.incidents.push(incident);
@@ -1632,9 +1695,17 @@ export function applyDispatchAction(
 
     case "CONFIRM_SAFETY_CLEAR": {
       let clearedCount = 0;
+      let waitingRemainSec = 0;
       for (const inc of state.incidents) {
         if (!inc.resolved && inc.type === "EMERGENCY_STOP") {
           if (!action.incidentId || inc.id === action.incidentId) {
+            if (inc.confirmAvailableAtSec !== undefined && state.timeSec < inc.confirmAvailableAtSec) {
+              waitingRemainSec = Math.max(
+                waitingRemainSec,
+                Math.ceil(inc.confirmAvailableAtSec - state.timeSec),
+              );
+              continue;
+            }
             inc.resolved = true;
             clearedCount++;
           }
@@ -1646,6 +1717,15 @@ export function applyDispatchAction(
           state.timeSec,
           "ok",
           `安全確認を完了し、防護無線・非常停止抑止を解除しました（${clearedCount}件）。`,
+        );
+      } else if (waitingRemainSec > 0) {
+        const m = Math.floor(waitingRemainSec / 60);
+        const s = waitingRemainSec % 60;
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `残り ${m}分${s}秒 の現場安全確認が完了するまで運行を再開できません。`,
         );
       }
       break;

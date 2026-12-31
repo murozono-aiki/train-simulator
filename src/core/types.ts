@@ -285,10 +285,18 @@ export interface Incident {
   resolved: boolean;
   targetNodeId?: string;
   targetEdgeId?: string;
+  affectedEdgeIds?: string[];
+  affectedZone?: {
+    center: Point2D;
+    radiusM: number;
+    label?: string;
+  };
   targetTrainId?: string;
   targetCrossoverId?: string;
   slowLimitKmh?: number;
   requiresManualConfirm?: boolean;
+  /** 非常停止ボタン等で「安全確認・抑止解除」が可能になる時刻（秒） */
+  confirmAvailableAtSec?: number;
 }
 
 export type DispatchAction =

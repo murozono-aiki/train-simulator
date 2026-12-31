@@ -36,8 +36,8 @@ describe(".tnet シリアライズ・検証・後方互換", () => {
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(parsed.document.name).toBe("テスト連続需要路線");
-      expect(parsed.document.demandMap.demandField?.gridCols).toBe(112);
-      expect(parsed.document.demandMap.demandField?.gridRows).toBe(70);
+      expect(parsed.document.demandMap.demandField?.gridCols).toBe(120);
+      expect(parsed.document.demandMap.demandField?.gridRows).toBe(75);
       expect((parsed.document.trackGraph.signals ?? []).length).toBeGreaterThan(0);
       expect((parsed.document.trackGraph.stationGroups ?? []).length).toBeGreaterThan(0);
       expect((parsed.document.trackGraph.platforms ?? []).length).toBeGreaterThan(0);

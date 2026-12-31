@@ -15,6 +15,7 @@ import {
 } from "../../core/bezier";
 import {
   getEdgeAllowedDirections,
+  getIncidentAffectedEdgeIds,
   isSignalBackEntryAllowed,
   TRAIN_CAR_GAP_M,
   TRAIN_CAR_LEN_M,
@@ -193,7 +194,7 @@ export class MapCanvasRenderer {
     const h = Math.max(240, rect.height || 460);
     const sx = (w * 0.94) / demandMap.widthMeters;
     const sy = (h * 0.92) / demandMap.heightMeters;
-    this.zoom = Math.max(0.015, Math.min(sx, sy));
+    this.zoom = Math.max(0.008, Math.min(sx, sy));
     this.panX = (w - demandMap.widthMeters * this.zoom) / 2;
     this.panY = (h - demandMap.heightMeters * this.zoom) / 2;
     this.fitted = true;
@@ -203,7 +204,7 @@ export class MapCanvasRenderer {
 
   public focusWorldPoint(pt: Point2D, targetZoom = 0.22) {
     const rect = this.canvas.getBoundingClientRect();
-    this.zoom = Math.max(0.015, Math.min(2.5, targetZoom));
+    this.zoom = Math.max(0.008, Math.min(2.5, targetZoom));
     this.panX = rect.width / 2 - pt.x * this.zoom;
     this.panY = rect.height / 2 - pt.y * this.zoom;
     this.clampPan();
@@ -216,7 +217,7 @@ export class MapCanvasRenderer {
     const cy = rect.height / 2;
     const wx = (cx - this.panX) / this.zoom;
     const wy = (cy - this.panY) / this.zoom;
-    this.zoom = Math.max(0.015, Math.min(2.5, this.zoom * factor));
+    this.zoom = Math.max(0.008, Math.min(2.5, this.zoom * factor));
     this.panX = cx - wx * this.zoom;
     this.panY = cy - wy * this.zoom;
     this.clampPan();
@@ -252,7 +253,7 @@ export class MapCanvasRenderer {
   }
 
   private computeLegacyOffsets(tracks: number): number[] {
-    const sp = Math.max(TRACK_SPACING_M, 5 / Math.max(0.015, this.zoom));
+    const sp = Math.max(TRACK_SPACING_M, 5 / Math.max(0.008, this.zoom));
     if (tracks <= 1) return [0];
     return Array.from({ length: tracks }, (_, i) => (i - (tracks - 1) / 2) * sp);
   }
@@ -440,7 +441,7 @@ export class MapCanvasRenderer {
         const sy = e.clientY - rect.top;
         const before = this.screenToWorld(sx, sy);
         const factor = e.deltaY < 0 ? 1.18 : 0.85;
-        this.zoom = Math.max(0.015, Math.min(2.5, this.zoom * factor));
+        this.zoom = Math.max(0.008, Math.min(2.5, this.zoom * factor));
         this.panX = sx - before.x * this.zoom;
         this.panY = sy - before.y * this.zoom;
         this.clampPan();
@@ -937,6 +938,9 @@ export class MapCanvasRenderer {
 
     this.drawCrossoverDiamonds(ctx);
     this.drawNodes(ctx, graph);
+    if (this.latestSim) {
+      this.drawIncidentZones(ctx, this.latestSim);
+    }
     this.drawGroupLabels(ctx, this.latestSim);
     this.drawParkedTrainsets(ctx, graph, this.latestSim);
 
@@ -989,7 +993,7 @@ export class MapCanvasRenderer {
   }
 
   private drawGrid(ctx: CanvasRenderingContext2D, demand: DemandMap) {
-    const step = this.zoom >= 0.2 ? 500 : this.zoom >= 0.08 ? 1000 : 2000;
+    const step = this.zoom >= 0.2 ? 500 : this.zoom >= 0.08 ? 1000 : this.zoom >= 0.035 ? 2000 : 5000;
     ctx.strokeStyle = "rgba(120, 120, 112, 0.14)";
     ctx.lineWidth = 0.8 / this.zoom;
     ctx.beginPath();
@@ -1058,10 +1062,10 @@ export class MapCanvasRenderer {
     const maxAbs = Math.max(...offsets.map(Math.abs), 0);
 
     const hasSuspension = sim?.incidents.some(
-      (i) => !i.resolved && i.type === "LINE_SUSPENSION" && i.targetEdgeId === edge.id,
+      (i) => !i.resolved && i.type === "LINE_SUSPENSION" && getIncidentAffectedEdgeIds(i).includes(edge.id),
     );
     const hasSignalFault = sim?.incidents.some(
-      (i) => !i.resolved && i.type === "SIGNAL_POINT_FAULT" && i.targetEdgeId === edge.id,
+      (i) => !i.resolved && i.type === "SIGNAL_POINT_FAULT" && getIncidentAffectedEdgeIds(i).includes(edge.id),
     );
 
     if (isRouteHighlighted) {
@@ -1373,6 +1377,41 @@ export class MapCanvasRenderer {
         ctx.fillText(String(node.platformNumber), node.position.x, node.position.y - 16);
         ctx.restore();
       }
+    }
+  }
+
+  private drawIncidentZones(ctx: CanvasRenderingContext2D, sim: SimulationState) {
+    for (const inc of sim.incidents) {
+      if (inc.resolved || !inc.affectedZone) continue;
+      const { center, radiusM, label } = inc.affectedZone;
+      const remainHours = Math.max(1, Math.round((inc.estimatedClearAtSec - sim.timeSec) / 3600));
+      const count = getIncidentAffectedEdgeIds(inc).length;
+
+      ctx.save();
+      ctx.fillStyle = "rgba(185, 28, 28, 0.11)";
+      ctx.strokeStyle = "#9b2c2c";
+      ctx.lineWidth = 2.2 / this.zoom;
+      ctx.setLineDash([120, 70]);
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, radiusM, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const fs = Math.max(10.5 / this.zoom, 220);
+      ctx.font = `bold ${fs}px sans-serif`;
+      ctx.textAlign = "center";
+      const txt = `${label ?? "強風規制エリア"}（${count}線不通・回復見込約${remainHours}h）`;
+      const tw = ctx.measureText(txt).width;
+      const ly = center.y - radiusM - fs * 0.45;
+      ctx.fillStyle = "rgba(254, 242, 242, 0.94)";
+      ctx.strokeStyle = "#9b2c2c";
+      ctx.lineWidth = 1 / this.zoom;
+      ctx.fillRect(center.x - tw / 2 - 48, ly - fs * 0.92, tw + 96, fs * 1.28);
+      ctx.strokeRect(center.x - tw / 2 - 48, ly - fs * 0.92, tw + 96, fs * 1.28);
+      ctx.fillStyle = "#9b2c2c";
+      ctx.fillText(txt, center.x, ly);
+      ctx.restore();
     }
   }
 

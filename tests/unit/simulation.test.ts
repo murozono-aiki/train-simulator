@@ -33,16 +33,40 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
       expect(next.incidents[next.incidents.length - 1].type).toBe(type);
 
       if (type === "EMERGENCY_STOP") {
-        const cleared = applyDispatchAction(next, graph, { type: "CONFIRM_SAFETY_CLEAR" });
+        // 発生直後は現場安全確認中（3分間）のため解除不可
+        const tooEarly = applyDispatchAction(next, graph, { type: "CONFIRM_SAFETY_CLEAR" });
+        expect(tooEarly.kpi.activeIncidentCount).toBe(1);
+        const waited = stepSimulation(next, graph, 180);
+        const cleared = applyDispatchAction(waited, graph, { type: "CONFIRM_SAFETY_CLEAR" });
         expect(cleared.kpi.activeIncidentCount).toBe(0);
       }
       if (type === "VEHICLE_FAULT") {
         const tid = next.incidents[next.incidents.length - 1].targetTrainId!;
+        // 車両差替で即時復旧
         const swapped = applyDispatchAction(next, graph, { type: "SWAP_VEHICLE", trainId: tid });
         expect(swapped.trains.find((t) => t.trainId === tid)?.faulted).toBe(false);
+        // 10分（600秒）経過で自動応急復旧
+        const autoRecovered = stepSimulation(next, graph, 600);
+        expect(autoRecovered.kpi.activeIncidentCount).toBe(0);
+        expect(autoRecovered.trains.find((t) => t.trainId === tid)?.faulted).toBe(false);
+      }
+      if (type === "LINE_SUSPENSION") {
+        const inc = next.incidents[next.incidents.length - 1];
+        expect(inc.affectedZone).toBeDefined();
+        expect(inc.affectedZone!.radiusM).toBeGreaterThanOrEqual(2800);
+        expect((inc.affectedEdgeIds ?? []).length).toBeGreaterThanOrEqual(2);
+        const dur = inc.estimatedClearAtSec - inc.startedAtSec;
+        expect(dur).toBeGreaterThanOrEqual(12 * 3600);
+        expect(dur).toBeLessThanOrEqual(24 * 3600);
+        // 2時間経過しても半日〜1日の強風不通は自動復旧しない
+        let stillBlocked = next;
+        for (let i = 0; i < 12; i++) {
+          stillBlocked = stepSimulation(stillBlocked, graph, 600);
+        }
+        expect(stillBlocked.incidents[stillBlocked.incidents.length - 1].resolved).toBe(false);
       }
     }
-  });
+  }, 20000);
 
   it("早着しても発車時刻まで待機し、余裕時分がある場合は速度調整（pacingActive）する", () => {
     const simpleGraph: TrackGraph = {
@@ -98,9 +122,16 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     state = triggerRandomIncident(state, graph, "LINE_SUSPENSION");
     expect(state.depots.length).toBeGreaterThanOrEqual(2);
 
-    const passingStation = graph.nodes.find((n) => n.hasPassingSiding)!;
     const trMain =
       state.trains.find((t) => !t.isDeadhead && t.effectiveStops.length >= 3) ?? state.trains[0];
+    const trStartGroup = getNodeGroupId(graph, trMain.effectiveStops[0].nodeId);
+    const passingStation =
+      graph.nodes.find(
+        (n) =>
+          n.hasPassingSiding &&
+          getNodeGroupId(graph, n.id) !== trStartGroup &&
+          trMain.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === getNodeGroupId(graph, n.id)),
+      ) ?? graph.nodes.find((n) => n.hasPassingSiding && getNodeGroupId(graph, n.id) !== trStartGroup)!;
 
     state = applyDispatchAction(state, graph, { type: "HOLD_TRAIN", trainId: trMain.trainId });
     expect(state.trains.find((t) => t.trainId === trMain.trainId)?.heldByUser).toBe(true);
@@ -184,12 +215,12 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     const initNodes = new Set(parkedInit.map((p) => p.nodeId));
     expect(initNodes.size).toBe(parkedInit.length);
 
-    // 600秒ステップの性能回帰テスト（キャッシュ・JIT ウォームアップ後に計測。並列テスト時の揺らぎを考慮し < 500ms）
+    // 600秒ステップの性能回帰テスト（キャッシュ・JIT ウォームアップ後に計測。42km/48本スケール・並列揺らぎ考慮で < 900ms）
     stepSimulation(startState, graph, 1);
     const t0 = performance.now();
     const after = stepSimulation(startState, graph, 600);
     const elapsedMs = performance.now() - t0;
-    expect(elapsedMs).toBeLessThan(500);
+    expect(elapsedMs).toBeLessThan(900);
 
     // 編成チェーンがリンクされていること
     const chained = after.trains.find((t) => t.previousTrainId);
@@ -758,14 +789,14 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
 
   it("デフォルト自動生成マップ・ダイヤで出発信号が青になって全列車が運行完了し永久スタックしない", () => {
     let s = createInitialSimulationState(demand, graph, timetable, 20261230);
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 30; i++) {
       s = stepSimulation(s, graph, 600);
     }
     const stuck = s.trains.filter((t) => t.status === "running" && t.speedKmh < 1);
     expect(stuck.length).toBe(0);
-    expect(s.kpi.completedTrainCount).toBeGreaterThanOrEqual(6);
+    expect(s.kpi.completedTrainCount).toBeGreaterThanOrEqual(40);
     expect(s.kpi.completedTrainCount).toBe(s.trains.length);
-  });
+  }, 20000);
 
   it("遅延発生時、先行列車がすでにホームを抜けて次区間へ進出済みなのにホーム手前スロートで誤停止しない", () => {
     let s = createInitialSimulationState(demand, graph, timetable, 20261230);
@@ -826,5 +857,5 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     }
 
     expect(falseThroatStops).toBe(0);
-  });
+  }, 20000);
 });

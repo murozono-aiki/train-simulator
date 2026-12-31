@@ -1,10 +1,10 @@
 import type { DemandField, DemandMap, DemandZone, OdPair, TownLabel } from "./types";
 
-export const DEFAULT_GRID_COLS = 112;
-export const DEFAULT_GRID_ROWS = 70;
-export const DEFAULT_CELL_SIZE_M = 225;
-export const DEFAULT_MAP_WIDTH_M = DEFAULT_GRID_COLS * DEFAULT_CELL_SIZE_M; // 25,200 m
-export const DEFAULT_MAP_HEIGHT_M = DEFAULT_GRID_ROWS * DEFAULT_CELL_SIZE_M; // 15,750 m
+export const DEFAULT_GRID_COLS = 120;
+export const DEFAULT_GRID_ROWS = 75;
+export const DEFAULT_CELL_SIZE_M = 350;
+export const DEFAULT_MAP_WIDTH_M = DEFAULT_GRID_COLS * DEFAULT_CELL_SIZE_M; // 42,000 m
+export const DEFAULT_MAP_HEIGHT_M = DEFAULT_GRID_ROWS * DEFAULT_CELL_SIZE_M; // 26,250 m
 
 /**
  * 決定論的疑似乱数生成器（Mulberry32）
@@ -114,7 +114,7 @@ export function buildOdPairs(zones: DemandZone[], speedHintKmh = 58): OdPair[] {
       });
     }
   }
-  return pairs.sort((a, b) => b.passengersPerHour - a.passengersPerHour).slice(0, 14);
+  return pairs.sort((a, b) => b.passengersPerHour - a.passengersPerHour).slice(0, 18);
 }
 
 /**
@@ -162,10 +162,10 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
   const widthMeters = gridCols * cellSizeM;
   const heightMeters = gridRows * cellSizeM;
 
-  // 広域マップ（25.2km × 15.75km）に中央本線コリドー＋南北支線/環状線候補の都市核を 9〜11 個生成
-  const mainCount = 5;
-  const northCount = 2 + Math.floor(rng() * 2); // 2..3
-  const southCount = 2 + Math.floor(rng() * 2); // 2..3
+  // 広域マップ（42.0km × 26.25km）に中央本線コリドー8都市＋南北支線/環状線候補6都市の計14都市核を生成
+  const mainCount = 8;
+  const northCount = 3;
+  const southCount = 3;
   const usedNames = new Set<string>();
   const towns: TownLabel[] = [];
   const nuclei: Array<{
@@ -181,11 +181,11 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
 
   const riverPhase = rng() * Math.PI * 2;
   const riverXBase = widthMeters * (0.38 + rng() * 0.24);
-  const riverAmp = 1000 + rng() * 1100;
+  const riverAmp = 1600 + rng() * 1600;
 
   const pushNucleus = (x: number, y: number, kind: TownLabel["kind"], idx: number) => {
-    const clampedX = Math.max(1800, Math.min(widthMeters - 1800, x));
-    const clampedY = Math.max(1400, Math.min(heightMeters - 1400, y));
+    const clampedX = Math.max(2800, Math.min(widthMeters - 2800, x));
+    const clampedY = Math.max(2000, Math.min(heightMeters - 2000, y));
     const name = generateUniqueTownName(rng, usedNames);
     const ampO =
       kind === "suburb"
@@ -203,8 +203,8 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
           : kind === "port" || kind === "resort"
             ? 64 + rng() * 18
             : 28 + rng() * 16;
-    const sigmaO = kind === "suburb" ? 2100 + rng() * 600 : 1600 + rng() * 500;
-    const sigmaD = kind === "cbd" ? 1900 + rng() * 500 : 1500 + rng() * 450;
+    const sigmaO = kind === "suburb" ? 2400 + rng() * 600 : 2000 + rng() * 550;
+    const sigmaD = kind === "cbd" ? 2200 + rng() * 600 : 2000 + rng() * 500;
 
     nuclei.push({ x: clampedX, y: clampedY, sigmaO, sigmaD, ampO, ampD, kind, name });
     towns.push({
@@ -217,13 +217,13 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
   };
 
   let townSeq = 1;
-  // 中央東西コリドー（5都市）
+  // 中央東西コリドー（8都市・駅間平均約4.4km・全長約31km）
   for (let i = 0; i < mainCount; i++) {
     const frac = i / (mainCount - 1);
-    const x = widthMeters * (0.14 + frac * 0.72) + (rng() - 0.5) * 900;
-    const y = heightMeters * (0.44 + rng() * 0.14);
+    const x = widthMeters * (0.13 + frac * 0.74) + (rng() - 0.5) * 700;
+    const y = heightMeters * (0.45 + rng() * 0.10);
     const kind: TownLabel["kind"] =
-      i === 3 ? "cbd" : i === 2 ? "city" : i === 0 || i === 1 ? "suburb" : "city";
+      i === 4 || i === 5 ? "cbd" : i === 2 || i === 6 ? "city" : "suburb";
     pushNucleus(x, y, kind, townSeq++);
   }
 
@@ -231,7 +231,7 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
   for (let i = 0; i < northCount; i++) {
     const frac = (i + 0.5) / northCount;
     const x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
-    const y = heightMeters * (0.14 + rng() * 0.16);
+    const y = heightMeters * (0.13 + rng() * 0.14);
     const kind: TownLabel["kind"] = i === 0 ? "resort" : rng() > 0.45 ? "suburb" : "city";
     pushNucleus(x, y, kind, townSeq++);
   }
@@ -240,7 +240,7 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
   for (let i = 0; i < southCount; i++) {
     const frac = (i + 0.5) / southCount;
     const x = widthMeters * (0.18 + frac * 0.64) + (rng() - 0.5) * 1400;
-    const y = heightMeters * (0.72 + rng() * 0.16);
+    const y = heightMeters * (0.73 + rng() * 0.14);
     const kind: TownLabel["kind"] = i === southCount - 1 ? "port" : "suburb";
     pushNucleus(x, y, kind, townSeq++);
   }
@@ -256,17 +256,17 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
       const idx = gy * gridCols + gx;
 
       // 緩やかな丘陵 + 蛇行する低地（川筋）
-      const terrain = fbm2D(wx / 4600, wy / 4600, s + 31, 3);
+      const terrain = fbm2D(wx / 6800, wy / 6800, s + 31, 3);
       const riverCenterX = riverXBase + Math.sin((wy / heightMeters) * Math.PI * 1.4 + riverPhase) * riverAmp;
       const riverDist = Math.abs(wx - riverCenterX);
-      const riverCarve = Math.exp(-(riverDist * riverDist) / (2 * 420 * 420)) * 38;
+      const riverCarve = Math.exp(-(riverDist * riverDist) / (2 * 560 * 560)) * 38;
       const edgeHill =
         Math.pow(Math.max(0, Math.abs(wy / heightMeters - 0.5) - 0.30) / 0.20, 1.8) * 28;
       const elev = clamp100(terrain * 60 + 24 + edgeHill - riverCarve);
       elevationGrid[idx] = elev;
 
       const waterMask = elev < 14 ? 0.15 : elev > 74 ? 0.48 : 1.0;
-      const micro = fbm2D(wx / 2200, wy / 2200, s + 701, 2);
+      const micro = fbm2D(wx / 3200, wy / 3200, s + 701, 2);
 
       let oVal = 4 + micro * 10;
       let dVal = 3 + micro * 8;
@@ -295,8 +295,8 @@ export function generateProceduralDemandMap(seed = 20261230): DemandMap {
     towns,
   };
 
-  // 互換用サマリ zones / odPairs（上位 8 核）
-  const zones: DemandZone[] = nuclei.slice(0, 8).map((n, i) => ({
+  // 互換用サマリ zones / odPairs（上位 10 核）
+  const zones: DemandZone[] = nuclei.slice(0, 10).map((n, i) => ({
     id: `z-proc-${i + 1}`,
     name: n.name,
     position: { x: Math.round(n.x), y: Math.round(n.y) },

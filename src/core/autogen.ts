@@ -5,6 +5,7 @@ import {
   buildDepotTopology,
   buildStationTopology,
   computeRoutePathWithWaypoints,
+  detectNetworkConflicts,
   getStationDisplayGroups,
   splitEdgeAtPoint,
 } from "./topology";
@@ -46,7 +47,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     (a, b) => Math.abs(a.position.y - midY) - Math.abs(b.position.y - midY),
   );
   const mainTowns = byCorridor
-    .slice(0, Math.min(5, sourcePoints.length))
+    .slice(0, Math.min(8, sourcePoints.length))
     .sort((a, b) => a.position.x - b.position.x);
   const branchCandidates = byCorridor
     .slice(mainTowns.length)
@@ -55,7 +56,8 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
   let graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
 
   const mainStations: ReturnType<typeof buildStationTopology>[] = [];
-  const mainTrackCounts = [2, 3, 4, 5, 3];
+  // 8駅幹線: 2面4線/5線の待避・緩急接続駅（st-3, st-5, st-7）＋3線中線駅（st-6）＋2線通過駅（st-2, st-4）
+  const mainTrackCounts = [3, 2, 5, 2, 4, 3, 4, 3];
 
   let cumulativeKm = 0;
   for (let i = 0; i < mainTowns.length; i++) {
@@ -627,16 +629,16 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
   const lastSt = mainStations[mainStations.length - 1];
   if (firstSt) {
     const targetPort = firstSt.westNodes[firstSt.westNodes.length - 1];
-    const entryX = Math.max(2000, targetPort.position.x - 1350);
+    const entryX = Math.max(2800, targetPort.position.x - 1400);
     const dx = Math.abs(targetPort.position.x - entryX);
-    const dy = Math.min(360, Math.max(240, dx * 0.3));
-    const entryY = Math.min(demandMap.heightMeters - 1600, targetPort.position.y + dy);
+    const dy = Math.min(380, Math.max(240, dx * 0.3));
+    const entryY = Math.min(demandMap.heightMeters - 1800, targetPort.position.y + dy);
     const westDepot = buildDepotTopology(graph, {
       id: "depot-west",
       name: `${firstSt.group.name}車両基地`,
       entryPosition: { x: entryX, y: entryY },
       orientationRad: Math.PI,
-      stablingCapacity: 6,
+      stablingCapacity: 8,
       km: 0,
     });
     graph = westDepot.graph;
@@ -670,16 +672,16 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
 
   if (lastSt) {
     const targetPort = lastSt.eastNodes[lastSt.eastNodes.length - 1];
-    const entryX = Math.min(demandMap.widthMeters - 2600, targetPort.position.x + 1350);
+    const entryX = Math.min(demandMap.widthMeters - 2300, targetPort.position.x + 1400);
     const dx = Math.abs(entryX - targetPort.position.x);
-    const dy = Math.min(360, Math.max(240, dx * 0.3));
-    const entryY = Math.min(demandMap.heightMeters - 1600, targetPort.position.y + dy);
+    const dy = Math.min(380, Math.max(240, dx * 0.3));
+    const entryY = Math.min(demandMap.heightMeters - 1800, targetPort.position.y + dy);
     const eastDepot = buildDepotTopology(graph, {
       id: "depot-east",
       name: `${lastSt.group.name}電留線`,
       entryPosition: { x: entryX, y: entryY },
       orientationRad: 0,
-      stablingCapacity: 3,
+      stablingCapacity: 6,
       km: Number((lastSt.group.km + 1.2).toFixed(2)),
     });
     graph = eastDepot.graph;
@@ -711,12 +713,12 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     graph = { ...graph, edges: [...graph.edges, leadEdge] };
   }
 
-  // 単線支線を1本自動生成（hub から十分な距離・角度の都市を選択し R >= 160m を保証）
+  // 単線支線を1本自動生成（st-3 の中線 p3 から十分な距離の都市へ接続し R >= 160m を保証）
   if (mainStations.length >= 3 && branchCandidates.length >= 1) {
-    const hub = mainStations[1];
+    const hub = mainStations[2];
     const brTown =
       branchCandidates.find(
-        (t) => Math.hypot(t.position.x - hub.group.position.x, t.position.y - hub.group.position.y) >= 2200,
+        (t) => Math.hypot(t.position.x - hub.group.position.x, t.position.y - hub.group.position.y) >= 3200,
       ) ?? branchCandidates[0];
     const brAngle = Math.atan2(
       brTown.position.y - hub.group.position.y,
@@ -744,16 +746,20 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     });
     graph = brStation.graph;
 
+    const midIdx = Math.floor(hub.eastNodes.length / 2);
     const hubBranchPort =
-      hub.eastNodes.length >= 3
-        ? hub.eastNodes[1]
-        : hub.eastNodes[hub.eastNodes.length - 1];
+      brTown.position.x >= hub.group.position.x
+        ? hub.eastNodes[midIdx]
+        : hub.westNodes[midIdx];
     const brTargetPort =
       brTown.position.x >= hub.group.position.x ? brStation.westNodes[0] : brStation.eastNodes[0];
 
     const brSolved = solveSafeEdgeGeometry(
       hubBranchPort.position,
-      { x: Math.cos(hub.group.orientationRad), y: Math.sin(hub.group.orientationRad) },
+      {
+        x: brTown.position.x >= hub.group.position.x ? Math.cos(hub.group.orientationRad) : -Math.cos(hub.group.orientationRad),
+        y: brTown.position.x >= hub.group.position.x ? Math.sin(hub.group.orientationRad) : -Math.sin(hub.group.orientationRad),
+      },
       brTargetPort.position,
       {
         x: brTown.position.x >= hub.group.position.x ? Math.cos(normAngle) : -Math.cos(normAngle),
@@ -888,7 +894,7 @@ function estimateTravelSecFromPath(
  */
 export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph): Timetable {
   const startSec = 7 * 3600;
-  const endSec = 10 * 3600;
+  const endSec = 11 * 3600;
 
   const groups = getStationDisplayGroups(graph);
   const stationGroups = groups.filter((g) => g.kind === "station");
@@ -908,11 +914,18 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       .map((id) => graph.nodes.find((n) => n.id === id))
       .filter((n): n is TrackNode => Boolean(n));
 
-  const pickPlatform = (g: (typeof mainGroups)[number], dir: "outbound" | "inbound"): TrackNode | null => {
+  const pickPlatform = (
+    g: (typeof mainGroups)[number],
+    dir: "outbound" | "inbound",
+    useSiding = false,
+  ): TrackNode | null => {
     const members = getGroupNodes(g);
     if (members.length === 0) return null;
     if (members.length === 1) return members[0];
-    return dir === "outbound" ? members[0] : members[members.length - 1];
+    if (dir === "outbound") {
+      return useSiding && members.length >= 4 ? members[1] : members[0];
+    }
+    return useSiding && members.length >= 4 ? members[members.length - 2] : members[members.length - 1];
   };
 
   const westDepot = depotGroups[0];
@@ -937,20 +950,44 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     originDepotNodeId?: string;
     returnDepotNodeId?: string;
     isDeadhead?: boolean;
+    overtakeGroupIds?: string[];
   }): TrainSchedule | null => {
     const seq = params.seqNodes;
     if (seq.length < 2) return null;
     const stops: TrainStop[] = [];
     let t = params.departSec;
+    const overtakeSet = new Set(params.overtakeGroupIds ?? []);
 
     for (let i = 0; i < seq.length; i++) {
       const node = seq[i];
       const isEnd = i === 0 || i === seq.length - 1;
       const isDepot = node.kind === "depot";
+      const stGroupId = node.stationGroupId ?? node.id;
+      const isRapidPass =
+        params.trainClass === "rapid" &&
+        (stGroupId === "st-2" || stGroupId === "st-4");
+      const isExpressPass =
+        params.trainClass === "express" &&
+        (stGroupId === "st-2" || stGroupId === "st-4" || stGroupId === "st-6");
       const pass = params.isDeadhead
         ? !isEnd
-        : params.trainClass === "rapid" && !isEnd && !node.hasPassingSiding;
-      const dwell = pass ? 0 : isDepot ? 20 : isEnd ? 40 : 35;
+        : !isEnd && (isRapidPass || isExpressPass);
+      const isOvertakeStop =
+        !pass &&
+        !isEnd &&
+        params.trainClass === "local" &&
+        overtakeSet.has(stGroupId);
+      const dwell = pass
+        ? 0
+        : isDepot
+          ? 20
+          : isEnd
+            ? 40
+            : isOvertakeStop
+              ? 180
+              : params.trainClass === "express"
+                ? 30
+                : 35;
 
       if (i > 0) {
         const path = computeRoutePathWithWaypoints(graph, seq[i - 1].id, node.id, []);
@@ -965,7 +1002,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         pass,
         passTimeSpecified: pass ? false : undefined,
         platform: node.platformNumber ?? (params.direction === "outbound" ? 1 : 2),
-        overtakeWait: !pass && node.hasPassingSiding && params.trainClass === "local",
+        overtakeWait: isOvertakeStop,
         turnback: i === seq.length - 1,
       });
       t += dwell;
@@ -1035,27 +1072,74 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       ? westTurnCand
       : westTermNode;
 
-  const westOutSeq = [westTermNode, ...outNodes.slice(1, outNodes.length - 1), eastTurnNode];
-  const westInSeq = [eastTurnNode, ...inNodes.slice(1, inNodes.length - 1), westTermNode];
-  const eastInSeq = [eastTermNode, ...inNodes.slice(1, inNodes.length - 1), westTurnNode];
-  const eastOutSeq = [westTurnNode, ...outNodes.slice(1, outNodes.length - 1), eastTermNode];
+  const eastMembers = getGroupNodes(mainGroups[mainGroups.length - 1]);
+  const westMembers = getGroupNodes(mainGroups[0]);
+  const eastTurnLocal = eastTurnNode;
+  const eastMidCand = eastMembers[1];
+  const eastTurnFast =
+    eastMidCand &&
+    eastMidCand.id !== eastTermNode.id &&
+    outNodes.length >= 2 &&
+    inNodes.length >= 2 &&
+    computeRoutePathWithWaypoints(graph, outNodes[outNodes.length - 2].id, eastMidCand.id, []) &&
+    computeRoutePathWithWaypoints(graph, eastMidCand.id, inNodes[1].id, [])
+      ? eastMidCand
+      : eastTurnLocal;
+
+  const westTurnLocal = westTurnNode;
+  const westMidCand = westMembers[1];
+  const westTurnFast =
+    westMidCand &&
+    westMidCand.id !== westTermNode.id &&
+    outNodes.length >= 2 &&
+    inNodes.length >= 2 &&
+    computeRoutePathWithWaypoints(graph, inNodes[inNodes.length - 2].id, westMidCand.id, []) &&
+    computeRoutePathWithWaypoints(graph, westMidCand.id, outNodes[1].id, [])
+      ? westMidCand
+      : westTurnLocal;
+
+  const buildOutSeq = (startNode: TrackNode, endNode: TrackNode, sidingGroupIds: string[] = []): TrackNode[] => {
+    const sidingSet = new Set(sidingGroupIds);
+    const mids = mainGroups
+      .slice(1, mainGroups.length - 1)
+      .map((g) => pickPlatform(g, "outbound", sidingSet.has(g.id)))
+      .filter((n): n is TrackNode => Boolean(n));
+    return [startNode, ...mids, endNode];
+  };
+
+  const buildInSeq = (startNode: TrackNode, endNode: TrackNode, sidingGroupIds: string[] = []): TrackNode[] => {
+    const sidingSet = new Set(sidingGroupIds);
+    const mids = [...mainGroups]
+      .reverse()
+      .slice(1, mainGroups.length - 1)
+      .map((g) => pickPlatform(g, "inbound", sidingSet.has(g.id)))
+      .filter((n): n is TrackNode => Boolean(n));
+    return [startNode, ...mids, endNode];
+  };
+
+  const classLabel = (cls: TrainClass) =>
+    cls === "express" ? "特急" : cls === "rapid" ? "快速" : "普通";
 
   const appendChain = (chain: Array<TrainSchedule | null>) => {
     const valid = chain.filter((c): c is TrainSchedule => Boolean(c));
     for (const c of valid) trains.push(c);
   };
 
-  // 1) 西車両基地発着 3編成（下り=奇数, 上り=偶数, 回送=回 接頭辞, 運用番号=01/02/03運用）
+  // 1) 西車両基地発着 7編成（01〜07運用・各4スジ = 28本。普通・快速・特急＋待避/緩急接続）
   const westSpecs = [
-    { setId: "F01", dutyNumber: "01運用", slotIdx: 0, baseDep: startSec - 360, cls: "local" as TrainClass, cars: 4, outNum: "101M", inNum: "102M", dhOut: "回801M", dhIn: "回802M" },
-    { setId: "F02", dutyNumber: "02運用", slotIdx: 1, baseDep: startSec + 600, cls: "rapid" as TrainClass, cars: 6, outNum: "303M", inNum: "304M", dhOut: "回803M", dhIn: "回804M" },
-    { setId: "F03", dutyNumber: "03運用", slotIdx: 2, baseDep: startSec + 1560, cls: "local" as TrainClass, cars: 4, outNum: "105M", inNum: "106M", dhOut: "回805M", dhIn: "回806M" },
+    { setId: "F01", dutyNumber: "01運用", slotIdx: 0, baseDep: startSec - 420, cls: "local" as TrainClass, cars: 4, outNum: "101M", inNum: "102M", dhOut: "回801M", dhIn: "回802M", outSiding: ["st-3"], inSiding: ["st-5"] },
+    { setId: "F02", dutyNumber: "02運用", slotIdx: 1, baseDep: startSec + 60, cls: "rapid" as TrainClass, cars: 6, outNum: "303M", inNum: "304M", dhOut: "回803M", dhIn: "回804M", outSiding: [], inSiding: [] },
+    { setId: "F03", dutyNumber: "03運用", slotIdx: 2, baseDep: startSec + 420, cls: "local" as TrainClass, cars: 4, outNum: "105M", inNum: "106M", dhOut: "回805M", dhIn: "回806M", outSiding: ["st-5"], inSiding: ["st-3"] },
+    { setId: "F04", dutyNumber: "04運用", slotIdx: 3, baseDep: startSec + 840, cls: "express" as TrainClass, cars: 6, outNum: "7M", inNum: "8M", dhOut: "回807M", dhIn: "回808M", outSiding: [], inSiding: [] },
+    { setId: "F05", dutyNumber: "05運用", slotIdx: 4, baseDep: startSec + 1260, cls: "local" as TrainClass, cars: 4, outNum: "109M", inNum: "110M", dhOut: "回809M", dhIn: "回810M", outSiding: ["st-3"], inSiding: ["st-5"] },
+    { setId: "F06", dutyNumber: "06運用", slotIdx: 5, baseDep: startSec + 1680, cls: "rapid" as TrainClass, cars: 6, outNum: "311M", inNum: "312M", dhOut: "回811M", dhIn: "回812M", outSiding: [], inSiding: [] },
+    { setId: "F07", dutyNumber: "07運用", slotIdx: 6, baseDep: startSec + 2100, cls: "local" as TrainClass, cars: 4, outNum: "113M", inNum: "114M", dhOut: "回813M", dhIn: "回814M", outSiding: ["st-5"], inSiding: ["st-3"] },
   ];
 
   for (const sp of westSpecs) {
     const slotNode = westSlots[sp.slotIdx];
-    const startSt = westOutSeq[0];
-    const endSt = westOutSeq[westOutSeq.length - 1];
+    const startSt = westTermNode;
+    const endSt = sp.cls === "local" ? eastTurnLocal : eastTurnFast;
     if (!slotNode || !startSt || !endSt) continue;
 
     const leg1 = buildLeg({
@@ -1079,34 +1163,36 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg2 = buildLeg({
       id: `tr-${sp.setId}-out`,
       number: sp.outNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
+      name: `${classLabel(sp.cls)} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
-      seqNodes: westOutSeq,
-      departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
+      seqNodes: buildOutSeq(startSt, endSt, sp.outSiding),
+      departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 90,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
       dutyOrder: 2,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
+      overtakeGroupIds: sp.outSiding,
     });
     if (!leg2) continue;
 
     const leg3 = buildLeg({
       id: `tr-${sp.setId}-in`,
       number: sp.inNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
+      name: `${classLabel(sp.cls)} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
-      seqNodes: westInSeq,
-      departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
+      seqNodes: buildInSeq(endSt, startSt, sp.inSiding),
+      departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
       dutyOrder: 3,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
+      overtakeGroupIds: sp.inSiding,
     });
     if (!leg3) continue;
 
@@ -1117,7 +1203,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       trainClass: "deadhead",
       direction: "inbound",
       seqNodes: [startSt, slotNode],
-      departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 180,
+      departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 90,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
@@ -1129,16 +1215,19 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     if (leg4) appendChain([leg1, leg2, leg3, leg4]);
   }
 
-  // 2) 東電留線発着 2編成（上り=偶数, 下り=奇数, 回送=回 接頭辞, 運用番号=11/12運用）
+  // 2) 東電留線発着 4編成（11〜14運用・各4スジ = 16本。普通・快速・特急＋待避/緩急接続）
   const eastSpecs = [
-    { setId: "F11", dutyNumber: "11運用", slotIdx: 0, baseDep: startSec + 120, cls: "local" as TrainClass, cars: 4, inNum: "112M", outNum: "111M", dhOut: "回822M", dhIn: "回821M" },
-    { setId: "F12", dutyNumber: "12運用", slotIdx: 1, baseDep: startSec + 1080, cls: "rapid" as TrainClass, cars: 6, inNum: "314M", outNum: "313M", dhOut: "回824M", dhIn: "回823M" },
+    { setId: "F11", dutyNumber: "11運用", slotIdx: 0, baseDep: startSec - 180, cls: "local" as TrainClass, cars: 4, inNum: "122M", outNum: "121M", dhOut: "回822M", dhIn: "回821M", inSiding: ["st-5"], outSiding: ["st-3"] },
+    { setId: "F12", dutyNumber: "12運用", slotIdx: 1, baseDep: startSec + 300, cls: "rapid" as TrainClass, cars: 6, inNum: "324M", outNum: "323M", dhOut: "回824M", dhIn: "回823M", inSiding: [], outSiding: [] },
+    { setId: "F13", dutyNumber: "13運用", slotIdx: 2, baseDep: startSec + 780, cls: "local" as TrainClass, cars: 4, inNum: "126M", outNum: "125M", dhOut: "回826M", dhIn: "回825M", inSiding: ["st-3"], outSiding: ["st-5"] },
+    { setId: "F14", dutyNumber: "14運用", slotIdx: 3, baseDep: startSec + 1200, cls: "express" as TrainClass, cars: 6, inNum: "28M", outNum: "27M", dhOut: "回828M", dhIn: "回827M", inSiding: [], outSiding: [] },
   ];
 
   for (const sp of eastSpecs) {
     const slotNode = eastSlots[sp.slotIdx];
-    const startSt = eastInSeq[0];
-    if (!slotNode || !startSt) continue;
+    const startSt = eastTermNode;
+    const endSt = sp.cls === "local" ? westTurnLocal : westTurnFast;
+    if (!slotNode || !startSt || !endSt) continue;
 
     const leg1 = buildLeg({
       id: `tr-${sp.setId}-dhout`,
@@ -1161,34 +1250,36 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg2 = buildLeg({
       id: `tr-${sp.setId}-in`,
       number: sp.inNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
+      name: `${classLabel(sp.cls)} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
-      seqNodes: eastInSeq,
-      departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
+      seqNodes: buildInSeq(startSt, endSt, sp.inSiding),
+      departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 90,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
       dutyOrder: 2,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
+      overtakeGroupIds: sp.inSiding,
     });
     if (!leg2) continue;
 
     const leg3 = buildLeg({
       id: `tr-${sp.setId}-out`,
       number: sp.outNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
+      name: `${classLabel(sp.cls)} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
-      seqNodes: eastOutSeq,
-      departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
+      seqNodes: buildOutSeq(endSt, startSt, sp.outSiding),
+      departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
       dutyOrder: 3,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
+      overtakeGroupIds: sp.outSiding,
     });
     if (!leg3) continue;
 
@@ -1199,7 +1290,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       trainClass: "deadhead",
       direction: "outbound",
       seqNodes: [startSt, slotNode],
-      departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 180,
+      departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 90,
       cars: sp.cars,
       trainsetId: sp.setId,
       dutyNumber: sp.dutyNumber,
@@ -1211,9 +1302,9 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     if (leg4) appendChain([leg1, leg2, leg3, leg4]);
   }
 
-  // 3) 支線駅夜間滞泊 1編成（上り偶数 502M → 下り奇数 501M, 21運用）
-  if (branchGroups.length > 0 && mainGroups.length >= 2) {
-    const hub = mainGroups[1];
+  // 3) 支線駅夜間滞泊 1編成（2往復4本: 502M → 501M → 504M → 503M, 21運用）
+  if (branchGroups.length > 0 && mainGroups.length >= 3) {
+    const hub = mainGroups[2];
     const br = branchGroups[0];
     const brHome = graph.nodes.find((n) => n.id === br.representativeNodeId);
     const hubPort = getGroupNodes(hub).find(
@@ -1236,22 +1327,53 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         dutyNumber: "21運用",
         dutyOrder: 1,
       });
-      if (leg1) {
-        const leg2 = buildLeg({
-          id: "tr-F21-2",
-          number: "501M",
-          name: `支線普通（${hub.name}→${br.name}）`,
-          trainClass: "local",
-          direction: "outbound",
-          seqNodes: [hubPort, brHome],
-          departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 240,
-          cars: 2,
-          trainsetId: "F21",
-          dutyNumber: "21運用",
-          dutyOrder: 2,
-        });
-        if (leg2) appendChain([leg1, leg2]);
-      }
+      const leg2 = leg1
+        ? buildLeg({
+            id: "tr-F21-2",
+            number: "501M",
+            name: `支線普通（${hub.name}→${br.name}）`,
+            trainClass: "local",
+            direction: "outbound",
+            seqNodes: [hubPort, brHome],
+            departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 240,
+            cars: 2,
+            trainsetId: "F21",
+            dutyNumber: "21運用",
+            dutyOrder: 2,
+          })
+        : null;
+      const leg3 = leg2
+        ? buildLeg({
+            id: "tr-F21-3",
+            number: "504M",
+            name: `支線普通（${br.name}→${hub.name}）`,
+            trainClass: "local",
+            direction: "inbound",
+            seqNodes: [brHome, hubPort],
+            departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 360,
+            cars: 2,
+            trainsetId: "F21",
+            dutyNumber: "21運用",
+            dutyOrder: 3,
+          })
+        : null;
+      const leg4 = leg3
+        ? buildLeg({
+            id: "tr-F21-4",
+            number: "503M",
+            name: `支線普通（${hub.name}→${br.name}）`,
+            trainClass: "local",
+            direction: "outbound",
+            seqNodes: [hubPort, brHome],
+            departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 240,
+            cars: 2,
+            trainsetId: "F21",
+            dutyNumber: "21運用",
+            dutyOrder: 4,
+          })
+        : null;
+      if (leg1 && leg2 && leg3 && leg4) appendChain([leg1, leg2, leg3, leg4]);
+      else if (leg1 && leg2) appendChain([leg1, leg2]);
     }
   }
 
@@ -1299,6 +1421,31 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         const occs = used.get(key) ?? [];
         occs.push({ start: s.arrivalSec, end: s.departureSec });
         used.set(key, occs);
+      }
+    }
+  }
+
+  // 単線スロート・平面交差の致命競合を自動シフトで解消（最大12反復）
+  for (let iter = 0; iter < 12; iter++) {
+    const fatals = detectNetworkConflicts(graph, { startSec, endSec, trains }).filter(
+      (c) => c.severity === "fatal" && c.trainIds.length >= 2,
+    );
+    if (fatals.length === 0) break;
+    const cf = fatals[0];
+    const tA = trains.find((t) => t.id === cf.trainIds[0]);
+    const tB = trains.find((t) => t.id === cf.trainIds[1]);
+    if (!tA || !tB) break;
+    const victim =
+      (tB.stops[0]?.departureSec ?? 0) >= (tA.stops[0]?.departureSec ?? 0) ? tB : tA;
+    const victimOrder = victim.dutyOrder ?? 0;
+    const shiftSetId = victim.trainsetId;
+    for (const tr of trains) {
+      if (tr.id === victim.id || (shiftSetId && tr.trainsetId === shiftSetId && (tr.dutyOrder ?? 0) >= victimOrder)) {
+        tr.stops = tr.stops.map((s) => ({
+          ...s,
+          arrivalSec: s.arrivalSec + 90,
+          departureSec: s.departureSec + 90,
+        }));
       }
     }
   }

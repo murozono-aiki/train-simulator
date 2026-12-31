@@ -824,7 +824,7 @@ class SujimiaApp {
             </div>
             <div class="canvas-wrap">
               <canvas id="track-canvas" tabindex="0" aria-label="路線マップキャンバス。右ドラッグ/中ドラッグ/Shift+ドラッグ/WASD・矢印キーで移動、+/-で拡大縮小、0で全体表示、Escで敷設中断"></canvas>
-              <div id="canvas-hint" class="canvas-hint">選択モード: 駅・車庫・信号クリック編集 / 右ドラッグ・中ドラッグ・Shift+ドラッグ・矢印/WASDキーで移動（25.2km × 15.75km）</div>
+              <div id="canvas-hint" class="canvas-hint">選択モード: 駅・車庫・信号クリック編集 / 右ドラッグ・中ドラッグ・Shift+ドラッグ・矢印/WASDキーで移動（42.0km × 26.25km）</div>
             </div>
           </section>
 
@@ -863,7 +863,7 @@ class SujimiaApp {
 
         <input id="tnet-file-input" type="file" accept=".tnet,.json,application/json,application/octet-stream" class="sr-only" />
         <footer class="footer-note">
-          スジミア（Sujimia）— 広域連続需要（25.2×15.75km）・物理配線・自由信号・経路指定シミュレーター
+          スジミア（Sujimia）— 広域連続需要（42.0×26.25km）・物理配線・自由信号・経路指定シミュレーター
         </footer>
       </div>
     `;
@@ -1743,10 +1743,10 @@ class SujimiaApp {
         <button type="button" id="btn-undo" ${this.undoStack.length === 0 ? "disabled" : ""} title="直前の変更を元に戻す（Ctrl+Z）">元に戻す</button>
         <button type="button" id="btn-redo" ${this.redoStack.length === 0 ? "disabled" : ""} title="元に戻した変更をやり直す（Ctrl+Y）">やり直し</button>
         <span class="sep"></span>
-        <button type="button" id="btn-new-map" title="新しい広域連続需要マップ（25.2×15.75km）を生成">新規マップ</button>
+        <button type="button" id="btn-new-map" title="新しい広域連続需要マップ（42.0×26.25km）を生成">新規マップ</button>
         <button type="button" id="btn-play" class="${this.playing ? "active" : "primary"}">${this.playing ? "一時停止" : "運行再生"}</button>
         <select id="sel-speed" aria-label="再生倍率">
-          ${[1, 5, 15, 60].map((v) => `<option value="${v}" ${this.speedMultiplier === v ? "selected" : ""}>${v}x</option>`).join("")}
+          ${[1, 5, 15, 30, 60, 120].map((v) => `<option value="${v}" ${this.speedMultiplier === v ? "selected" : ""}>${v}x</option>`).join("")}
         </select>
         <button type="button" id="btn-reset-sim">初期化</button>
         <button type="button" id="btn-fps">${this.fpsCap}fps</button>
@@ -1771,7 +1771,7 @@ class SujimiaApp {
       this.selectDefaults();
       this.canvasRenderer?.fitToDemand(this.demandMap);
       this.resetSimulation();
-      this.setBanner(`新規連続需要マップ（シード ${seed} / 25.2×15.75km）を生成しました。`, "info");
+      this.setBanner(`新規連続需要マップ（シード ${seed} / 42.0×26.25km）を生成しました。`, "info");
     });
 
     el.querySelector("#btn-play")?.addEventListener("click", () => this.togglePlay());
@@ -3538,20 +3538,35 @@ class SujimiaApp {
       const turnbackGroups = groups.filter((g) => g.kind === "station" && g.canTurnback);
       const passingGroups = groups.filter((g) => g.kind === "station" && g.hasPassingSiding);
 
+      const formatRemainMinSec = (sec: number) => {
+        const s = Math.max(0, Math.ceil(sec));
+        return `${Math.floor(s / 60)}分${s % 60}秒`;
+      };
       const incHtml = sim.incidents.length
         ? sim.incidents
             .slice()
             .reverse()
-            .map(
-              (inc) => `<div class="incident-row ${inc.resolved ? "resolved" : ""}">
+            .map((inc) => {
+              let actionHtml = "";
+              if (!inc.resolved && inc.type === "EMERGENCY_STOP") {
+                const remConfirm = Math.max(0, Math.ceil((inc.confirmAvailableAtSec ?? 0) - sim.timeSec));
+                actionHtml =
+                  remConfirm > 0
+                    ? `<button type="button" disabled data-clear-inc="${escapeHtml(inc.id)}">安全確認中（あと ${formatRemainMinSec(remConfirm)}）</button>`
+                    : `<button type="button" class="primary" data-clear-inc="${escapeHtml(inc.id)}">安全確認・抑止解除</button>`;
+              } else if (!inc.resolved && inc.type === "LINE_SUSPENSION") {
+                const remHours = Math.max(1, Math.round((inc.estimatedClearAtSec - sim.timeSec) / 3600));
+                const edgeCount = inc.affectedEdgeIds?.length ?? (inc.targetEdgeId ? 1 : 0);
+                actionHtml = `<span class="status-tag danger">天候回復見込 約${remHours}時間後（影響${edgeCount}線）</span>`;
+              } else if (!inc.resolved) {
+                const remSec = Math.max(0, Math.ceil(inc.estimatedClearAtSec - sim.timeSec));
+                actionHtml = `<span class="status-tag warn">復旧見込 あと ${formatRemainMinSec(remSec)}</span>`;
+              }
+              return `<div class="incident-row ${inc.resolved ? "resolved" : ""}">
                 <span><strong>${inc.resolved ? "【復旧】" : "【支障】"}${escapeHtml(inc.title)}</strong>（${incidentTypeLabel(inc.type)}）— ${escapeHtml(inc.description)}</span>
-                ${
-                  !inc.resolved && inc.type === "EMERGENCY_STOP"
-                    ? `<button type="button" class="primary" data-clear-inc="${escapeHtml(inc.id)}">安全確認・抑止解除</button>`
-                    : ""
-                }
-              </div>`,
-            )
+                ${actionHtml}
+              </div>`;
+            })
             .join("")
         : `<div class="info-box">現在有効なトラブルはありません。右上の「トラブル発生」から支障訓練を実行できます。</div>`;
 

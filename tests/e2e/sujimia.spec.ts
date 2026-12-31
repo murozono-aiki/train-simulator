@@ -60,7 +60,7 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
 
     // 広域新規マップ生成
     await page.locator("#btn-new-map").click();
-    await expect(page.getByTestId("status-banner")).toContainText("25.2×15.75km");
+    await expect(page.getByTestId("status-banner")).toContainText("42.0×26.25km");
 
     // 配線・設備タブで急曲線警告→補正適用＋信号カスタム制限速度（55 km/h）
     await page.getByRole("tab", { name: "配線・設備" }).click();
@@ -136,12 +136,20 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     });
     await page.locator("#btn-play").click();
 
-    // トラブル発生（非常停止ボタン）-> 安全確認解除 -> 全運休完了
+    // トラブル発生（非常停止ボタン）-> 3分間安全確認待機 -> 解除可能化 -> 安全確認解除 -> 全運休完了
     await page.locator("#sel-incident-type").selectOption("EMERGENCY_STOP");
     await page.locator("#btn-trigger-incident").click();
     await expect(page.getByText("【支障】非常停止ボタン（防護無線）")).toBeVisible();
-    await page.getByRole("button", { name: "安全確認・抑止解除" }).click();
+    const clearIncBtn = page.locator("button[data-clear-inc]").first();
+    await expect(clearIncBtn).toBeDisabled();
+    await expect(clearIncBtn).toContainText("安全確認中");
+    await page.locator("#sel-speed").selectOption("120");
+    await page.locator("#btn-play").click();
+    await expect(clearIncBtn).toBeEnabled({ timeout: 10000 });
+    await expect(clearIncBtn).toContainText("安全確認・抑止解除");
+    await clearIncBtn.click();
     await expect(page.getByText("【復旧】非常停止ボタン")).toBeVisible();
+    await page.locator("#btn-play").click();
 
     const cancelButtons = page.getByRole("button", { name: "全運休" });
     while ((await cancelButtons.count()) > 0) {

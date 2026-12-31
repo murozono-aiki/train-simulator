@@ -22,6 +22,16 @@ export const SERVICE_DECEL_MPS2 = 0.95;
 export const EMERGENCY_DECEL_MPS2 = 1.35;
 export const CBTC_SAFETY_BUFFER_M = 120;
 
+/**
+ * インシデントの影響対象となる全エッジ ID を返す（広域不通エリア affectedEdgeIds 優先）。
+ */
+export function getIncidentAffectedEdgeIds(inc: Incident): string[] {
+  if (inc.affectedEdgeIds && inc.affectedEdgeIds.length > 0) {
+    return inc.affectedEdgeIds;
+  }
+  return inc.targetEdgeId ? [inc.targetEdgeId] : [];
+}
+
 export const TRAIN_CAR_LEN_M = 50;
 export const TRAIN_CAR_GAP_M = 5;
 
@@ -1006,11 +1016,13 @@ export function computeSignalAspects(
   if (incidents.length > 0) {
     for (let i = 0; i < incidents.length; i++) {
       const inc = incidents[i];
-      if (inc.resolved || !inc.targetEdgeId) continue;
+      if (inc.resolved) continue;
+      const eids = getIncidentAffectedEdgeIds(inc);
+      if (eids.length === 0) continue;
       if (inc.type === "LINE_SUSPENSION" && (inc.slowLimitKmh ?? 0) === 0) {
-        suspendedEdgeIds.add(inc.targetEdgeId);
+        for (const eid of eids) suspendedEdgeIds.add(eid);
       } else if (inc.type === "SIGNAL_POINT_FAULT") {
-        faultEdgeIds.add(inc.targetEdgeId);
+        for (const eid of eids) faultEdgeIds.add(eid);
       }
     }
   }
@@ -1737,15 +1749,22 @@ export function evaluateControlAuthority(
   let incidentSlowKmh: number | undefined;
   let blockedByIncident = false;
 
+  const suspendedEdgeIdsForAuth = new Set<string>();
   for (const inc of incidents) {
     if (inc.resolved) continue;
-    if (inc.type === "EMERGENCY_STOP" && (!inc.targetEdgeId || inc.targetEdgeId === edge.id)) {
+    const eids = getIncidentAffectedEdgeIds(inc);
+    if (inc.type === "EMERGENCY_STOP" && (eids.length === 0 || eids.includes(edge.id))) {
       incidentSlowKmh = 0;
       blockedByIncident = true;
-    } else if (inc.type === "LINE_SUSPENSION" && inc.targetEdgeId === edge.id) {
-      incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 0);
-      if ((inc.slowLimitKmh ?? 0) === 0) blockedByIncident = true;
-    } else if (inc.type === "SIGNAL_POINT_FAULT" && inc.targetEdgeId === edge.id) {
+    } else if (inc.type === "LINE_SUSPENSION") {
+      if ((inc.slowLimitKmh ?? 0) === 0) {
+        for (const eid of eids) suspendedEdgeIdsForAuth.add(eid);
+      }
+      if (eids.includes(edge.id)) {
+        incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 0);
+        if ((inc.slowLimitKmh ?? 0) === 0) blockedByIncident = true;
+      }
+    } else if (inc.type === "SIGNAL_POINT_FAULT" && eids.includes(edge.id)) {
       incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 25);
     } else if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId === train.trainId) {
       incidentSlowKmh = 0;
@@ -1966,7 +1985,10 @@ export function evaluateControlAuthority(
 
         // 同番線占有チェック（自分の現在ホームは除外・必要時のみ遅延構築）
         const pk = cache.platformKeyByEdge.get(scEdge.id);
-        if (pk && pk !== myPlatformKey && getOccPlatformSet().has(pk)) {
+        if (
+          (pk && pk !== myPlatformKey && getOccPlatformSet().has(pk)) ||
+          suspendedEdgeIdsForAuth.has(scEdge.id)
+        ) {
           const stopD = Math.max(0, scOffset - 12);
           if (obstacleStopDistM === undefined || stopD < obstacleStopDistM) {
             obstacleStopDistM = stopD;

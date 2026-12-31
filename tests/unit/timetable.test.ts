@@ -29,13 +29,13 @@ import {
 } from "../../src/core/topology";
 
 describe("広域連続需要マップ・物理1線自動生成・経由地ダイヤ", () => {
-  it("広域マップ(25.2x15.75km, 112x70)が異なるシードで異なる連続分布を生成する", () => {
+  it("広域マップ(42.0x26.25km, 120x75)が異なるシードで異なる連続分布を生成する", () => {
     const mapA = generateProceduralDemandMap(1001);
     const mapB = generateProceduralDemandMap(9999);
-    expect(mapA.widthMeters).toBe(25200);
-    expect(mapA.heightMeters).toBe(15750);
-    expect(mapA.demandField!.originGrid.length).toBe(112 * 70);
-    expect(mapA.demandField!.towns.length).toBeGreaterThanOrEqual(9);
+    expect(mapA.widthMeters).toBe(42000);
+    expect(mapA.heightMeters).toBe(26250);
+    expect(mapA.demandField!.originGrid.length).toBe(120 * 75);
+    expect(mapA.demandField!.towns.length).toBeGreaterThanOrEqual(13);
     const sampleA = sampleDemandField(mapA.demandField!, 8000, 6000);
     const sampleB = sampleDemandField(mapB.demandField!, 8000, 6000);
     expect(sampleA.origin !== sampleB.origin || sampleA.dest !== sampleB.dest).toBe(true);
@@ -54,6 +54,12 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
 
     const timetable = autoGenerateTimetable(demand, graph);
     expect(timetable.trains.some((t) => t.isDeadhead)).toBe(true);
+    expect(timetable.trains.length).toBeGreaterThanOrEqual(40);
+    const classes = new Set(timetable.trains.map((t) => t.trainClass));
+    expect(classes.has("local")).toBe(true);
+    expect(classes.has("rapid")).toBe(true);
+    expect(classes.has("express")).toBe(true);
+    expect(timetable.trains.filter((t) => t.stops.some((s) => s.overtakeWait)).length).toBeGreaterThanOrEqual(4);
 
     const evalRes = evaluateTimetableKpis(demand, graph, timetable);
     expect(evalRes.conflicts.filter((c) => c.severity === "fatal")).toHaveLength(0);
@@ -71,12 +77,12 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
       const gr = autoGenerateTrackNetwork(dm);
       const tightEdges = gr.edges.filter((e) => e.minCurveRadiusM < 160);
       expect(tightEdges.map((e) => `${seed}:${e.id}:R${Math.round(e.minCurveRadiusM)}`)).toEqual([]);
-      // 3番線以上の主要駅（st-2, st-3, st-4, st-5）に複線↔複数ホームの分岐/合流スロートがあること
-      expect(gr.nodes.some((n) => n.id === "st-3-tw-out")).toBe(true);
-      expect(gr.nodes.some((n) => n.id === "st-3-te-out")).toBe(true);
+      // 3番線以上の主要駅（st-3, st-5, st-7）に複線↔複数ホームの分岐/合流スロートがあること
+      expect(gr.nodes.some((n) => n.id === "st-5-tw-out")).toBe(true);
+      expect(gr.nodes.some((n) => n.id === "st-5-te-out")).toBe(true);
       // 駅間本線エッジに 4 線以上の束や不要な中間直結線がないこと
       const interEdges = gr.edges.filter((e) => e.id.startsWith("e-m-"));
-      expect(interEdges.length).toBeGreaterThanOrEqual(8);
+      expect(interEdges.length).toBeGreaterThanOrEqual(14);
     }
   });
 
@@ -302,10 +308,10 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     const dupTt = updateTrainsetSpec(graph, tt, "F02", { homeNodeId: westSlots[0].id });
     expect(detectNetworkConflicts(graph, dupTt).some((c) => c.kind === "depot_slot_overlap")).toBe(true);
 
-    // 方法A: changeTrainStopPlatform で車庫始発番線を 4番線へ変更
+    // 方法A: changeTrainStopPlatform で車庫始発番線を空き番線（8番線）へ変更
     const f02FirstId = dupTt.trainsets!.find((s) => s.id === "F02")!.assignedTrainIds[0];
-    const movedByPlat = changeTrainStopPlatform(graph, dupTt, f02FirstId, 0, 4);
-    expect(movedByPlat.trains.find((t) => t.id === f02FirstId)?.stops[0].nodeId).toBe(westSlots[3].id);
+    const movedByPlat = changeTrainStopPlatform(graph, dupTt, f02FirstId, 0, 8);
+    expect(movedByPlat.trains.find((t) => t.id === f02FirstId)?.stops[0].nodeId).toBe(westSlots[7].id);
     expect(detectNetworkConflicts(graph, movedByPlat).some((c) => c.kind === "depot_slot_overlap")).toBe(false);
 
     // 方法B: autoResolveDepotSlotOverlaps で一括解消
