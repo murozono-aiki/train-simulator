@@ -15,6 +15,7 @@ import {
 } from "../../core/bezier";
 import {
   getEdgeAllowedDirections,
+  isSignalBackEntryAllowed,
   TRAIN_CAR_GAP_M,
   TRAIN_CAR_LEN_M,
 } from "../../core/control";
@@ -1799,7 +1800,7 @@ export class MapCanvasRenderer {
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
 
-      // 3) 進行方向矢印（+x 側）
+      // 3) 進行方向矢印（+x 側）。背面進入可の信号機は反対側（-x 側）にも矢印を描画して一目で区別可能にする
       ctx.fillStyle = "#111827";
       ctx.beginPath();
       ctx.moveTo(r + 6.5, 0);
@@ -1807,6 +1808,15 @@ export class MapCanvasRenderer {
       ctx.lineTo(r + 0.5, 3.5);
       ctx.closePath();
       ctx.fill();
+
+      if (isSignalBackEntryAllowed(sig, this.cachedEdgeById.get(sig.edgeId))) {
+        ctx.beginPath();
+        ctx.moveTo(-(r + 6.5), 0);
+        ctx.lineTo(-(r + 0.5), -3.5);
+        ctx.lineTo(-(r + 0.5), 3.5);
+        ctx.closePath();
+        ctx.fill();
+      }
 
       ctx.restore();
 

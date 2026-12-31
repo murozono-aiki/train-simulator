@@ -256,6 +256,19 @@ button.active {
   gap: 3px;
 }
 
+.tool-opts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 5px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border);
+}
+
+.tool-opts.hidden {
+  display: none;
+}
+
 .tool-label {
   font-size: 0.72rem;
   color: var(--ink-muted);

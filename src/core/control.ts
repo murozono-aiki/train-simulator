@@ -126,9 +126,24 @@ export function createSignalAspectConfig(
 }
 
 /**
+ * 信号機が背面側からの進入（到着・入庫等）を許可しているか判定する。
+ * `allowBackEntry` が明示されていればそれを優先し、旧 `.tnet` 互換では
+ * ホーム上の出発/入換信号および留置線上の入換信号を背面進入可として扱う。
+ */
+export function isSignalBackEntryAllowed(
+  sig: Pick<TrackSignal, "allowBackEntry" | "kind">,
+  edge?: Pick<TrackEdge, "edgeRole">,
+): boolean {
+  if (sig.allowBackEntry !== undefined) return sig.allowBackEntry;
+  return Boolean(
+    (edge?.edgeRole === "platform" && (sig.kind === "starter" || sig.kind === "shunt")) ||
+      (edge?.edgeRole === "stabling" && sig.kind === "shunt"),
+  );
+}
+
+/**
  * 信号機の設置状況からエッジの許可進行方向を決定する。
- * 実物の鉄道と同様、駅ホーム（platform）の出発/入換信号および車庫留置線（stabling）の入換信号は
- * 発車方向の制御を担うものであり、背面側からの進入（到着・入庫）を妨げない。
+ * 背面進入可（`allowBackEntry`）の信号は発車方向の制御のみを担い、背面側からの進入を妨げない。
  * - 方向拘束信号なし: 双方向許可
  * - forward のみ: forward（from→to）のみ許可
  * - backward のみ: backward（to→from）のみ許可
@@ -145,13 +160,7 @@ export function getEdgeAllowedDirections(
   if (onEdge.length === 0) {
     return { forward: true, backward: true };
   }
-  const directionalSigs = onEdge.filter(
-    (s) =>
-      !(
-        (edge.edgeRole === "platform" && (s.kind === "starter" || s.kind === "shunt")) ||
-        (edge.edgeRole === "stabling" && s.kind === "shunt")
-      ),
-  );
+  const directionalSigs = onEdge.filter((s) => !isSignalBackEntryAllowed(s, edge));
   if (directionalSigs.length === 0) {
     return { forward: true, backward: true };
   }
@@ -237,7 +246,7 @@ interface OpenChoice {
   nextSignalIndex: number;
   readonly reachesDeadEnd: boolean;
   readonly totalLenM: number;
-  readonly useShortOrHomeOnR: boolean;
+  useShortOrHomeOnR: boolean;
   readonly locks: RouteLocks;
 }
 
@@ -675,6 +684,15 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
       };
 
       walk(walkStartNodeId, edge.id, [], 0, 0, new Set([edge.id]));
+    }
+
+    // 閉塞内に分岐（複数進路）または行き止まりを含む信号は、種別指定なしでも自動で場内信号機相当として警戒(YY)扱いにする
+    if (branches.length > 1) {
+      for (let bi = 0; bi < branches.length; bi++) {
+        branches[bi].useShortOrHomeOnR = true;
+      }
+    } else if (branches.length === 1 && branches[0].reachesDeadEnd) {
+      branches[0].useShortOrHomeOnR = true;
     }
 
     const enabled = sig.aspectConfig.enabledAspects;
@@ -1807,33 +1825,38 @@ export function evaluateControlAuthority(
     );
 
     if (!hasSignalAheadOnEdge(edge, myDir, curStartProgM)) {
-      const occPlatformSet = new Set<string>();
-      for (let oi = 0; oi < allTrains.length; oi++) {
-        const o = allTrains[oi];
-        if (o.trainId === train.trainId || o.cancelled || o.status === "scheduled" || o.status === "returned") {
-          continue;
-        }
-        if (o.edgeId) {
-          const pk = cache.platformKeyByEdge.get(o.edgeId);
-          if (pk) occPlatformSet.add(pk);
-        }
-        if (o.traveledEdges) {
-          for (let ti = 0; ti < o.traveledEdges.length; ti++) {
-            const pk = cache.platformKeyByEdge.get(o.traveledEdges[ti].edgeId);
+      let occPlatformSet: Set<string> | null = null;
+      const getOccPlatformSet = (): Set<string> => {
+        if (occPlatformSet) return occPlatformSet;
+        occPlatformSet = new Set<string>();
+        for (let oi = 0; oi < allTrains.length; oi++) {
+          const o = allTrains[oi];
+          if (o.trainId === train.trainId || o.cancelled || o.status === "scheduled" || o.status === "returned") {
+            continue;
+          }
+          if (o.edgeId) {
+            const pk = cache.platformKeyByEdge.get(o.edgeId);
             if (pk) occPlatformSet.add(pk);
           }
-        }
-      }
-      if (parkedTrainsets) {
-        for (let pi = 0; pi < parkedTrainsets.length; pi++) {
-          const p = parkedTrainsets[pi];
-          if (p.depotGroupId || p.trainsetId === (train.trainsetId ?? train.trainId)) continue;
-          const nd = cache.nodeById.get(p.nodeId);
-          if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
-            occPlatformSet.add(`${nd.stationGroupId}:${nd.platformNumber}`);
+          if (o.traveledEdges) {
+            for (let ti = 0; ti < o.traveledEdges.length; ti++) {
+              const pk = cache.platformKeyByEdge.get(o.traveledEdges[ti].edgeId);
+              if (pk) occPlatformSet.add(pk);
+            }
           }
         }
-      }
+        if (parkedTrainsets) {
+          for (let pi = 0; pi < parkedTrainsets.length; pi++) {
+            const p = parkedTrainsets[pi];
+            if (p.depotGroupId || p.trainsetId === (train.trainsetId ?? train.trainId)) continue;
+            const nd = cache.nodeById.get(p.nodeId);
+            if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
+              occPlatformSet.add(`${nd.stationGroupId}:${nd.platformNumber}`);
+            }
+          }
+        }
+        return occPlatformSet;
+      };
 
       let prevScEdge: TrackEdge = edge;
       let prevScRev = train.edgeReversed;
@@ -1906,9 +1929,9 @@ export function evaluateControlAuthority(
           }
         }
 
-        // 同番線占有チェック（自分の現在ホームは除外）
+        // 同番線占有チェック（自分の現在ホームは除外・必要時のみ遅延構築）
         const pk = cache.platformKeyByEdge.get(scEdge.id);
-        if (pk && pk !== myPlatformKey && occPlatformSet.has(pk)) {
+        if (pk && pk !== myPlatformKey && getOccPlatformSet().has(pk)) {
           const stopD = Math.max(0, scOffset - 12);
           if (obstacleStopDistM === undefined || stopD < obstacleStopDistM) {
             obstacleStopDistM = stopD;

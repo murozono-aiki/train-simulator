@@ -931,7 +931,7 @@ export function buildDepotTopology(
       }),
     );
 
-    // 各留置番線口に単方向（出庫向き）の入換信号機を自動設置
+    // 各留置番線口に単方向（出庫向き・背面進入可）の入換信号機を自動設置
     // （入庫時は入口ネックの入換信号機の進路制御下で背面から進入可能）
     newSignals.push({
       id: `${params.id}-sig-s${slot}-out`,
@@ -939,6 +939,7 @@ export function buildDepotTopology(
       edgeId: stabEdgeId,
       t: 0.08,
       direction: "backward",
+      allowBackEntry: true,
       kind: "shunt",
       aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
     });

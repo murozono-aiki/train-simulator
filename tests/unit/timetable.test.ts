@@ -64,6 +64,20 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     // 初期構成は本線＋支線1本のみのため未接続の南北都市が残る（支線・環状線増設で輸送率向上の余地）
     expect(evalRes.transportAchievementRate).toBeGreaterThan(0.05);
     expect(evalRes.transportAchievementRate).toBeLessThan(0.95);
+
+    // 複数シードすべてで R>=160m（急曲線警告ゼロ）・駅間複線統一・3番線以上駅のスロート分岐生成を保証
+    for (const seed of [20261230, 1001, 2025, 4242, 7777, 8888, 9999, 12345]) {
+      const dm = generateProceduralDemandMap(seed);
+      const gr = autoGenerateTrackNetwork(dm);
+      const tightEdges = gr.edges.filter((e) => e.minCurveRadiusM < 160);
+      expect(tightEdges.map((e) => `${seed}:${e.id}:R${Math.round(e.minCurveRadiusM)}`)).toEqual([]);
+      // 3番線以上の主要駅（st-2, st-3, st-4, st-5）に複線↔複数ホームの分岐/合流スロートがあること
+      expect(gr.nodes.some((n) => n.id === "st-3-tw-out")).toBe(true);
+      expect(gr.nodes.some((n) => n.id === "st-3-te-out")).toBe(true);
+      // 駅間本線エッジに 4 線以上の束や不要な中間直結線がないこと
+      const interEdges = gr.edges.filter((e) => e.id.startsWith("e-m-"));
+      expect(interEdges.length).toBeGreaterThanOrEqual(8);
+    }
   });
 
   it("駅別発時刻編集と連動シフト・途中駅発着が機能する", () => {

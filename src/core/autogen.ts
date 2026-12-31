@@ -6,7 +6,6 @@ import {
   buildStationTopology,
   computeRoutePathWithWaypoints,
   getStationDisplayGroups,
-  makeScurveEdge,
   splitEdgeAtPoint,
 } from "./topology";
 import type {
@@ -93,6 +92,99 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
 
   let edgeSeq = 1;
   let sigSeq = 1;
+
+  // どのシード・接続位置でも基準 R >= 160m を下回らない 3次ベジェ幾何ソルバ
+  const solveSafeEdgeGeometry = (
+    p0: { x: number; y: number },
+    startTan: { x: number; y: number },
+    p3: { x: number; y: number },
+    endTan: { x: number; y: number },
+    minR = 175,
+  ) => {
+    const solved = solveCubicConnection({
+      start: p0,
+      startTangent: startTan,
+      end: p3,
+      endTangent: endTan,
+      minAllowedRadiusM: minR,
+    });
+    if (solved.minRadiusM >= 165) {
+      return solved;
+    }
+    if (solved.suggestedCorrection && solved.suggestedCorrection.minRadiusM >= 165) {
+      const checked = refreshEdgeGeometry({
+        id: "tmp",
+        fromNodeId: "a",
+        toNodeId: "b",
+        p0,
+        p1: solved.suggestedCorrection.p1,
+        p2: solved.suggestedCorrection.p2,
+        p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 100,
+        minCurveRadiusM: solved.suggestedCorrection.minRadiusM,
+        lengthM: solved.lengthM,
+        blockCount: 1,
+      });
+      if (checked.minCurveRadiusM >= 165) {
+        return {
+          ...solved,
+          p1: checked.p1,
+          p2: checked.p2,
+          lengthM: checked.lengthM,
+          minRadiusM: checked.minCurveRadiusM,
+        };
+      }
+    }
+    // フォールバック: 弦方向へ制御点を寄せて確実に緩曲線化する
+    const dx = p3.x - p0.x;
+    const dy = p3.y - p0.y;
+    const chord = Math.max(1, Math.hypot(dx, dy));
+    const ux = dx / chord;
+    const uy = dy / chord;
+    const t0Len = Math.hypot(startTan.x, startTan.y) || 1;
+    const t1Len = Math.hypot(endTan.x, endTan.y) || 1;
+    const s0 = { x: startTan.x / t0Len, y: startTan.y / t0Len };
+    const s1 = { x: endTan.x / t1Len, y: endTan.y / t1Len };
+    for (const blend of [0.35, 0.6, 0.8, 1.0]) {
+      const d0x = s0.x * (1 - blend) + ux * blend;
+      const d0y = s0.y * (1 - blend) + uy * blend;
+      const d1x = s1.x * (1 - blend) + ux * blend;
+      const d1y = s1.y * (1 - blend) + uy * blend;
+      const d0n = Math.hypot(d0x, d0y) || 1;
+      const d1n = Math.hypot(d1x, d1y) || 1;
+      const h = chord * 0.33;
+      const cand = refreshEdgeGeometry({
+        id: "tmp",
+        fromNodeId: "a",
+        toNodeId: "b",
+        p0,
+        p1: { x: p0.x + (d0x / d0n) * h, y: p0.y + (d0y / d0n) * h },
+        p2: { x: p3.x - (d1x / d1n) * h, y: p3.y - (d1y / d1n) * h },
+        p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 100,
+        minCurveRadiusM: 999999,
+        lengthM: chord,
+        blockCount: 1,
+      });
+      if (cand.minCurveRadiusM >= 165 || blend === 1.0) {
+        return {
+          ...solved,
+          p1: cand.p1,
+          p2: cand.p2,
+          lengthM: cand.lengthM,
+          minRadiusM: cand.minCurveRadiusM,
+        };
+      }
+    }
+    return solved;
+  };
+
   const connectPair = (
     fromNode: TrackNode,
     toNode: TrackNode,
@@ -106,13 +198,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
   ): TrackEdge => {
     const startTan = { x: Math.cos(fromNode.orientationRad ?? 0), y: Math.sin(fromNode.orientationRad ?? 0) };
     const endTan = { x: Math.cos(toNode.orientationRad ?? 0), y: Math.sin(toNode.orientationRad ?? 0) };
-    const solved = solveCubicConnection({
-      start: fromNode.position,
-      startTangent: startTan,
-      end: toNode.position,
-      endTangent: endTan,
-      minAllowedRadiusM: 160,
-    });
+    const solved = solveSafeEdgeGeometry(fromNode.position, startTan, toNode.position, endTan, 175);
     const eid = `e-m-${edgeSeq++}`;
     const edge = refreshEdgeGeometry({
       id: eid,
@@ -258,210 +344,380 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     return edge;
   };
 
+  // 3番線以上の駅は直前・直後に複線↔複数ホームの分岐/合流スロートを挟み、駅間は常に複線に統一する
+  const stationPorts: Array<{
+    westOut: TrackNode;
+    westIn: TrackNode;
+    eastOut: TrackNode;
+    eastIn: TrackNode;
+  }> = [];
+
+  for (let i = 0; i < mainStations.length; i++) {
+    const st = mainStations[i];
+    const k = st.westNodes.length;
+    if (k <= 2) {
+      stationPorts.push({
+        westOut: st.westNodes[0],
+        westIn: st.westNodes[k - 1],
+        eastOut: st.eastNodes[0],
+        eastIn: st.eastNodes[k - 1],
+      });
+      continue;
+    }
+
+    const ang = st.group.orientationRad;
+    const c = Math.cos(ang);
+    const s = Math.sin(ang);
+    const spanDy = Math.hypot(
+      st.westNodes[k - 1].position.x - st.westNodes[0].position.x,
+      st.westNodes[k - 1].position.y - st.westNodes[0].position.y,
+    );
+    // S字分岐で R >= 220m を十分確保できるスロート長
+    const throatLenM = Math.max(420, Math.ceil(34 * Math.sqrt(spanDy)));
+
+    const offsetAlong = (n: TrackNode, dist: number) => ({
+      x: Math.round((n.position.x + c * dist) * 10) / 10,
+      y: Math.round((n.position.y + s * dist) * 10) / 10,
+    });
+
+    const twOut: TrackNode = {
+      id: `${st.group.id}-tw-out`,
+      name: `${st.group.name}西分岐(下)`,
+      kind: "junction",
+      position: offsetAlong(st.westNodes[0], -throatLenM),
+      tracks: 1,
+      hasPassingSiding: false,
+      canTurnback: false,
+      km: st.group.km,
+      orientationRad: ang,
+      stationGroupId: st.group.id,
+    };
+    const twIn: TrackNode = {
+      id: `${st.group.id}-tw-in`,
+      name: `${st.group.name}西分岐(上)`,
+      kind: "junction",
+      position: offsetAlong(st.westNodes[k - 1], -throatLenM),
+      tracks: 1,
+      hasPassingSiding: false,
+      canTurnback: false,
+      km: st.group.km,
+      orientationRad: ang,
+      stationGroupId: st.group.id,
+    };
+    const teOut: TrackNode = {
+      id: `${st.group.id}-te-out`,
+      name: `${st.group.name}東分岐(下)`,
+      kind: "junction",
+      position: offsetAlong(st.eastNodes[0], throatLenM),
+      tracks: 1,
+      hasPassingSiding: false,
+      canTurnback: false,
+      km: st.group.km,
+      orientationRad: ang,
+      stationGroupId: st.group.id,
+    };
+    const teIn: TrackNode = {
+      id: `${st.group.id}-te-in`,
+      name: `${st.group.name}東分岐(上)`,
+      kind: "junction",
+      position: offsetAlong(st.eastNodes[k - 1], throatLenM),
+      tracks: 1,
+      hasPassingSiding: false,
+      canTurnback: false,
+      km: st.group.km,
+      orientationRad: ang,
+      stationGroupId: st.group.id,
+    };
+
+    const throatNodes = [twOut, twIn, teOut, teIn];
+    const throatEdges: TrackEdge[] = [];
+    const tan = { x: c, y: s };
+    const mkThroatEdge = (
+      id: string,
+      fromN: TrackNode,
+      toN: TrackNode,
+      role: "mainline" | "turnout",
+    ) => {
+      const solved = solveSafeEdgeGeometry(fromN.position, tan, toN.position, tan, 180);
+      throatEdges.push(
+        refreshEdgeGeometry({
+          id,
+          fromNodeId: fromN.id,
+          toNodeId: toN.id,
+          p0: solved.p0,
+          p1: solved.p1,
+          p2: solved.p2,
+          p3: solved.p3,
+          tracks: 1,
+          gradePermille: 0,
+          controlSystem: "ATS",
+          maxSpeedKmh: role === "mainline" ? 110 : 55,
+          minCurveRadiusM: solved.minRadiusM,
+          lengthM: solved.lengthM,
+          blockCount: 1,
+          edgeRole: role,
+          stationGroupId: st.group.id,
+          turnoutNumber: role === "turnout" ? 12 : undefined,
+        }),
+      );
+    };
+
+    // 主本線（外側1番線・k番線）は直線通過
+    mkThroatEdge(`${st.group.id}-thw-out-0`, twOut, st.westNodes[0], "mainline");
+    mkThroatEdge(`${st.group.id}-the-out-0`, st.eastNodes[0], teOut, "mainline");
+    mkThroatEdge(`${st.group.id}-thw-in-${k - 1}`, twIn, st.westNodes[k - 1], "mainline");
+    mkThroatEdge(`${st.group.id}-the-in-${k - 1}`, st.eastNodes[k - 1], teIn, "mainline");
+
+    // 副本線・中線（内側番線）は複線スロートから分岐・合流（奇数の真ん中は上下共用）
+    const outMaxIdx = Math.floor((k - 1) / 2);
+    const inMinIdx = Math.ceil((k - 1) / 2);
+    for (let idx = 1; idx < k - 1; idx++) {
+      if (idx <= outMaxIdx) {
+        mkThroatEdge(`${st.group.id}-thw-out-${idx}`, twOut, st.westNodes[idx], "turnout");
+        mkThroatEdge(`${st.group.id}-the-out-${idx}`, st.eastNodes[idx], teOut, "turnout");
+      }
+      if (idx >= inMinIdx) {
+        mkThroatEdge(`${st.group.id}-thw-in-${idx}`, twIn, st.westNodes[idx], "turnout");
+        mkThroatEdge(`${st.group.id}-the-in-${idx}`, st.eastNodes[idx], teIn, "turnout");
+      }
+    }
+
+    graph = {
+      ...graph,
+      nodes: [...graph.nodes, ...throatNodes],
+      edges: [...graph.edges, ...throatEdges],
+    };
+
+    stationPorts.push({
+      westOut: twOut,
+      westIn: twIn,
+      eastOut: teOut,
+      eastIn: teIn,
+    });
+  }
+
   for (let i = 0; i < mainStations.length - 1; i++) {
     const a = mainStations[i];
-    const b = mainStations[i + 1];
-    const isCoreQuad = i === 1 || i === 2;
+    const pA = stationPorts[i];
+    const pB = stationPorts[i + 1];
     const isFirstSeg = i === 0;
     const isLastSeg = i === mainStations.length - 2;
     const throatFree = isFirstSeg ? "start" : isLastSeg ? "end" : "none";
+    const ctrl: TrackEdge["controlSystem"] = i === 1 || i === 2 ? "ATC" : "ATS";
 
-    if (isCoreQuad && a.eastNodes.length >= 3 && b.westNodes.length >= 3) {
-      const countA = a.eastNodes.length;
-      const countB = b.westNodes.length;
-      const pairCount = Math.min(4, Math.max(2, Math.min(countA, countB)));
-      const aIndices = Array.from({ length: pairCount }, (_, idx) =>
-        Math.min(countA - 1, Math.round((idx * (countA - 1)) / Math.max(1, pairCount - 1))),
-      );
-      const bIndices = Array.from({ length: pairCount }, (_, idx) =>
-        Math.min(countB - 1, Math.round((idx * (countB - 1)) / Math.max(1, pairCount - 1))),
-      );
-      const seenPairs = new Set<string>();
-      for (let k = 0; k < pairCount; k++) {
-        const na = a.eastNodes[aIndices[k]];
-        const nb = b.westNodes[bIndices[k]];
-        const key = `${na.id}->${nb.id}`;
-        if (seenPairs.has(key)) continue;
-        seenPairs.add(key);
-        const isOut = k < pairCount / 2;
-        connectPair(na, nb, {
-          maxSpeedKmh: 120,
-          controlSystem: "CBTC",
-          dir: isOut ? "forward" : "backward",
-          preset: "4-aspect",
-          leaveTerminalThroatFree: throatFree,
-        });
-      }
-      for (let idx = 0; idx < a.eastNodes.length; idx++) {
-        if (aIndices.includes(idx)) continue;
-        const targetB = b.westNodes[Math.min(b.westNodes.length - 1, idx)];
-        connectPair(a.eastNodes[idx], targetB, {
-          maxSpeedKmh: 100,
-          controlSystem: "ATC",
-          dir: idx < a.eastNodes.length / 2 ? "forward" : "backward",
-          preset: "3-aspect",
-          leaveTerminalThroatFree: throatFree,
-        });
-      }
-      for (let idx = 0; idx < b.westNodes.length; idx++) {
-        if (bIndices.includes(idx)) continue;
-        const srcA = a.eastNodes[Math.min(a.eastNodes.length - 1, idx)];
-        connectPair(srcA, b.westNodes[idx], {
-          maxSpeedKmh: 100,
-          controlSystem: "ATC",
-          dir: idx < b.westNodes.length / 2 ? "forward" : "backward",
-          preset: "3-aspect",
-          leaveTerminalThroatFree: throatFree,
-        });
-      }
-    } else {
-      const outA = a.eastNodes[0];
-      const outB = b.westNodes[0];
-      const inA = a.eastNodes[a.eastNodes.length - 1];
-      const inB = b.westNodes[b.westNodes.length - 1];
-      const fwdEdge = connectPair(outA, outB, {
-        maxSpeedKmh: 105,
-        controlSystem: "ATS",
-        dir: "forward",
-        preset: "3-aspect",
-        leaveTerminalThroatFree: throatFree,
-      });
-      const bwdEdge = connectPair(inA, inB, {
-        maxSpeedKmh: 105,
-        controlSystem: "ATS",
-        dir: "backward",
-        preset: "3-aspect",
-        leaveTerminalThroatFree: throatFree,
-      });
+    // 駅間は常に複線（下り1本・上り1本）に統一
+    const fwdEdge = connectPair(pA.eastOut, pB.westOut, {
+      maxSpeedKmh: 110,
+      controlSystem: ctrl,
+      dir: "forward",
+      preset: "4-aspect",
+      leaveTerminalThroatFree: throatFree,
+    });
+    const bwdEdge = connectPair(pA.eastIn, pB.westIn, {
+      maxSpeedKmh: 110,
+      controlSystem: ctrl,
+      dir: "backward",
+      preset: "4-aspect",
+      leaveTerminalThroatFree: throatFree,
+    });
 
-      // 両端駅外側に実シーサスクロッシング（両渡り線 2 本交差・スパン>=420m で R>=160m 保証）
-      if ((isFirstSeg || isLastSeg) && fwdEdge.lengthM > 1800 && bwdEdge.lengthM > 1800) {
-        const evalPt = (e: TrackEdge, t: number) => {
-          const u = 1 - t;
-          return {
-            x: u * u * u * e.p0.x + 3 * u * u * t * e.p1.x + 3 * u * t * t * e.p2.x + t * t * t * e.p3.x,
-            y: u * u * u * e.p0.y + 3 * u * u * t * e.p1.y + 3 * u * t * t * e.p2.y + t * t * t * e.p3.y,
-          };
+    // 両端駅外側に実シーサスクロッシング（両渡り線 2 本交差・スパン>=520m で R>=160m 保証）
+    if ((isFirstSeg || isLastSeg) && fwdEdge.lengthM > 1600 && bwdEdge.lengthM > 1600) {
+      const evalPt = (e: TrackEdge, t: number) => {
+        const u = 1 - t;
+        return {
+          x: u * u * u * e.p0.x + 3 * u * u * t * e.p1.x + 3 * u * t * t * e.p2.x + t * t * t * e.p3.x,
+          y: u * u * u * e.p0.y + 3 * u * u * t * e.p1.y + 3 * u * t * t * e.p2.y + t * t * t * e.p3.y,
         };
-        const t1 = isFirstSeg ? 0.08 : 0.78;
-        const t2 = isFirstSeg ? 0.22 : 0.90;
-        const midSpan = Math.max(460, Math.abs(t2 - t1) * fwdEdge.lengthM);
-        const t2Adj = isFirstSeg
-          ? Math.min(0.24, Math.max(t1 + 0.12, t1 + midSpan / fwdEdge.lengthM))
-          : Math.max(0.76, Math.min(0.92, t1 + midSpan / fwdEdge.lengthM));
+      };
+      const evalTan = (e: TrackEdge, t: number) => {
+        const u = 1 - t;
+        const dx =
+          3 * u * u * (e.p1.x - e.p0.x) +
+          6 * u * t * (e.p2.x - e.p1.x) +
+          3 * t * t * (e.p3.x - e.p2.x);
+        const dy =
+          3 * u * u * (e.p1.y - e.p0.y) +
+          6 * u * t * (e.p2.y - e.p1.y) +
+          3 * t * t * (e.p3.y - e.p2.y);
+        const len = Math.hypot(dx, dy) || 1;
+        return { x: dx / len, y: dy / len };
+      };
+      const spanDist = Math.max(540, Math.min(820, fwdEdge.lengthM * 0.22));
+      const t1 = isFirstSeg ? 0.06 : Math.max(0.55, 0.92 - spanDist / fwdEdge.lengthM);
+      const t2Adj = isFirstSeg
+        ? Math.min(0.32, t1 + spanDist / fwdEdge.lengthM)
+        : 0.92;
 
-        const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-        const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-        const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-        const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
 
-        const t2Rel = (t2Adj - t1) / (1 - t1);
-        graph = splitEdgeAtPoint(graph, fwdEdge.id, t1, nF1);
-        graph = splitEdgeAtPoint(graph, `${fwdEdge.id}-b`, t2Rel, nF2);
-        graph = splitEdgeAtPoint(graph, bwdEdge.id, t1, nB1);
-        graph = splitEdgeAtPoint(graph, `${bwdEdge.id}-b`, t2Rel, nB2);
+      const tanF1 = evalTan(fwdEdge, t1);
+      const tanF2 = evalTan(fwdEdge, t2Adj);
+      const tanB1 = evalTan(bwdEdge, t1);
+      const tanB2 = evalTan(bwdEdge, t2Adj);
 
-        const realF1 = graph.nodes.find((n) => n.id === nF1.id)!;
-        const realF2 = graph.nodes.find((n) => n.id === nF2.id)!;
-        const realB1 = graph.nodes.find((n) => n.id === nB1.id)!;
-        const realB2 = graph.nodes.find((n) => n.id === nB2.id)!;
+      const t2Rel = (t2Adj - t1) / (1 - t1);
+      graph = splitEdgeAtPoint(graph, fwdEdge.id, t1, nF1);
+      graph = splitEdgeAtPoint(graph, `${fwdEdge.id}-b`, t2Rel, nF2);
+      graph = splitEdgeAtPoint(graph, bwdEdge.id, t1, nB1);
+      graph = splitEdgeAtPoint(graph, `${bwdEdge.id}-b`, t2Rel, nB2);
 
-        const xo1Id = `e-xo-${edgeSeq++}`;
-        const xo2Id = `e-xo-${edgeSeq++}`;
-        const xo1 = makeScurveEdge(xo1Id, realF1.id, realB2.id, realF1.position, realB2.position, a.group.orientationRad, "crossover", 12, 55);
-        const xo2 = makeScurveEdge(xo2Id, realB1.id, realF2.id, realB1.position, realF2.position, a.group.orientationRad, "crossover", 12, 55);
-        graph = {
-          ...graph,
-          edges: [...graph.edges, xo1, xo2],
-          crossovers: [
-            ...graph.crossovers,
-            { id: `xo-sc-${xo1Id}`, nodeId: realF1.id, edgeId: xo1Id, kind: "scissors", turnoutNumber: 12 },
-            { id: `xo-sc-${xo2Id}`, nodeId: realB1.id, edgeId: xo2Id, kind: "scissors", turnoutNumber: 12 },
-          ],
-        };
-      }
+      const realF1 = graph.nodes.find((n) => n.id === nF1.id)!;
+      const realF2 = graph.nodes.find((n) => n.id === nF2.id)!;
+      const realB1 = graph.nodes.find((n) => n.id === nB1.id)!;
+      const realB2 = graph.nodes.find((n) => n.id === nB2.id)!;
 
-      // 中間番線は隣接本線スロートへ接続
-      for (let idx = 1; idx < a.eastNodes.length - 1; idx++) {
-        connectPair(a.eastNodes[idx], b.westNodes[0], {
-          maxSpeedKmh: 75,
-          controlSystem: "ATS",
-          dir: "both",
-          preset: "3-aspect",
-        });
-      }
-      for (let idx = 1; idx < b.westNodes.length - 1; idx++) {
-        connectPair(a.eastNodes[0], b.westNodes[idx], {
-          maxSpeedKmh: 75,
-          controlSystem: "ATS",
-          dir: "both",
-          preset: "3-aspect",
-        });
-      }
+      const xo1Id = `e-xo-${edgeSeq++}`;
+      const xo2Id = `e-xo-${edgeSeq++}`;
+      const sXo1 = solveSafeEdgeGeometry(realF1.position, tanF1, realB2.position, tanB2, 175);
+      const sXo2 = solveSafeEdgeGeometry(realB1.position, tanB1, realF2.position, tanF2, 175);
+      const xo1 = refreshEdgeGeometry({
+        id: xo1Id,
+        fromNodeId: realF1.id,
+        toNodeId: realB2.id,
+        p0: sXo1.p0,
+        p1: sXo1.p1,
+        p2: sXo1.p2,
+        p3: sXo1.p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 55,
+        minCurveRadiusM: sXo1.minRadiusM,
+        lengthM: sXo1.lengthM,
+        blockCount: 1,
+        edgeRole: "crossover",
+        turnoutNumber: 12,
+      });
+      const xo2 = refreshEdgeGeometry({
+        id: xo2Id,
+        fromNodeId: realB1.id,
+        toNodeId: realF2.id,
+        p0: sXo2.p0,
+        p1: sXo2.p1,
+        p2: sXo2.p2,
+        p3: sXo2.p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 55,
+        minCurveRadiusM: sXo2.minRadiusM,
+        lengthM: sXo2.lengthM,
+        blockCount: 1,
+        edgeRole: "crossover",
+        turnoutNumber: 12,
+      });
+      graph = {
+        ...graph,
+        edges: [...graph.edges, xo1, xo2],
+        crossovers: [
+          ...graph.crossovers,
+          { id: `xo-sc-${xo1Id}`, nodeId: realF1.id, edgeId: xo1Id, kind: "scissors", turnoutNumber: 12 },
+          { id: `xo-sc-${xo2Id}`, nodeId: realB1.id, edgeId: xo2Id, kind: "scissors", turnoutNumber: 12 },
+        ],
+      };
     }
   }
 
-  // 両端駅（始端・終端）に実車庫ヤード（西6線・東3線）を構築し、入出庫線で接続
+  // 両端駅（始端・終端）に実車庫ヤード（西6線・東3線）を構築し、緩曲線の入出庫線で接続
   const firstSt = mainStations[0];
   const lastSt = mainStations[mainStations.length - 1];
   if (firstSt) {
+    const targetPort = firstSt.westNodes[firstSt.westNodes.length - 1];
+    const entryX = Math.max(2000, targetPort.position.x - 1350);
+    const dx = Math.abs(targetPort.position.x - entryX);
+    const dy = Math.min(360, Math.max(240, dx * 0.3));
+    const entryY = Math.min(demandMap.heightMeters - 1600, targetPort.position.y + dy);
     const westDepot = buildDepotTopology(graph, {
       id: "depot-west",
       name: `${firstSt.group.name}車両基地`,
-      entryPosition: {
-        x: Math.max(2200, firstSt.group.position.x - 1200),
-        y: Math.min(demandMap.heightMeters - 1600, firstSt.group.position.y + 680),
-      },
+      entryPosition: { x: entryX, y: entryY },
       orientationRad: Math.PI,
       stablingCapacity: 6,
       km: 0,
     });
     graph = westDepot.graph;
-    const leadEdge = makeScurveEdge(
-      `e-depot-west-lead`,
-      westDepot.entryNode.id,
-      firstSt.westNodes[firstSt.westNodes.length - 1].id,
+    const sLead = solveSafeEdgeGeometry(
       westDepot.entryNode.position,
-      firstSt.westNodes[firstSt.westNodes.length - 1].position,
-      0,
-      "depot_lead",
-      10,
-      45,
+      { x: 1, y: 0 },
+      targetPort.position,
+      { x: Math.cos(firstSt.group.orientationRad), y: Math.sin(firstSt.group.orientationRad) },
+      175,
     );
+    const leadEdge = refreshEdgeGeometry({
+      id: `e-depot-west-lead`,
+      fromNodeId: westDepot.entryNode.id,
+      toNodeId: targetPort.id,
+      p0: sLead.p0,
+      p1: sLead.p1,
+      p2: sLead.p2,
+      p3: sLead.p3,
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATS",
+      maxSpeedKmh: 45,
+      minCurveRadiusM: sLead.minRadiusM,
+      lengthM: sLead.lengthM,
+      blockCount: 1,
+      edgeRole: "depot_lead",
+      turnoutNumber: 10,
+    });
     graph = { ...graph, edges: [...graph.edges, leadEdge] };
   }
 
   if (lastSt) {
+    const targetPort = lastSt.eastNodes[lastSt.eastNodes.length - 1];
+    const entryX = Math.min(demandMap.widthMeters - 2600, targetPort.position.x + 1350);
+    const dx = Math.abs(entryX - targetPort.position.x);
+    const dy = Math.min(360, Math.max(240, dx * 0.3));
+    const entryY = Math.min(demandMap.heightMeters - 1600, targetPort.position.y + dy);
     const eastDepot = buildDepotTopology(graph, {
       id: "depot-east",
       name: `${lastSt.group.name}電留線`,
-      entryPosition: {
-        x: Math.min(demandMap.widthMeters - 2600, lastSt.group.position.x + 1200),
-        y: Math.min(demandMap.heightMeters - 1600, lastSt.group.position.y + 680),
-      },
+      entryPosition: { x: entryX, y: entryY },
       orientationRad: 0,
       stablingCapacity: 3,
       km: Number((lastSt.group.km + 1.2).toFixed(2)),
     });
     graph = eastDepot.graph;
-    const leadEdge = makeScurveEdge(
-      `e-depot-east-lead`,
-      lastSt.eastNodes[lastSt.eastNodes.length - 1].id,
-      eastDepot.entryNode.id,
-      lastSt.eastNodes[lastSt.eastNodes.length - 1].position,
+    const sLead = solveSafeEdgeGeometry(
+      targetPort.position,
+      { x: Math.cos(lastSt.group.orientationRad), y: Math.sin(lastSt.group.orientationRad) },
       eastDepot.entryNode.position,
-      0,
-      "depot_lead",
-      10,
-      45,
+      { x: 1, y: 0 },
+      175,
     );
+    const leadEdge = refreshEdgeGeometry({
+      id: `e-depot-east-lead`,
+      fromNodeId: targetPort.id,
+      toNodeId: eastDepot.entryNode.id,
+      p0: sLead.p0,
+      p1: sLead.p1,
+      p2: sLead.p2,
+      p3: sLead.p3,
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATS",
+      maxSpeedKmh: 45,
+      minCurveRadiusM: sLead.minRadiusM,
+      lengthM: sLead.lengthM,
+      blockCount: 1,
+      edgeRole: "depot_lead",
+      turnoutNumber: 10,
+    });
     graph = { ...graph, edges: [...graph.edges, leadEdge] };
   }
 
-  // 単線支線を1本自動生成
+  // 単線支線を1本自動生成（hub から十分な距離・角度の都市を選択し R >= 160m を保証）
   if (mainStations.length >= 3 && branchCandidates.length >= 1) {
     const hub = mainStations[1];
-    const brTown = branchCandidates[0];
+    const brTown =
+      branchCandidates.find(
+        (t) => Math.hypot(t.position.x - hub.group.position.x, t.position.y - hub.group.position.y) >= 2200,
+      ) ?? branchCandidates[0];
     const brAngle = Math.atan2(
       brTown.position.y - hub.group.position.y,
       brTown.position.x - hub.group.position.x,
@@ -469,7 +725,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     let normAngle = brAngle;
     if (normAngle > Math.PI / 2) normAngle -= Math.PI;
     if (normAngle < -Math.PI / 2) normAngle += Math.PI;
-    normAngle = Math.max(-0.45, Math.min(0.45, normAngle));
+    normAngle = Math.max(-0.42, Math.min(0.42, normAngle));
     const brDistKm = Math.hypot(
       brTown.position.x - hub.group.position.x,
       brTown.position.y - hub.group.position.y,
@@ -495,16 +751,16 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     const brTargetPort =
       brTown.position.x >= hub.group.position.x ? brStation.westNodes[0] : brStation.eastNodes[0];
 
-    const brSolved = solveCubicConnection({
-      start: hubBranchPort.position,
-      startTangent: { x: Math.cos(hub.group.orientationRad), y: Math.sin(hub.group.orientationRad) },
-      end: brTargetPort.position,
-      endTangent: {
+    const brSolved = solveSafeEdgeGeometry(
+      hubBranchPort.position,
+      { x: Math.cos(hub.group.orientationRad), y: Math.sin(hub.group.orientationRad) },
+      brTargetPort.position,
+      {
         x: brTown.position.x >= hub.group.position.x ? Math.cos(normAngle) : -Math.cos(normAngle),
         y: brTown.position.x >= hub.group.position.x ? Math.sin(normAngle) : -Math.sin(normAngle),
       },
-      minAllowedRadiusM: 160,
-    });
+      175,
+    );
     const brEdgeId = `e-branch-1`;
     graph = {
       ...graph,
@@ -537,7 +793,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
           t: 0.25,
           direction: "forward",
           aspectConfig: createSignalAspectConfig("3-aspect"),
-          kind: "starter",
+          kind: "block",
         },
         {
           id: `sig-${sigSeq++}`,
@@ -546,7 +802,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
           t: 0.75,
           direction: "backward",
           aspectConfig: createSignalAspectConfig("3-aspect"),
-          kind: "starter",
+          kind: "block",
         },
       ],
     };
@@ -582,7 +838,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     const sigT = isEastHalf ? 0.82 : 0.18;
     const pNum = pe.platformNumber ?? 1;
 
-    // 実物と同様、出発信号機は発車方向のみの単方向信号として設置し、到着時は背面進入で入線する
+    // 実物と同様、出発信号機は発車方向のみの単方向信号（背面進入可・両方向矢印表示）として設置する
     if (canExit && !existingSigKey.has(`${pe.id}|${exitDir}`)) {
       starterSignals.push({
         id: `sig-${sigSeq++}`,
@@ -590,6 +846,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
         edgeId: pe.id,
         t: sigT,
         direction: exitDir,
+        allowBackEntry: true,
         aspectConfig: createSignalAspectConfig("3-aspect"),
         kind: "starter",
       });
@@ -755,8 +1012,33 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         ) ?? inNodes[0]
       : inNodes[0];
 
-  const outChainSeq = [westTermNode, ...outNodes.slice(1, outNodes.length - 1), eastTermNode];
-  const inChainSeq = [eastTermNode, ...inNodes.slice(1, inNodes.length - 1), westTermNode];
+  // 反対側から来て終端折返しする編成用の別番線（出庫列車との単線スロート競合を回避）
+  const eastTurnCand = outNodes[outNodes.length - 1];
+  const eastTurnNode =
+    eastTurnCand &&
+    eastTurnCand.id !== eastTermNode.id &&
+    outNodes.length >= 2 &&
+    inNodes.length >= 2 &&
+    computeRoutePathWithWaypoints(graph, outNodes[outNodes.length - 2].id, eastTurnCand.id, []) &&
+    computeRoutePathWithWaypoints(graph, eastTurnCand.id, inNodes[1].id, [])
+      ? eastTurnCand
+      : eastTermNode;
+
+  const westTurnCand = outNodes[0];
+  const westTurnNode =
+    westTurnCand &&
+    westTurnCand.id !== westTermNode.id &&
+    outNodes.length >= 2 &&
+    inNodes.length >= 2 &&
+    computeRoutePathWithWaypoints(graph, inNodes[inNodes.length - 2].id, westTurnCand.id, []) &&
+    computeRoutePathWithWaypoints(graph, westTurnCand.id, outNodes[1].id, [])
+      ? westTurnCand
+      : westTermNode;
+
+  const westOutSeq = [westTermNode, ...outNodes.slice(1, outNodes.length - 1), eastTurnNode];
+  const westInSeq = [eastTurnNode, ...inNodes.slice(1, inNodes.length - 1), westTermNode];
+  const eastInSeq = [eastTermNode, ...inNodes.slice(1, inNodes.length - 1), westTurnNode];
+  const eastOutSeq = [westTurnNode, ...outNodes.slice(1, outNodes.length - 1), eastTermNode];
 
   const appendChain = (chain: Array<TrainSchedule | null>) => {
     const valid = chain.filter((c): c is TrainSchedule => Boolean(c));
@@ -772,8 +1054,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
 
   for (const sp of westSpecs) {
     const slotNode = westSlots[sp.slotIdx];
-    const startSt = outChainSeq[0];
-    const endSt = outChainSeq[outChainSeq.length - 1];
+    const startSt = westOutSeq[0];
+    const endSt = westOutSeq[westOutSeq.length - 1];
     if (!slotNode || !startSt || !endSt) continue;
 
     const leg1 = buildLeg({
@@ -800,7 +1082,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
-      seqNodes: outChainSeq,
+      seqNodes: westOutSeq,
       departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
@@ -817,7 +1099,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
-      seqNodes: inChainSeq,
+      seqNodes: westInSeq,
       departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
       cars: sp.cars,
       trainsetId: sp.setId,
@@ -855,7 +1137,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
 
   for (const sp of eastSpecs) {
     const slotNode = eastSlots[sp.slotIdx];
-    const startSt = inChainSeq[0];
+    const startSt = eastInSeq[0];
     if (!slotNode || !startSt) continue;
 
     const leg1 = buildLeg({
@@ -882,7 +1164,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
-      seqNodes: inChainSeq,
+      seqNodes: eastInSeq,
       departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
@@ -899,7 +1181,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
-      seqNodes: outChainSeq,
+      seqNodes: eastOutSeq,
       departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
       cars: sp.cars,
       trainsetId: sp.setId,

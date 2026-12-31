@@ -84,6 +84,8 @@ export interface TrackSignal {
   t: number;
   direction: "forward" | "backward";
   aspectConfig: SignalAspectConfig;
+  /** 背面側からの進入（到着・入庫等）を許可するか。true の場合は地図上で両方向に矢印を描画 */
+  allowBackEntry?: boolean;
   kind?: "block" | "home" | "starter" | "shunt";
 }
 

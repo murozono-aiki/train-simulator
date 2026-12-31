@@ -6,6 +6,7 @@ import {
   createSignalAspectConfig,
   evaluateSignalAspectForClearBlocks,
   getEdgeAllowedDirections,
+  isSignalBackEntryAllowed,
   signalAspectSpeedKmh,
 } from "../../src/core/control";
 import type { TrackEdge, TrackGraph, TrackSignal } from "../../src/core/types";
@@ -452,5 +453,49 @@ describe("列車制御・速度制限モデル", () => {
     // 4) P1・P2 両方在線中: 場内信号は確実に停止（R）
     const bothOcc = computeSignalAspects(termGraph, [mkStopped("t1", "e-p1", -64), mkStopped("t2", "e-p2", 64)], []);
     expect(bothOcc["sig-home"].aspect).toBe("R");
+  });
+
+  it("allowBackEntry による背面進入制御と、分岐・行き止まり閉塞での自動場内相当判定（YY 警戒）が機能する", () => {
+    const mainEdge: TrackEdge = { ...baseEdge, id: "e-main-be", edgeRole: "mainline" };
+    const sigOneWay: TrackSignal = {
+      id: "s-one",
+      name: "片",
+      edgeId: mainEdge.id,
+      t: 0.5,
+      direction: "forward",
+      allowBackEntry: false,
+      aspectConfig: createSignalAspectConfig("5-aspect"),
+    };
+    const sigBackOk: TrackSignal = {
+      ...sigOneWay,
+      id: "s-back",
+      name: "背",
+      allowBackEntry: true,
+    };
+    expect(isSignalBackEntryAllowed(sigOneWay, mainEdge)).toBe(false);
+    expect(isSignalBackEntryAllowed(sigBackOk, mainEdge)).toBe(true);
+    expect(getEdgeAllowedDirections(mainEdge, [sigOneWay])).toEqual({ forward: true, backward: false });
+    expect(getEdgeAllowedDirections(mainEdge, [sigBackOk])).toEqual({ forward: true, backward: true });
+
+    // 種別（kind）未指定の信号でも、その閉塞が分岐して行き止まり／下流停止信号を持つ場合は自動で警戒(YY)相当
+    const autoHomeGraph: TrackGraph = {
+      nodes: [
+        { id: "W", name: "西", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "J", name: "分", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1 },
+        { id: "B1", name: "支1", kind: "station", position: { x: 2000, y: -80 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+        { id: "B2", name: "支2", kind: "station", position: { x: 2000, y: 80 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e-in", fromNodeId: "W", toNodeId: "J", p0: { x: 0, y: 0 }, p1: { x: 350, y: 0 }, p2: { x: 650, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "e-b1", fromNodeId: "J", toNodeId: "B1", p0: { x: 1000, y: 0 }, p1: { x: 1350, y: -30 }, p2: { x: 1650, y: -80 }, p3: { x: 2000, y: -80 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 1010, blockCount: 1 },
+        { id: "e-b2", fromNodeId: "J", toNodeId: "B2", p0: { x: 1000, y: 0 }, p1: { x: 1350, y: 30 }, p2: { x: 1650, y: 80 }, p3: { x: 2000, y: 80 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 1010, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "sig-auto", name: "自動場内", edgeId: "e-in", t: 0.7, direction: "forward", aspectConfig: createSignalAspectConfig("5-aspect") },
+      ],
+    };
+    const autoAsp = computeSignalAspects(autoHomeGraph, [], []);
+    expect(autoAsp["sig-auto"].aspect).toBe("YY");
   });
 });

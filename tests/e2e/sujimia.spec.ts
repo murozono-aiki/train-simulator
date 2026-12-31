@@ -29,16 +29,32 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   test("1単位ステッパー・信号カスタム速度・経由地指定・急曲線補正・運行整理完了", async ({ page }) => {
     await page.goto("/");
 
-    // 1単位ステッパー（線路3本・駅3番線・車庫5線）
+    // ツールごとのコンテキスト設定表示・1単位ステッパー（線路3本・駅3番線・車庫5線・信号背面進入可）
+    await expect(page.locator("#sel-select-filter")).toBeVisible();
+    await expect(page.locator("#inp-build-tracks")).toBeHidden();
+    await expect(page.locator("#inp-build-station-tracks")).toBeHidden();
+    await expect(page.locator("#inp-build-depot-cap")).toBeHidden();
+    await expect(page.locator("#chk-signal-back-entry")).toBeHidden();
+
+    await page.getByRole("button", { name: "線路敷設" }).click();
+    await expect(page.locator("#inp-build-tracks")).toBeVisible();
+    await expect(page.locator("#sel-select-filter")).toBeHidden();
     await page.locator("#btn-tr-inc").click();
     await expect(page.locator("#inp-build-tracks")).toHaveValue("3");
+
+    await page.getByRole("button", { name: "駅設置" }).click();
+    await expect(page.locator("#inp-build-station-tracks")).toBeVisible();
     await page.locator("#btn-st-inc").click();
     await expect(page.locator("#inp-build-station-tracks")).toHaveValue("3");
+
+    await page.getByRole("button", { name: "車庫設置" }).click();
+    await expect(page.locator("#inp-build-depot-cap")).toBeVisible();
     await page.locator("#btn-dp-inc").click();
     await expect(page.locator("#inp-build-depot-cap")).toHaveValue("5");
 
-    // 信号設置ツール切替
+    // 信号設置ツール切替（背面進入可チェックボックス表示）
     await page.getByRole("button", { name: "信号設置" }).click();
+    await expect(page.locator("#chk-signal-back-entry")).toBeVisible();
     await expect(page.locator("#canvas-hint")).toContainText("信号設置");
     await page.getByRole("button", { name: "選択・編集" }).click();
 

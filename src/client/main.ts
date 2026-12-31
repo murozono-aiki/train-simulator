@@ -5,7 +5,7 @@ import {
   refreshEdgeGeometry,
   type SnapTarget,
 } from "../core/bezier";
-import { createSignalAspectConfig } from "../core/control";
+import { createSignalAspectConfig, isSignalBackEntryAllowed } from "../core/control";
 import { generateProceduralDemandMap } from "../core/demand";
 import {
   applyDispatchAction,
@@ -126,6 +126,7 @@ class SujimiaApp {
   private buildDepotCapacity = 4;
   private buildSignalDirection: "forward" | "backward" | "both" = "forward";
   private buildSignalPreset: SignalAspectPreset = "3-aspect";
+  private buildSignalBackEntry = false;
 
   private selectedEdgeId: string | null = null;
   private selectedNodeId: string | null = null;
@@ -234,7 +235,7 @@ class SujimiaApp {
       name: string;
       t: string;
       direction: "forward" | "backward";
-      kind: NonNullable<TrackSignal["kind"]>;
+      allowBackEntry: boolean;
       preset: SignalAspectPreset;
       enYY: boolean;
       enY: boolean;
@@ -737,53 +738,67 @@ class SujimiaApp {
             <div class="tool-strip" role="toolbar" aria-label="路線敷設・信号ツール">
               <div class="tool-group">
                 <button type="button" data-tool="select" class="active">選択・編集</button>
-                <select id="sel-select-filter" aria-label="選択対象フィルタ">
-                  <option value="all" selected>対象: すべて</option>
-                  <option value="track">対象: 線路</option>
-                  <option value="station">対象: 駅・車庫</option>
-                  <option value="signal">対象: 信号</option>
-                  <option value="train">対象: 列車</option>
-                </select>
-
                 <button type="button" data-tool="build-track">線路敷設</button>
-                <div class="stepper" title="並設する線路数（1単位・1〜12）">
-                  <button type="button" id="btn-tr-dec" aria-label="敷設線路数を1減らす">−</button>
-                  <input id="inp-build-tracks" type="number" min="1" max="12" step="1" value="${this.buildTrackCount}" aria-label="敷設線路数" />
-                  <button type="button" id="btn-tr-inc" aria-label="敷設線路数を1増やす">＋</button>
-                </div>
-
                 <button type="button" data-tool="place-station">駅設置</button>
-                <div class="stepper" title="駅番線数（1単位・1〜12）">
-                  <button type="button" id="btn-st-dec" aria-label="駅番線数を1減らす">−</button>
-                  <input id="inp-build-station-tracks" type="number" min="1" max="12" step="1" value="${this.buildStationTrackCount}" aria-label="駅番線数" />
-                  <button type="button" id="btn-st-inc" aria-label="駅番線数を1増やす">＋</button>
-                </div>
-                <select id="sel-station-arr" aria-label="駅ホーム配置">
-                  <option value="island" selected>島式</option>
-                  <option value="side">相対</option>
-                  <option value="none">ホーム無</option>
-                </select>
-
                 <button type="button" data-tool="place-depot">車庫設置</button>
-                <div class="stepper" title="車庫留置線数（1単位・1〜16）">
-                  <button type="button" id="btn-dp-dec" aria-label="車庫留置線数を1減らす">−</button>
-                  <input id="inp-build-depot-cap" type="number" min="1" max="16" step="1" value="${this.buildDepotCapacity}" aria-label="車庫留置線数" />
-                  <button type="button" id="btn-dp-inc" aria-label="車庫留置線数を1増やす">＋</button>
-                </div>
-
                 <button type="button" data-tool="place-signal">信号設置</button>
-                <select id="sel-signal-dir" aria-label="信号進行方向">
-                  <option value="forward">順方向→</option>
-                  <option value="backward">逆方向←</option>
-                  <option value="both">双方向⇄</option>
-                </select>
-                <select id="sel-signal-preset" aria-label="信号現示体系">
-                  <option value="3-aspect">3現示(進/注/停)</option>
-                  <option value="4-aspect">4現示(+減速)</option>
-                  <option value="5-aspect">5現示(+警戒)</option>
-                </select>
-
                 <button type="button" data-tool="delete">削除</button>
+
+                <span class="tool-opts" data-tool-opts="select">
+                  <select id="sel-select-filter" aria-label="選択対象フィルタ">
+                    <option value="all" selected>対象: すべて</option>
+                    <option value="track">対象: 線路</option>
+                    <option value="station">対象: 駅・車庫</option>
+                    <option value="signal">対象: 信号</option>
+                    <option value="train">対象: 列車</option>
+                  </select>
+                </span>
+
+                <span class="tool-opts hidden" data-tool-opts="build-track">
+                  <span class="tool-label">本数</span>
+                  <div class="stepper" title="並設する線路数（1単位・1〜12）">
+                    <button type="button" id="btn-tr-dec" aria-label="敷設線路数を1減らす">−</button>
+                    <input id="inp-build-tracks" type="number" min="1" max="12" step="1" value="${this.buildTrackCount}" aria-label="敷設線路数" />
+                    <button type="button" id="btn-tr-inc" aria-label="敷設線路数を1増やす">＋</button>
+                  </div>
+                </span>
+
+                <span class="tool-opts hidden" data-tool-opts="place-station">
+                  <span class="tool-label">番線</span>
+                  <div class="stepper" title="駅番線数（1単位・1〜12）">
+                    <button type="button" id="btn-st-dec" aria-label="駅番線数を1減らす">−</button>
+                    <input id="inp-build-station-tracks" type="number" min="1" max="12" step="1" value="${this.buildStationTrackCount}" aria-label="駅番線数" />
+                    <button type="button" id="btn-st-inc" aria-label="駅番線数を1増やす">＋</button>
+                  </div>
+                  <select id="sel-station-arr" aria-label="駅ホーム配置">
+                    <option value="island" selected>島式</option>
+                    <option value="side">相対</option>
+                    <option value="none">ホーム無</option>
+                  </select>
+                </span>
+
+                <span class="tool-opts hidden" data-tool-opts="place-depot">
+                  <span class="tool-label">留置</span>
+                  <div class="stepper" title="車庫留置線数（1単位・1〜16）">
+                    <button type="button" id="btn-dp-dec" aria-label="車庫留置線数を1減らす">−</button>
+                    <input id="inp-build-depot-cap" type="number" min="1" max="16" step="1" value="${this.buildDepotCapacity}" aria-label="車庫留置線数" />
+                    <button type="button" id="btn-dp-inc" aria-label="車庫留置線数を1増やす">＋</button>
+                  </div>
+                </span>
+
+                <span class="tool-opts hidden" data-tool-opts="place-signal">
+                  <select id="sel-signal-dir" aria-label="信号進行方向">
+                    <option value="forward">順方向→</option>
+                    <option value="backward">逆方向←</option>
+                    <option value="both">双方向⇄</option>
+                  </select>
+                  <select id="sel-signal-preset" aria-label="信号現示体系">
+                    <option value="3-aspect">3現示(進/注/停)</option>
+                    <option value="4-aspect">4現示(+減速)</option>
+                    <option value="5-aspect">5現示(+警戒)</option>
+                  </select>
+                  <label class="tool-label" title="背面側からの進入を許可（地図上に両方向矢印を表示）"><input type="checkbox" id="chk-signal-back-entry"/>背面進入可</label>
+                </span>
               </div>
               <div class="tool-group">
                 <label class="tool-label"><input type="checkbox" id="chk-demand" checked/>需要</label>
@@ -900,7 +915,18 @@ class SujimiaApp {
     });
     this.root.querySelector("#sel-signal-dir")?.addEventListener("change", (e) => {
       this.buildSignalDirection = (e.target as HTMLSelectElement).value as "forward" | "backward" | "both";
+      const backChk = this.root.querySelector("#chk-signal-back-entry") as HTMLInputElement | null;
+      if (backChk) {
+        backChk.disabled = this.buildSignalDirection === "both";
+        if (this.buildSignalDirection === "both") {
+          backChk.checked = false;
+          this.buildSignalBackEntry = false;
+        }
+      }
       this.canvasRenderer?.updateOptions({ buildSignalDirection: this.buildSignalDirection });
+    });
+    this.root.querySelector("#chk-signal-back-entry")?.addEventListener("change", (e) => {
+      this.buildSignalBackEntry = (e.target as HTMLInputElement).checked;
     });
     this.root.querySelector("#sel-signal-preset")?.addEventListener("change", (e) => {
       this.buildSignalPreset = (e.target as HTMLSelectElement).value as SignalAspectPreset;
@@ -1095,6 +1121,9 @@ class SujimiaApp {
   private syncToolStrip() {
     this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tool === this.tool);
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-tool-opts]").forEach((el) => {
+      el.classList.toggle("hidden", el.dataset.toolOpts !== this.tool);
     });
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
@@ -1411,13 +1440,7 @@ class SujimiaApp {
     this.pushUndoSnapshot("信号設置");
     const signals = [...(this.trackGraph.signals ?? [])];
     const preset = this.buildSignalPreset;
-    const edge = this.trackGraph.edges.find((e) => e.id === edgeId);
-    const kind: NonNullable<TrackSignal["kind"]> =
-      edge?.edgeRole === "platform"
-        ? "starter"
-        : edge?.edgeRole === "stabling" || edge?.edgeRole === "depot_lead"
-          ? "shunt"
-          : "block";
+    const allowBackEntry = dir === "both" ? false : this.buildSignalBackEntry;
     const added: TrackSignal[] = [];
 
     if (dir === "forward" || dir === "both") {
@@ -1427,8 +1450,8 @@ class SujimiaApp {
         edgeId,
         t: Number(t.toFixed(2)),
         direction: "forward",
+        allowBackEntry,
         aspectConfig: createSignalAspectConfig(preset),
-        kind,
       };
       added.push(s);
     }
@@ -1439,8 +1462,8 @@ class SujimiaApp {
         edgeId,
         t: Number(t.toFixed(2)),
         direction: "backward",
+        allowBackEntry,
         aspectConfig: createSignalAspectConfig(preset),
-        kind,
       };
       added.push(s);
     }
@@ -3655,12 +3678,15 @@ class SujimiaApp {
           }
         : null;
 
+      const selectedSignalEdge = selectedSignal
+        ? this.trackGraph.edges.find((e) => e.id === selectedSignal.edgeId)
+        : undefined;
       const sigDraft = selectedSignal
         ? this.signalDraftById.get(selectedSignal.id) ?? {
             name: selectedSignal.name,
             t: String(selectedSignal.t),
             direction: selectedSignal.direction,
-            kind: selectedSignal.kind ?? "block",
+            allowBackEntry: isSignalBackEntryAllowed(selectedSignal, selectedSignalEdge),
             preset: selectedSignal.aspectConfig.preset,
             enYY: selectedSignal.aspectConfig.enabledAspects.includes("YY"),
             enY: selectedSignal.aspectConfig.enabledAspects.includes("Y"),
@@ -3671,10 +3697,7 @@ class SujimiaApp {
             spdG: selectedSignal.aspectConfig.speedLimitsKmh.G ? String(selectedSignal.aspectConfig.speedLimitsKmh.G) : "",
           }
         : null;
-      const selectedSignalInDepot = Boolean(
-        selectedSignal &&
-          this.trackGraph.edges.find((e) => e.id === selectedSignal.edgeId)?.depotGroupId,
-      );
+      const selectedSignalInDepot = Boolean(selectedSignalEdge?.depotGroupId);
 
       const edgeOptions = this.trackGraph.edges
         .map(
@@ -3835,15 +3858,8 @@ class SujimiaApp {
                    </div>
                    <div class="field-grid">
                      <div class="field"><label for="sig-name">名称</label><input id="sig-name" type="text" value="${escapeHtml(sigDraft.name)}"/></div>
-                     <div class="field"><label for="sig-kind">種別</label>
-                       <select id="sig-kind">
-                         <option value="block" ${sigDraft.kind === "block" ? "selected" : ""}>閉塞</option>
-                         <option value="home" ${sigDraft.kind === "home" ? "selected" : ""}>場内</option>
-                         <option value="starter" ${sigDraft.kind === "starter" ? "selected" : ""}>出発（背面進入可）</option>
-                         <option value="shunt" ${sigDraft.kind === "shunt" ? "selected" : ""}>入換（背面進入可）</option>
-                       </select>
-                     </div>
                      <div class="field"><label for="sig-t">位置 (0.05〜0.95)</label><input id="sig-t" type="number" min="0.05" max="0.95" step="0.05" value="${escapeHtml(sigDraft.t)}"/></div>
+                     <div class="field" style="grid-column:span 2"><label class="tool-label"><input type="checkbox" id="sig-back-entry" ${sigDraft.allowBackEntry ? "checked" : ""}/>背面進入可（地図上に両方向矢印を表示。分岐を含む閉塞は自動で場内相当として動作）</label></div>
                      <div class="field"><label for="sig-dir">進行方向</label>
                        <select id="sig-dir">
                          <option value="forward" ${sigDraft.direction === "forward" ? "selected" : ""}>順方向（from→to）</option>
@@ -4023,7 +4039,7 @@ class SujimiaApp {
             name: (el.querySelector("#sig-name") as HTMLInputElement).value,
             t: (el.querySelector("#sig-t") as HTMLInputElement).value,
             direction: (el.querySelector("#sig-dir") as HTMLSelectElement).value as "forward" | "backward",
-            kind: (el.querySelector("#sig-kind") as HTMLSelectElement).value as NonNullable<TrackSignal["kind"]>,
+            allowBackEntry: (el.querySelector("#sig-back-entry") as HTMLInputElement).checked,
             preset: (el.querySelector("#sig-preset") as HTMLSelectElement).value as SignalAspectPreset,
             enYY: (el.querySelector("#sig-en-YY") as HTMLInputElement).checked,
             enY: (el.querySelector("#sig-en-Y") as HTMLInputElement).checked,
@@ -4061,7 +4077,7 @@ class SujimiaApp {
             syncSigDraft();
           });
         });
-        ["#sig-name", "#sig-kind", "#sig-t", "#sig-dir", "#sig-spd-YY", "#sig-spd-Y", "#sig-spd-YG", "#sig-spd-G"].forEach((sel) => {
+        ["#sig-name", "#sig-back-entry", "#sig-t", "#sig-dir", "#sig-spd-YY", "#sig-spd-Y", "#sig-spd-YG", "#sig-spd-G"].forEach((sel) => {
           const inp = el.querySelector(sel);
           inp?.addEventListener("input", syncSigDraft);
           inp?.addEventListener("change", syncSigDraft);
@@ -4220,7 +4236,7 @@ class SujimiaApp {
         if (!selectedSignal) return;
         this.pushUndoSnapshot(`信号設定更新（${selectedSignal.name}）`);
         const name = (el.querySelector("#sig-name") as HTMLInputElement).value.trim() || selectedSignal.name;
-        const kind = (el.querySelector("#sig-kind") as HTMLSelectElement).value as NonNullable<TrackSignal["kind"]>;
+        const allowBackEntry = (el.querySelector("#sig-back-entry") as HTMLInputElement).checked;
         const t = Math.max(0.05, Math.min(0.95, Number((el.querySelector("#sig-t") as HTMLInputElement).value) || 0.5));
         const direction = (el.querySelector("#sig-dir") as HTMLSelectElement).value as "forward" | "backward";
         const preset = (el.querySelector("#sig-preset") as HTMLSelectElement).value as SignalAspectPreset;
@@ -4242,7 +4258,7 @@ class SujimiaApp {
         this.trackGraph = {
           ...this.trackGraph,
           signals: (this.trackGraph.signals ?? []).map((s) =>
-            s.id === selectedSignal.id ? { ...s, name, kind, t, direction, aspectConfig: cfg } : s,
+            s.id === selectedSignal.id ? { ...s, name, allowBackEntry, t, direction, aspectConfig: cfg } : s,
           ),
         };
         this.signalDraftById.delete(selectedSignal.id);
