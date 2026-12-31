@@ -151,6 +151,51 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.getByTestId("status-banner")).toContainText(".tnet 読込完了");
   });
 
+  test("時刻表・配線の入力状態保持・Undo復元・信号現示連動・到達経路図（接続診断）", async ({ page }) => {
+    await page.goto("/");
+
+    // 1) 時刻表・運用で入力した内容が別タブへ移動してもリセットされないこと
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await page.locator("#ct-dep").fill("08:12:30");
+    await page.locator("#inp-edit-tr-num").fill("999M");
+    await page.locator("#btn-subtab-duties").click();
+    await page.locator("#ts-new-duty").fill("77運用");
+
+    await page.getByRole("tab", { name: "配線・設備" }).click();
+    // 信号プリセット変更でチェックボックスが自動連動すること
+    await page.locator("#sig-preset").selectOption("3-aspect");
+    await expect(page.locator("#sig-en-YG")).not.toBeChecked();
+    await page.locator("#sig-preset").selectOption("4-aspect");
+    await expect(page.locator("#sig-en-YG")).toBeChecked();
+    await expect(page.locator("#sig-en-YY")).not.toBeChecked();
+
+    await page.getByRole("tab", { name: "スジ図" }).click();
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await expect(page.locator("#ts-new-duty")).toHaveValue("77運用");
+    await page.locator("#btn-subtab-trains").click();
+    await expect(page.locator("#ct-dep")).toHaveValue("08:12:30");
+    await expect(page.locator("#inp-edit-tr-num")).toHaveValue("999M");
+
+    // 2) 到達経路図（接続診断）サブタブで SVG グラフと全駅マトリクスが描画され、駅クリックで出発地が切り替わること
+    await page.locator("#btn-subtab-reach").click();
+    await expect(page.locator("#reachability-svg")).toBeVisible();
+    await expect(page.locator(".reach-matrix")).toBeVisible();
+    const initialOrigin = await page.locator("#sel-reach-origin").inputValue();
+    const altNode = page.locator(`#reachability-svg .reach-node:not([data-reach-group="${initialOrigin}"])`).first();
+    await altNode.click();
+    await expect(page.locator("#sel-reach-origin")).not.toHaveValue(initialOrigin);
+
+    // 3) ダイヤ初期化 → 上部「元に戻す」で復元できること
+    await page.getByRole("tab", { name: "配線・設備" }).click();
+    await page.locator("#btn-clear-timetable").click();
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await page.locator("#btn-subtab-trains").click();
+    await expect(page.getByText("列車一覧（0本）")).toBeVisible();
+    await page.locator("#btn-undo").click();
+    await expect(page.getByText("列車一覧（0本）")).toHaveCount(0);
+    await expect(page.getByTestId("status-banner")).toContainText("元に戻しました");
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

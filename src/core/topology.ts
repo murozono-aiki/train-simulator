@@ -1152,6 +1152,18 @@ export function getNodeGroupId(graph: TrackGraph, nodeId: string): string {
   return node.stationGroupId ?? node.depotGroupId ?? node.id;
 }
 
+export function formatNodeDisplayName(graph: TrackGraph, nodeId: string): string {
+  const node = getNodeById(graph, nodeId);
+  if (!node) return nodeId;
+  if (node.stationGroupId && node.platformNumber !== undefined) {
+    return `${node.name}(${node.platformNumber}番線)`;
+  }
+  if (node.depotGroupId && node.stablingSlot !== undefined) {
+    return `${node.name}(${node.stablingSlot}番線)`;
+  }
+  return node.name;
+}
+
 export interface RoutePathEdge {
   edge: TrackEdge;
   reversed: boolean;
@@ -1371,6 +1383,548 @@ export function computeRoutePathWithWaypoints(
   if (tail === null) return null;
   fullPath.push(...tail);
   return fullPath;
+}
+
+export interface StationRouteMatch {
+  fromNodeId: string;
+  toNodeId: string;
+  path: RoutePathEdge[];
+  distanceM: number;
+}
+
+function resolveRouteNodeCandidates(
+  graph: TrackGraph,
+  refId: string,
+  pinned: boolean,
+): string[] {
+  const exact = graph.nodes.find((n) => n.id === refId);
+  if (pinned && exact) return [exact.id];
+  const groupId = exact ? getNodeGroupId(graph, exact.id) : refId;
+  const groupMembers = candidateNodesForStationRef(graph, groupId);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (exact) {
+    out.push(exact.id);
+    seen.add(exact.id);
+  }
+  for (const cid of groupMembers) {
+    if (!seen.has(cid)) {
+      seen.add(cid);
+      out.push(cid);
+    }
+  }
+  return out;
+}
+
+/**
+ * 複数番線駅・車庫の全番線候補から信号方向・接続性を満たす最短経路を探索する。
+ * pinFromNode / pinToNode を指定した場合は該当番線ノードに固定する（折返しワープ防止用）。
+ */
+export function computeBestStationRoute(
+  graph: TrackGraph,
+  fromRefId: string,
+  toRefId: string,
+  waypoints: RouteWaypoint[] = [],
+  options: ComputeRouteOptions & { pinFromNode?: boolean; pinToNode?: boolean } = {},
+): StationRouteMatch | null {
+  const fromCandidates = resolveRouteNodeCandidates(graph, fromRefId, Boolean(options.pinFromNode));
+  const toCandidates = resolveRouteNodeCandidates(graph, toRefId, Boolean(options.pinToNode));
+  let best: StationRouteMatch | null = null;
+
+  for (const fId of fromCandidates) {
+    for (const tId of toCandidates) {
+      if (fId === tId && waypoints.length === 0) continue;
+      const path = computeRoutePathWithWaypoints(graph, fId, tId, waypoints, options);
+      if (!path || path.length === 0) continue;
+      let distM = 0;
+      for (const s of path) distM += Math.max(1, s.edge.lengthM);
+      if (!best || distM < best.distanceM) {
+        best = { fromNodeId: fId, toNodeId: tId, path, distanceM: distM };
+      }
+    }
+  }
+
+  return best;
+}
+
+export interface ReachableNodeResult {
+  distanceM: number;
+  edgeIds: string[];
+}
+
+export type ReachabilityStatus =
+  | "self"
+  | "reachable"
+  | "blocked_by_signal"
+  | "blocked_by_turnout"
+  | "disconnected";
+
+export interface StationReachabilityEntry {
+  fromGroupId: string;
+  toGroupId: string;
+  status: ReachabilityStatus;
+  distanceM: number | null;
+  bestFromNodeId: string | null;
+  bestToNodeId: string | null;
+  bestFromPlatform?: number;
+  bestToPlatform?: number;
+  sampleEdgeIds: string[];
+  reasonText: string;
+}
+
+export interface StationGraphLink {
+  fromGroupId: string;
+  toGroupId: string;
+  distanceM: number;
+  reachable: boolean;
+  bidirectional: boolean;
+  blockedReason?: "signal" | "turnout";
+}
+
+export interface NetworkReachabilityReport {
+  groups: DisplayStationGroup[];
+  matrix: Record<string, Record<string, StationReachabilityEntry>>;
+  directLinks: StationGraphLink[];
+  blockedDirectLinks: StationGraphLink[];
+}
+
+const reachabilityReportCache = new WeakMap<TrackGraph, NetworkReachabilityReport>();
+
+function buildAdjacencyIndex(graph: TrackGraph, ignoreSignals: boolean) {
+  const edgeById = new Map<string, TrackEdge>();
+  const incident = new Map<string, TrackEdge[]>();
+  const allowed = new Map<string, { forward: boolean; backward: boolean }>();
+  const sigByEdge = new Map<string, NonNullable<TrackGraph["signals"]>>();
+  if (!ignoreSignals && graph.signals) {
+    for (const s of graph.signals) {
+      const list = sigByEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else sigByEdge.set(s.edgeId, [s]);
+    }
+  }
+  for (const e of graph.edges) {
+    edgeById.set(e.id, e);
+    const fl = incident.get(e.fromNodeId);
+    if (fl) fl.push(e);
+    else incident.set(e.fromNodeId, [e]);
+    const tl = incident.get(e.toNodeId);
+    if (tl) tl.push(e);
+    else incident.set(e.toNodeId, [e]);
+    allowed.set(
+      e.id,
+      ignoreSignals ? { forward: true, backward: true } : getEdgeAllowedDirections(e, sigByEdge.get(e.id)),
+    );
+  }
+  return { edgeById, incident, allowed };
+}
+
+class MinHeap<T> {
+  private items: Array<{ key: number; val: T }> = [];
+  get size(): number {
+    return this.items.length;
+  }
+  push(key: number, val: T) {
+    const arr = this.items;
+    arr.push({ key, val });
+    let i = arr.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (arr[p].key <= arr[i].key) break;
+      const tmp = arr[p];
+      arr[p] = arr[i];
+      arr[i] = tmp;
+      i = p;
+    }
+  }
+  pop(): { key: number; val: T } | undefined {
+    const arr = this.items;
+    if (arr.length === 0) return undefined;
+    const top = arr[0];
+    const last = arr.pop()!;
+    if (arr.length > 0) {
+      arr[0] = last;
+      let i = 0;
+      const n = arr.length;
+      while (true) {
+        const l = (i << 1) + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < n && arr[l].key < arr[smallest].key) smallest = l;
+        if (r < n && arr[r].key < arr[smallest].key) smallest = r;
+        if (smallest === i) break;
+        const tmp = arr[i];
+        arr[i] = arr[smallest];
+        arr[smallest] = tmp;
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
+function runReachableDijkstra(
+  adj: ReturnType<typeof buildAdjacencyIndex>,
+  startNodeId: string,
+  options: {
+    excludedEdgeIds?: Set<string>;
+    penalizedEdgeIds?: Set<string>;
+    enforceContinuity: boolean;
+    stopAtGroupMap?: Map<string, string>;
+    originGroupId?: string;
+  },
+): Map<string, ReachableNodeResult> {
+  const startKey = `${startNodeId}|`;
+  const dist = new Map<string, number>();
+  const prev = new Map<string, { prevKey: string; edgeId: string }>();
+  const visited = new Set<string>();
+  const bestByNode = new Map<string, { distanceM: number; goalKey: string }>();
+  const heap = new MinHeap<string>();
+
+  dist.set(startKey, 0);
+  heap.push(0, startKey);
+
+  while (heap.size > 0) {
+    const popped = heap.pop()!;
+    const curKey = popped.val;
+    if (visited.has(curKey)) continue;
+    visited.add(curKey);
+    const curDist = popped.key;
+
+    const sepIdx = curKey.indexOf("|");
+    const curNodeId = curKey.slice(0, sepIdx);
+    const inEdgeId = curKey.slice(sepIdx + 1);
+
+    if (inEdgeId) {
+      if (!bestByNode.has(curNodeId)) {
+        bestByNode.set(curNodeId, { distanceM: curDist, goalKey: curKey });
+      }
+      if (options.stopAtGroupMap && options.originGroupId) {
+        const hitGroup = options.stopAtGroupMap.get(curNodeId);
+        if (hitGroup && hitGroup !== options.originGroupId) {
+          continue; // 隣接駅に到達した枝はそれ以上展開しない（直接接続リンク探索）
+        }
+      }
+    }
+
+    let inTangent: Point2D | null = null;
+    if (options.enforceContinuity && inEdgeId) {
+      const inEdge = adj.edgeById.get(inEdgeId);
+      if (inEdge) {
+        const rev = inEdge.fromNodeId === curNodeId;
+        const tan = curvatureAt(inEdge.p0, inEdge.p1, inEdge.p2, inEdge.p3, rev ? 0 : 1).tangent;
+        inTangent = rev ? { x: -tan.x, y: -tan.y } : tan;
+      }
+    }
+
+    const inc = adj.incident.get(curNodeId);
+    if (!inc) continue;
+
+    for (let i = 0; i < inc.length; i++) {
+      const edge = inc[i];
+      if (edge.id === inEdgeId) continue;
+      if (options.excludedEdgeIds?.has(edge.id)) continue;
+      const al = adj.allowed.get(edge.id)!;
+      let nextId: string | null = null;
+      let reversed = false;
+      if (edge.fromNodeId === curNodeId && al.forward) {
+        nextId = edge.toNodeId;
+        reversed = false;
+      } else if (edge.toNodeId === curNodeId && al.backward) {
+        nextId = edge.fromNodeId;
+        reversed = true;
+      }
+      if (!nextId) continue;
+
+      if (inTangent) {
+        const outTanRaw = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, reversed ? 1 : 0).tangent;
+        const outTangent = reversed ? { x: -outTanRaw.x, y: -outTanRaw.y } : outTanRaw;
+        if (inTangent.x * outTangent.x + inTangent.y * outTangent.y < -0.15) {
+          continue;
+        }
+      }
+
+      const nextKey = `${nextId}|${edge.id}`;
+      if (visited.has(nextKey)) continue;
+      const penalty = options.penalizedEdgeIds?.has(edge.id) ? 4.0 : 1.0;
+      const alt = curDist + Math.max(1, edge.lengthM) * penalty;
+      if (alt < (dist.get(nextKey) ?? Number.POSITIVE_INFINITY)) {
+        dist.set(nextKey, alt);
+        prev.set(nextKey, { prevKey: curKey, edgeId: edge.id });
+        heap.push(alt, nextKey);
+      }
+    }
+  }
+
+  const out = new Map<string, ReachableNodeResult>();
+  for (const [nodeId, best] of bestByNode.entries()) {
+    const edgeIds: string[] = [];
+    let cursor = best.goalKey;
+    while (cursor !== startKey) {
+      const p = prev.get(cursor);
+      if (!p) break;
+      edgeIds.push(p.edgeId);
+      cursor = p.prevKey;
+    }
+    edgeIds.reverse();
+    out.set(nodeId, { distanceM: best.distanceM, edgeIds });
+  }
+  return out;
+}
+
+/**
+ * 指定始点ノードから単一始点有向 Dijkstra で到達可能な全ノードと最短距離・経路エッジ列を返す。
+ */
+export function computeReachableNodesFrom(
+  graph: TrackGraph,
+  startNodeId: string,
+  options: ComputeRouteOptions = {},
+): Map<string, ReachableNodeResult> {
+  const adj = buildAdjacencyIndex(graph, Boolean(options.ignoreSignals));
+  return runReachableDijkstra(adj, startNodeId, {
+    excludedEdgeIds: options.excludedEdgeIds,
+    penalizedEdgeIds: options.penalizedEdgeIds,
+    enforceContinuity: options.enforceContinuity ?? true,
+  });
+}
+
+/**
+ * 全駅・全車庫間の到達可否・ブロック要因（信号逆向／分岐逆向／物理未接続）・
+ * 直接隣接リンク（双方向／片道／信号逆向ブロック）を解析する。
+ */
+export function analyzeStationReachability(
+  graph: TrackGraph,
+  options?: { originNodeId?: string },
+): NetworkReachabilityReport {
+  const useCache = !options?.originNodeId;
+  if (useCache) {
+    const cached = reachabilityReportCache.get(graph);
+    if (cached) return cached;
+  }
+
+  const groups = getStationDisplayGroups(graph);
+  const nodeToGroup = new Map<string, string>();
+  const nodeById = new Map<string, TrackNode>();
+  for (const n of graph.nodes) nodeById.set(n.id, n);
+  for (const g of groups) {
+    for (const nid of g.nodeIds) nodeToGroup.set(nid, g.id);
+  }
+
+  const normalAdj = buildAdjacencyIndex(graph, false);
+  let noSigAdj: ReturnType<typeof buildAdjacencyIndex> | null = null;
+  const getNoSigAdj = () => {
+    if (!noSigAdj) noSigAdj = buildAdjacencyIndex(graph, true);
+    return noSigAdj;
+  };
+
+  const matrix: Record<string, Record<string, StationReachabilityEntry>> = {};
+
+  for (const fromGroup of groups) {
+    matrix[fromGroup.id] = {};
+    const startNodes =
+      options?.originNodeId && fromGroup.nodeIds.includes(options.originNodeId)
+        ? [options.originNodeId]
+        : fromGroup.nodeIds;
+
+    const bestNormal = new Map<
+      string,
+      { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }
+    >();
+    for (const sn of startNodes) {
+      const reached = runReachableDijkstra(normalAdj, sn, { enforceContinuity: true });
+      for (const [toNodeId, res] of reached.entries()) {
+        const toGid = nodeToGroup.get(toNodeId);
+        if (!toGid || toGid === fromGroup.id) continue;
+        const prev = bestNormal.get(toGid);
+        if (!prev || res.distanceM < prev.distanceM) {
+          bestNormal.set(toGid, {
+            distanceM: res.distanceM,
+            fromNodeId: sn,
+            toNodeId,
+            edgeIds: res.edgeIds,
+          });
+        }
+      }
+    }
+
+    const unreachableGroups = groups.filter((g) => g.id !== fromGroup.id && !bestNormal.has(g.id));
+    const bestNoSig = new Map<string, { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }>();
+    const bestNoCont = new Map<string, { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }>();
+
+    if (unreachableGroups.length > 0) {
+      const nsAdj = getNoSigAdj();
+      for (const sn of startNodes) {
+        const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: true });
+        for (const [toNodeId, res] of reached.entries()) {
+          const toGid = nodeToGroup.get(toNodeId);
+          if (!toGid || toGid === fromGroup.id || bestNormal.has(toGid)) continue;
+          const prev = bestNoSig.get(toGid);
+          if (!prev || res.distanceM < prev.distanceM) {
+            bestNoSig.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+          }
+        }
+      }
+      const stillUnreach = unreachableGroups.filter((g) => !bestNoSig.has(g.id));
+      if (stillUnreach.length > 0) {
+        for (const sn of startNodes) {
+          const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: false });
+          for (const [toNodeId, res] of reached.entries()) {
+            const toGid = nodeToGroup.get(toNodeId);
+            if (!toGid || toGid === fromGroup.id || bestNormal.has(toGid) || bestNoSig.has(toGid)) continue;
+            const prev = bestNoCont.get(toGid);
+            if (!prev || res.distanceM < prev.distanceM) {
+              bestNoCont.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+            }
+          }
+        }
+      }
+    }
+
+    for (const toGroup of groups) {
+      if (toGroup.id === fromGroup.id) {
+        const rep = startNodes[0] ?? fromGroup.representativeNodeId;
+        matrix[fromGroup.id][toGroup.id] = {
+          fromGroupId: fromGroup.id,
+          toGroupId: toGroup.id,
+          status: "self",
+          distanceM: 0,
+          bestFromNodeId: rep,
+          bestToNodeId: rep,
+          sampleEdgeIds: [],
+          reasonText: "出発地点（同一駅・車庫）",
+        };
+        continue;
+      }
+
+      const norm = bestNormal.get(toGroup.id);
+      if (norm) {
+        const fn = nodeById.get(norm.fromNodeId);
+        const tn = nodeById.get(norm.toNodeId);
+        matrix[fromGroup.id][toGroup.id] = {
+          fromGroupId: fromGroup.id,
+          toGroupId: toGroup.id,
+          status: "reachable",
+          distanceM: norm.distanceM,
+          bestFromNodeId: norm.fromNodeId,
+          bestToNodeId: norm.toNodeId,
+          bestFromPlatform: fn?.platformNumber ?? fn?.stablingSlot,
+          bestToPlatform: tn?.platformNumber ?? tn?.stablingSlot,
+          sampleEdgeIds: norm.edgeIds,
+          reasonText: "到達可能（信号・分岐連続）",
+        };
+        continue;
+      }
+
+      const ns = bestNoSig.get(toGroup.id);
+      if (ns) {
+        matrix[fromGroup.id][toGroup.id] = {
+          fromGroupId: fromGroup.id,
+          toGroupId: toGroup.id,
+          status: "blocked_by_signal",
+          distanceM: ns.distanceM,
+          bestFromNodeId: ns.fromNodeId,
+          bestToNodeId: ns.toNodeId,
+          sampleEdgeIds: ns.edgeIds,
+          reasonText: "線路は接続しているが信号の向き（一方通行）で進入不可",
+        };
+        continue;
+      }
+
+      const nc = bestNoCont.get(toGroup.id);
+      if (nc) {
+        matrix[fromGroup.id][toGroup.id] = {
+          fromGroupId: fromGroup.id,
+          toGroupId: toGroup.id,
+          status: "blocked_by_turnout",
+          distanceM: nc.distanceM,
+          bestFromNodeId: nc.fromNodeId,
+          bestToNodeId: nc.toNodeId,
+          sampleEdgeIds: nc.edgeIds,
+          reasonText: "線路は接続しているが分岐器の向き（鋭角折返し禁止）で直通不可。渡り線または折返しが必要",
+        };
+        continue;
+      }
+
+      matrix[fromGroup.id][toGroup.id] = {
+        fromGroupId: fromGroup.id,
+        toGroupId: toGroup.id,
+        status: "disconnected",
+        distanceM: null,
+        bestFromNodeId: null,
+        bestToNodeId: null,
+        sampleEdgeIds: [],
+        reasonText: "物理的に線路が未接続",
+      };
+    }
+  }
+
+  // 直接隣接リンク（他の駅/車庫を通らずに到達できるペア）
+  const collectDirectLinks = (adj: ReturnType<typeof buildAdjacencyIndex>) => {
+    const map = new Map<string, Map<string, number>>();
+    for (const fg of groups) {
+      const inner = new Map<string, number>();
+      const startNodes =
+        options?.originNodeId && fg.nodeIds.includes(options.originNodeId)
+          ? [options.originNodeId]
+          : fg.nodeIds;
+      for (const sn of startNodes) {
+        const reached = runReachableDijkstra(adj, sn, {
+          enforceContinuity: true,
+          stopAtGroupMap: nodeToGroup,
+          originGroupId: fg.id,
+        });
+        for (const [toNodeId, res] of reached.entries()) {
+          const tg = nodeToGroup.get(toNodeId);
+          if (!tg || tg === fg.id) continue;
+          const prev = inner.get(tg);
+          if (prev === undefined || res.distanceM < prev) inner.set(tg, res.distanceM);
+        }
+      }
+      map.set(fg.id, inner);
+    }
+    return map;
+  };
+
+  const normDirect = collectDirectLinks(normalAdj);
+  const directLinks: StationGraphLink[] = [];
+  for (const [fg, targets] of normDirect.entries()) {
+    for (const [tg, distM] of targets.entries()) {
+      const bidirectional = Boolean(normDirect.get(tg)?.has(fg));
+      directLinks.push({
+        fromGroupId: fg,
+        toGroupId: tg,
+        distanceM: distM,
+        reachable: true,
+        bidirectional,
+      });
+    }
+  }
+
+  const noSigDirect = collectDirectLinks(getNoSigAdj());
+  const blockedDirectLinks: StationGraphLink[] = [];
+  for (const [fg, targets] of noSigDirect.entries()) {
+    for (const [tg, distM] of targets.entries()) {
+      if (normDirect.get(fg)?.has(tg)) continue;
+      blockedDirectLinks.push({
+        fromGroupId: fg,
+        toGroupId: tg,
+        distanceM: distM,
+        reachable: false,
+        bidirectional: false,
+        blockedReason: "signal",
+      });
+    }
+  }
+
+  const report: NetworkReachabilityReport = {
+    groups,
+    matrix,
+    directLinks,
+    blockedDirectLinks,
+  };
+  if (useCache) {
+    reachabilityReportCache.set(graph, report);
+  }
+  return report;
 }
 
 export interface RouteAmbiguityResult {
@@ -1687,7 +2241,7 @@ export function detectNetworkConflicts(
             id: `cf-unreach-${seq++}`,
             severity: "fatal",
             kind: "route_unreachable",
-            message: `列車 ${train.number} の ${stop.nodeId}→${nextStop.nodeId} 区間が未接続または信号方向違反で到達不能です。`,
+            message: `列車 ${train.number} の ${formatNodeDisplayName(graph, stop.nodeId)}→${formatNodeDisplayName(graph, nextStop.nodeId)} 区間が未接続または信号方向違反で到達不能です。`,
             nodeIds: [stop.nodeId, nextStop.nodeId],
             edgeIds: [],
             trainIds: [train.id],
@@ -1903,7 +2457,7 @@ export function detectNetworkConflicts(
           id: `cf-warp-pos-${seq++}`,
           severity: "warning",
           kind: "trainset_warp",
-          message: `編成 ${setId} の列車 ${cur.number} 終着（${curEndGroup}）と次列車 ${next.number} 始発（${nextStartGroup}）が一致せずワープが発生します。`,
+          message: `編成 ${setId} の列車 ${cur.number} 終着（${formatNodeDisplayName(graph, curEnd.nodeId)}）と次列車 ${next.number} 始発（${formatNodeDisplayName(graph, nextStart.nodeId)}）が一致せずワープが発生します。`,
           nodeIds: [curEnd.nodeId, nextStart.nodeId],
           edgeIds: [],
           trainIds: [cur.id, next.id],
@@ -1913,7 +2467,7 @@ export function detectNetworkConflicts(
           id: `cf-warp-time-${seq++}`,
           severity: "warning",
           kind: "trainset_warp",
-          message: `編成 ${setId} の列車 ${cur.number} 到着時刻より前に次列車 ${next.number} が発車しています。`,
+          message: `編成 ${setId} の列車 ${cur.number} 到着時刻より前に次列車 ${next.number} が発車しています（${formatNodeDisplayName(graph, curEnd.nodeId)}）。`,
           nodeIds: [curEnd.nodeId],
           edgeIds: [],
           trainIds: [cur.id, next.id],

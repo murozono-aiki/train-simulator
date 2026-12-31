@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { evaluateCubic } from "../../src/core/bezier";
 import { createSignalAspectConfig } from "../../src/core/control";
 import {
+  analyzeStationReachability,
   buildDepotTopology,
   buildParallelTrackBundle,
   buildStationTopology,
+  computeBestStationRoute,
   computeRoutePath,
   computeRoutePathWithWaypoints,
   detectNetworkConflicts,
@@ -332,5 +334,64 @@ describe("渡り線・物理1線トポロジ・1単位増減・信号方向・�
     expect(conflicts.some((c) => c.kind === "depot_slot_overlap")).toBe(true);
     expect(conflicts.some((c) => c.kind === "trainset_warp")).toBe(true);
     expect(conflicts.some((c) => c.kind === "fleet_balance_mismatch")).toBe(true);
+  });
+
+  it("到達経路解析が到達可・信号逆向・分岐逆向・物理未接続・直接リンクを識別し、複数番線最適経路を探索する", () => {
+    const graph: TrackGraph = {
+      nodes: [
+        { id: "A", name: "甲", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "B", name: "乙", kind: "station", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1 },
+        { id: "C", name: "丙", kind: "station", position: { x: 2000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+        { id: "D", name: "丁", kind: "station", position: { x: 500, y: 600 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 3 },
+        { id: "I", name: "孤", kind: "station", position: { x: 3000, y: 600 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 4 },
+      ],
+      edges: [
+        // A -> B (forward 信号のみで片道)
+        { id: "e-ab", fromNodeId: "A", toNodeId: "B", p0: { x: 0, y: 0 }, p1: { x: 300, y: 0 }, p2: { x: 700, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        // B <-> C (双方向)
+        { id: "e-bc", fromNodeId: "B", toNodeId: "C", p0: { x: 1000, y: 0 }, p1: { x: 1300, y: 0 }, p2: { x: 1700, y: 0 }, p3: { x: 2000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        // B -> D が A->B と鋭角折返し（dot < -0.15）になる接続
+        { id: "e-bd", fromNodeId: "B", toNodeId: "D", p0: { x: 1000, y: 0 }, p1: { x: 700, y: 120 }, p2: { x: 600, y: 400 }, p3: { x: 500, y: 600 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 60, minCurveRadiusM: 400, lengthM: 800, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "s-ab", name: "S1", edgeId: "e-ab", t: 0.5, direction: "forward", aspectConfig: { preset: "3-aspect", enabledAspects: ["R", "Y", "G"], speedLimitsKmh: { R: 0, YY: 25, Y: 45, YG: 70, G: null } } },
+      ],
+    };
+
+    const report = analyzeStationReachability(graph);
+    expect(report.matrix.A.C.status).toBe("reachable");
+    expect(report.matrix.B.A.status).toBe("blocked_by_signal");
+    expect(report.matrix.A.D.status).toBe("blocked_by_turnout");
+    expect(report.matrix.A.I.status).toBe("disconnected");
+
+    const bcLink = report.directLinks.find((l) => l.fromGroupId === "B" && l.toGroupId === "C");
+    expect(bcLink?.bidirectional).toBe(true);
+    const abLink = report.directLinks.find((l) => l.fromGroupId === "A" && l.toGroupId === "B");
+    expect(abLink?.bidirectional).toBe(false);
+    expect(report.blockedDirectLinks.some((l) => l.fromGroupId === "B" && l.toGroupId === "A")).toBe(true);
+
+    // 複数番線・複線一方通行駅で、p1 を渡しても逆方向到達可能な p2→p2 を自動解決できる
+    let dGraph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const st1 = buildStationTopology(dGraph, { id: "s1", name: "西駅", position: { x: 0, y: 0 }, trackCount: 2, arrangement: "island" });
+    dGraph = st1.graph;
+    const st2 = buildStationTopology(dGraph, { id: "s2", name: "東駅", position: { x: 2000, y: 0 }, trackCount: 2, arrangement: "island" });
+    dGraph = st2.graph;
+    dGraph = {
+      ...dGraph,
+      edges: [
+        ...dGraph.edges,
+        { id: "e-out", fromNodeId: st1.eastNodes[0].id, toNodeId: st2.westNodes[0].id, p0: st1.eastNodes[0].position, p1: { x: 600, y: 0 }, p2: { x: 1400, y: 0 }, p3: st2.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1520, blockCount: 2 },
+        { id: "e-in", fromNodeId: st1.eastNodes[1].id, toNodeId: st2.westNodes[1].id, p0: st1.eastNodes[1].position, p1: { x: 600, y: 88 }, p2: { x: 1400, y: 88 }, p3: st2.westNodes[1].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1520, blockCount: 2 },
+      ],
+      signals: [
+        { id: "sig-out", name: "下", edgeId: "e-out", t: 0.5, direction: "forward", aspectConfig: { preset: "3-aspect", enabledAspects: ["R", "Y", "G"], speedLimitsKmh: { R: 0, YY: 25, Y: 45, YG: 70, G: null } } },
+        { id: "sig-in", name: "上", edgeId: "e-in", t: 0.5, direction: "backward", aspectConfig: { preset: "3-aspect", enabledAspects: ["R", "Y", "G"], speedLimitsKmh: { R: 0, YY: 25, Y: 45, YG: 70, G: null } } },
+      ],
+    };
+    const matchIn = computeBestStationRoute(dGraph, st2.centerNodes[0].id, st1.centerNodes[0].id);
+    expect(matchIn).not.toBeNull();
+    expect(matchIn?.fromNodeId).toBe(st2.centerNodes[1].id);
+    expect(matchIn?.toNodeId).toBe(st1.centerNodes[1].id);
   });
 });

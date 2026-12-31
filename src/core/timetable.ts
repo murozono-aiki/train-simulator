@@ -1,6 +1,6 @@
 import { sampleDemandField } from "./demand";
 import {
-  computeRoutePathWithWaypoints,
+  computeBestStationRoute,
   detectNetworkConflicts,
   getNodeById,
   getNodeGroupId,
@@ -804,17 +804,26 @@ export function appendDutyTrip(
   const classLabel =
     isDeadhead ? "回送" : opts.trainClass === "express" ? "特急" : opts.trainClass === "rapid" ? "快速" : "普通";
 
+  const best = computeBestStationRoute(
+    graph,
+    startNode.id,
+    endNode.id,
+    opts.waypoints ?? [],
+    { pinFromNode: duty.trains.length > 0 },
+  );
+  if (!best) return null;
+
   const created = createCustomTrainSchedule(graph, {
     id: `tr-${trainsetId}-${nextOrder}-${Date.now().toString(36)}`,
     number,
     name: `${classLabel} ${dirLabel}（${trainsetId}）`,
     trainClass: opts.trainClass,
     cars: duty.cars,
-    startNodeId: startNode.id,
-    endNodeId: endNode.id,
+    startNodeId: best.fromNodeId,
+    endNodeId: best.toNodeId,
     departSec,
     originDepotNodeId: duty.homeNodeId,
-    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? endNode.id : duty.homeNodeId,
+    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? best.toNodeId : duty.homeNodeId,
     trainsetId,
     isDeadhead,
     waypoints: opts.waypoints,
@@ -903,13 +912,16 @@ export function createCustomTrainSchedule(
     dutyOrder?: number;
   },
 ): TrainSchedule | null {
-  const startNode = resolveStationEndpoint(graph, params.startNodeId);
-  const endNode = resolveStationEndpoint(graph, params.endNodeId);
-  if (!startNode || !endNode) return null;
+  const startCandidate = resolveStationEndpoint(graph, params.startNodeId);
+  const endCandidate = resolveStationEndpoint(graph, params.endNodeId);
+  if (!startCandidate || !endCandidate) return null;
 
   const wps = params.waypoints ?? [];
-  const path = computeRoutePathWithWaypoints(graph, startNode.id, endNode.id, wps);
-  if (!path || path.length === 0) return null;
+  const best = computeBestStationRoute(graph, startCandidate.id, endCandidate.id, wps);
+  if (!best || best.path.length === 0) return null;
+  const startNode = getNodeById(graph, best.fromNodeId) ?? startCandidate;
+  const endNode = getNodeById(graph, best.toNodeId) ?? endCandidate;
+  const path = best.path;
 
   const direction: "outbound" | "inbound" = startNode.km <= endNode.km ? "outbound" : "inbound";
   const isDeadhead = params.isDeadhead || params.trainClass === "deadhead";

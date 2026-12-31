@@ -15,6 +15,7 @@ import {
   updateTrainStopTimes,
 } from "../../src/core/timetable";
 import { extractDiagramLines, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
+import { tryParseTimeToSec } from "../../src/client/format";
 import { getStationDisplayGroups } from "../../src/core/topology";
 
 describe("広域連続需要マップ・物理1線自動生成・経由地ダイヤ", () => {
@@ -171,5 +172,34 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     const afterDelTs = deleteTrainset(graph, reassigned, createdTs.created.id);
     expect(afterDelTs.trains.some((t) => t.id === movedTrainId)).toBe(true);
     expect(getUnassignedTrains(graph, afterDelTs).some((t) => t.id === movedTrainId)).toBe(true);
+  });
+
+  it("複数番線駅の代表番線(p1)指定でも逆方向列車を最適番線ペアで作成でき、柔軟な時刻入力を検証する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const mainStations = getStationDisplayGroups(graph)
+      .filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"))
+      .sort((a, b) => a.km - b.km);
+    const east = mainStations[mainStations.length - 1];
+    const west = mainStations[0];
+
+    // representativeNodeId（p1 下り線）同士を渡しても上り列車が作成できる
+    const inbound = createCustomTrainSchedule(graph, {
+      number: "102M",
+      trainClass: "local",
+      cars: 4,
+      startNodeId: east.representativeNodeId,
+      endNodeId: west.representativeNodeId,
+      departSec: 8 * 3600,
+    });
+    expect(inbound).not.toBeNull();
+    expect(inbound!.stops.length).toBeGreaterThanOrEqual(2);
+
+    // 柔軟な時刻パース
+    expect(tryParseTimeToSec("7:5")).toBe(7 * 3600 + 5 * 60);
+    expect(tryParseTimeToSec("07:05:30")).toBe(7 * 3600 + 5 * 60 + 30);
+    expect(tryParseTimeToSec("０７：１５")).toBe(7 * 3600 + 15 * 60);
+    expect(tryParseTimeToSec("25:00")).toBeNull();
+    expect(tryParseTimeToSec("abc")).toBeNull();
   });
 });

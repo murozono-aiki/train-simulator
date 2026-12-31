@@ -28,9 +28,15 @@ export function formatHmsInput(sec: number): string {
   return formatClock(sec);
 }
 
-export function parseTimeToSec(val: string, fallbackSec: number): number {
-  const trimmed = val.trim();
-  const full = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(trimmed);
+/**
+ * "7:5" / "07:05" / "07:05:30" / 全角 "０７：１５" を秒へ変換する。不正時は null。
+ */
+export function tryParseTimeToSec(val: string): number | null {
+  const normalized = val
+    .trim()
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/：/g, ":");
+  const full = /^(\d{1,2}):(\d{1,2}):(\d{1,2})$/.exec(normalized);
   if (full) {
     const h = Number(full[1]);
     const m = Number(full[2]);
@@ -38,16 +44,22 @@ export function parseTimeToSec(val: string, fallbackSec: number): number {
     if (h >= 0 && h <= 23 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
       return h * 3600 + m * 60 + s;
     }
+    return null;
   }
-  const hm = /^(\d{1,2}):(\d{2})$/.exec(trimmed);
+  const hm = /^(\d{1,2}):(\d{1,2})$/.exec(normalized);
   if (hm) {
     const h = Number(hm[1]);
     const m = Number(hm[2]);
     if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
       return h * 3600 + m * 60;
     }
+    return null;
   }
-  return fallbackSec;
+  return null;
+}
+
+export function parseTimeToSec(val: string, fallbackSec: number): number {
+  return tryParseTimeToSec(val) ?? fallbackSec;
 }
 
 export function parseHmToSec(hm: string, fallbackSec: number): number {
