@@ -277,7 +277,8 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
 
-    // 1) 標準高さ（非拡大）の「時刻表・運用」でスクロールして「列車を追加」ボタンが操作できること
+    // 1) 標準高さ（非拡大・上下分割）の「時刻表・運用」でスクロールして「列車を追加」ボタンが操作できること
+    await page.locator("#btn-layout-vertical").click();
     await page.getByRole("tab", { name: "時刻表・運用" }).click();
     const initialTrainCount = await page.locator("[data-pick-train]").count();
     const addBtn = page.locator('#form-add-custom-train button[type="submit"]');
@@ -345,6 +346,59 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.locator("#ed-group option")).toHaveCount(initialGroupCount - 1);
     await page.locator("#btn-undo").click();
     await expect(page.locator("#ed-group option")).toHaveCount(initialGroupCount);
+  });
+
+  test("左右/上下/1画面切替・ワークフロー切替・主副入替・ショートカット一覧・自動FPS＆設定永続化", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+
+    // 既定は左右2分割
+    const ws = page.locator("main.workspace");
+    await expect(ws).toHaveClass(/layout-horizontal/);
+    await expect(page.locator("#btn-layout-horizontal")).toHaveClass(/active/);
+
+    // 1画面 / 上下 / 左右 切替
+    await page.locator("#btn-layout-single").click();
+    await expect(ws).toHaveClass(/layout-single/);
+    await expect(page.locator("#bottom-pane")).toBeHidden();
+
+    await page.locator("#btn-layout-vertical").click();
+    await expect(ws).toHaveClass(/layout-vertical/);
+    await expect(page.locator("#bottom-pane")).toBeVisible();
+
+    await page.locator("#btn-layout-horizontal").click();
+    await expect(ws).toHaveClass(/layout-horizontal/);
+
+    // ワークフロー「ダイヤ」: 主ペイン=スジ図 / 副ペイン=時刻表・運用
+    await page.locator("#btn-wf-timetable").click();
+    await expect(page.locator("#primary-slot #panel-diagram")).toBeVisible();
+    await expect(page.locator("#bottom-body #panel-timetable")).toBeVisible();
+
+    // ⇄ 入替: 主ペイン=時刻表・運用 / 副ペイン=スジ図
+    await page.locator("#btn-swap-panes").click();
+    await expect(page.locator("#primary-slot #panel-timetable")).toBeVisible();
+    await expect(page.locator("#bottom-body #panel-diagram")).toBeVisible();
+
+    // ショートカット一覧モーダル（ボタン＆Esc）
+    await page.locator("#btn-shortcuts").click();
+    await expect(page.locator("#shortcuts-modal")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#shortcuts-modal")).toBeHidden();
+
+    // FPS ボタン巡回（自動 -> 60fps -> 30fps）
+    const fpsBtn = page.locator("#btn-fps");
+    await expect(fpsBtn).toContainText("自動:");
+    await fpsBtn.click();
+    await expect(fpsBtn).toHaveText("60fps");
+    await fpsBtn.click();
+    await expect(fpsBtn).toHaveText("30fps");
+
+    // リロード後も layout / primaryView / secondaryView / fpsMode が復元されること
+    await page.reload();
+    await expect(page.locator("main.workspace")).toHaveClass(/layout-horizontal/);
+    await expect(page.locator("#primary-slot #panel-timetable")).toBeVisible();
+    await expect(page.locator("#bottom-body #panel-diagram")).toBeVisible();
+    await expect(page.locator("#btn-fps")).toHaveText("30fps");
   });
 
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {

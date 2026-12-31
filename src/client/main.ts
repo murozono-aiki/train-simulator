@@ -77,7 +77,7 @@ import type {
   TurnoutNumber,
 } from "../core/types";
 import { api, type AuthCredentialMeta, type AuthUser } from "./api";
-import { extractDiagramLines, renderDiagramSvg } from "./canvas/diagramSvg";
+import { extractDiagramLines, renderDiagramDynamicLayerHtml, renderDiagramSvg } from "./canvas/diagramSvg";
 import { renderReachabilitySvg } from "./canvas/reachabilitySvg";
 import {
   MapCanvasRenderer,
@@ -105,9 +105,13 @@ import {
 import "./styles/main.css";
 
 const DRAFT_STORAGE_KEY = "sujimia_local_draft_v4";
+const UI_PREFS_STORAGE_KEY = "sujimia_ui_prefs_v1";
 
 type BottomTab = "diagram" | "timetable" | "dispatch" | "track";
-type MobileTab = "map" | "diagram" | "timetable" | "dispatch" | "track";
+type WorkspaceView = "map" | "diagram" | "timetable" | "dispatch" | "track";
+type LayoutMode = "horizontal" | "vertical" | "single";
+type FpsMode = "auto" | 60 | 30;
+type MobileTab = WorkspaceView;
 
 class SujimiaApp {
   private root: HTMLElement;
@@ -145,6 +149,9 @@ class SujimiaApp {
   private showSignals = true;
 
   private bottomTab: BottomTab = "diagram";
+  private primaryView: WorkspaceView = "map";
+  private secondaryView: WorkspaceView = "diagram";
+  private layoutMode: LayoutMode = "horizontal";
   private timetableSubTab: "trains" | "classes" | "duties" | "reachability" = "trains";
   private selectedPresetClass: TrainClass = "rapid";
   private diagramLineMode = "all";
@@ -152,8 +159,9 @@ class SujimiaApp {
   private selectedTrainsetId: string | null = null;
   private mobileTab: MobileTab = "map";
   private bottomCollapsed = false;
-  private bottomPanePct = 38;
+  private bottomPanePct = 44;
   private cascadeTimeEdit = true;
+  private shortcutsModalOpen = false;
 
   // タブごとの DOM 維持・差分再描画管理
   private dirtyPanels: Record<BottomTab, boolean> = {
@@ -261,7 +269,11 @@ class SujimiaApp {
 
   private playing = false;
   private speedMultiplier = 15;
-  private fpsCap: 60 | 30 = 60;
+  private fpsMode: FpsMode = "auto";
+  private effectiveFps: 60 | 30 | 20 | 15 = 60;
+  private emaFrameWorkMs = 4;
+  private fpsOverStreak = 0;
+  private fpsUnderStreak = 0;
   private rafId: number | null = null;
   private lastFrameTs = 0;
   private lastDiagramRedrawTs = 0;
@@ -290,11 +302,14 @@ class SujimiaApp {
     this.selectDefaults();
 
     this.restoreLocalDraft();
+    this.restoreUiPrefs();
     this.invalidateAnalysisCache();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
 
     this.mountShell();
     this.initCanvas();
+    this.syncWorkspaceLayout();
+    this.syncToolControlsFromState();
     this.renderAll();
     void this.bootstrapAuth();
   }
@@ -369,25 +384,307 @@ class SujimiaApp {
     }
   }
 
-  private setBottomCollapsed(collapsed: boolean) {
-    this.bottomCollapsed = collapsed;
+  private saveUiPrefs() {
+    try {
+      const payload = {
+        layoutMode: this.layoutMode,
+        secondaryPanePct: this.bottomPanePct,
+        primaryView: this.primaryView,
+        secondaryView: this.secondaryView,
+        showDemand: this.showDemand,
+        showSignals: this.showSignals,
+        showCurvatureGuides: this.showCurvatureGuides,
+        showBlockMarkers: this.showBlockMarkers,
+        labelSettings: this.labelSettings,
+        selectFilter: this.selectFilter,
+        fpsMode: this.fpsMode,
+        speedMultiplier: this.speedMultiplier,
+      };
+      localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // localStorage 無効環境では無視
+    }
+  }
+
+  private restoreUiPrefs() {
+    try {
+      const raw = localStorage.getItem(UI_PREFS_STORAGE_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw) as Record<string, unknown>;
+      if (p.layoutMode === "horizontal" || p.layoutMode === "vertical" || p.layoutMode === "single") {
+        this.layoutMode = p.layoutMode;
+      }
+      if (typeof p.secondaryPanePct === "number" && Number.isFinite(p.secondaryPanePct)) {
+        this.bottomPanePct = Math.max(16, Math.min(84, Math.round(p.secondaryPanePct)));
+      }
+      const validViews: WorkspaceView[] = ["map", "diagram", "timetable", "dispatch", "track"];
+      if (typeof p.primaryView === "string" && validViews.includes(p.primaryView as WorkspaceView)) {
+        this.primaryView = p.primaryView as WorkspaceView;
+      }
+      if (typeof p.secondaryView === "string" && validViews.includes(p.secondaryView as WorkspaceView)) {
+        this.secondaryView = p.secondaryView as WorkspaceView;
+      }
+      if (this.primaryView === this.secondaryView) {
+        this.secondaryView = this.primaryView === "map" ? "diagram" : "map";
+      }
+      if (this.secondaryView !== "map") {
+        this.bottomTab = this.secondaryView;
+      }
+      if (typeof p.showDemand === "boolean") this.showDemand = p.showDemand;
+      if (typeof p.showSignals === "boolean") this.showSignals = p.showSignals;
+      if (typeof p.showCurvatureGuides === "boolean") this.showCurvatureGuides = p.showCurvatureGuides;
+      if (typeof p.showBlockMarkers === "boolean") this.showBlockMarkers = p.showBlockMarkers;
+      if (p.labelSettings && typeof p.labelSettings === "object") {
+        const ls = p.labelSettings as Record<string, unknown>;
+        const validMode = (v: unknown): "always" | "selected" | undefined =>
+          v === "always" || v === "selected" ? v : undefined;
+        this.labelSettings = {
+          station: validMode(ls.station) ?? this.labelSettings.station,
+          train: validMode(ls.train) ?? this.labelSettings.train,
+          signal: validMode(ls.signal) ?? this.labelSettings.signal,
+          track: validMode(ls.track) ?? this.labelSettings.track,
+        };
+      }
+      if (
+        p.selectFilter === "all" ||
+        p.selectFilter === "non-track" ||
+        p.selectFilter === "track" ||
+        p.selectFilter === "station" ||
+        p.selectFilter === "signal" ||
+        p.selectFilter === "train"
+      ) {
+        this.selectFilter = p.selectFilter;
+      }
+      if (p.fpsMode === "auto" || p.fpsMode === 60 || p.fpsMode === 30) {
+        this.fpsMode = p.fpsMode;
+        this.effectiveFps = p.fpsMode === "auto" ? 60 : p.fpsMode;
+      }
+      if (
+        typeof p.speedMultiplier === "number" &&
+        [1, 5, 15, 30, 60, 120].includes(p.speedMultiplier)
+      ) {
+        this.speedMultiplier = p.speedMultiplier;
+      }
+    } catch {
+      // 不正値時は既定値を使用
+    }
+  }
+
+  private getViewEl(view: WorkspaceView): HTMLElement | null {
+    return view === "map"
+      ? (this.root.querySelector("#view-map") as HTMLElement | null)
+      : (this.root.querySelector(`#panel-${view}`) as HTMLElement | null);
+  }
+
+  private isViewVisible(view: WorkspaceView): boolean {
+    if (window.innerWidth < 960) {
+      return this.mobileTab === view;
+    }
+    if (this.primaryView === view) return true;
+    if (this.layoutMode === "single" || this.bottomCollapsed) return false;
+    return this.secondaryView === view;
+  }
+
+  private fpsButtonLabel(): string {
+    return this.fpsMode === "auto" ? `自動:${this.effectiveFps}` : `${this.fpsMode}fps`;
+  }
+
+  private syncToolControlsFromState() {
+    const d = this.root.querySelector("#chk-demand") as HTMLInputElement | null;
+    if (d) d.checked = this.showDemand;
+    const s = this.root.querySelector("#chk-signals") as HTMLInputElement | null;
+    if (s) s.checked = this.showSignals;
+    const g = this.root.querySelector("#chk-guides") as HTMLInputElement | null;
+    if (g) g.checked = this.showCurvatureGuides;
+    const b = this.root.querySelector("#chk-blocks") as HTMLInputElement | null;
+    if (b) b.checked = this.showBlockMarkers;
+    const sf = this.root.querySelector("#sel-select-filter") as HTMLSelectElement | null;
+    if (sf) sf.value = this.selectFilter;
+    const labelPrefixes: Record<keyof MapLabelSettings, { short: string; full: string }> = {
+      station: { short: "駅名", full: "駅名・地名" },
+      train: { short: "列車", full: "列車情報" },
+      signal: { short: "信号", full: "信号現示文字" },
+      track: { short: "線路", full: "線路・曲線情報" },
+    };
+    this.root.querySelectorAll<HTMLButtonElement>("[data-label-key]").forEach((btn) => {
+      const key = btn.dataset.labelKey as keyof MapLabelSettings;
+      const meta = labelPrefixes[key];
+      const isAlways = this.labelSettings[key] === "always";
+      btn.textContent = `${meta.short}:${isAlways ? "表示" : "選択時"}`;
+      btn.classList.toggle("active", isAlways);
+      btn.setAttribute("aria-pressed", String(isAlways));
+      btn.title = `${meta.full}の表示切替（クリックで「${isAlways ? "選択時のみ" : "表示"}」へ）`;
+    });
+  }
+
+  private applyPaneBasis() {
     const bp = this.root.querySelector("#bottom-pane") as HTMLElement | null;
     const mp = this.root.querySelector("#map-pane") as HTMLElement | null;
+    const expandBtn = this.root.querySelector("#btn-expand-bottom") as HTMLButtonElement | null;
     const toggleBtn = this.root.querySelector("#btn-toggle-bottom") as HTMLButtonElement | null;
-    bp?.classList.toggle("collapsed", collapsed);
     if (bp && mp) {
-      if (collapsed) {
+      if (this.layoutMode === "single" || this.bottomCollapsed) {
         bp.style.flexBasis = "";
-        mp.style.flexBasis = "100%";
+        mp.style.flexBasis = this.layoutMode === "single" ? "100%" : "100%";
       } else {
         bp.style.flexBasis = `${this.bottomPanePct}%`;
         mp.style.flexBasis = `${100 - this.bottomPanePct}%`;
       }
     }
-    if (toggleBtn) {
-      toggleBtn.textContent = collapsed ? "展開" : "折りたたむ";
+    if (expandBtn) {
+      const threshold = this.layoutMode === "horizontal" ? 56 : 60;
+      expandBtn.textContent = this.bottomPanePct >= threshold ? "標準" : "拡大";
     }
-    this.renderCanvas();
+    if (toggleBtn) {
+      toggleBtn.textContent = this.bottomCollapsed ? "展開" : "折りたたむ";
+    }
+  }
+
+  private syncWorkspaceLayout() {
+    const ws = this.root.querySelector(".workspace") as HTMLElement | null;
+    const resizer = this.root.querySelector("#pane-resizer") as HTMLElement | null;
+    const primarySlot = this.root.querySelector("#primary-slot") as HTMLElement | null;
+    const secondarySlot = this.root.querySelector("#bottom-body") as HTMLElement | null;
+    const parking = this.root.querySelector("#view-parking") as HTMLElement | null;
+    if (ws) {
+      ws.classList.toggle("layout-horizontal", this.layoutMode === "horizontal");
+      ws.classList.toggle("layout-vertical", this.layoutMode === "vertical");
+      ws.classList.toggle("layout-single", this.layoutMode === "single");
+    }
+    if (resizer) {
+      resizer.setAttribute("aria-orientation", this.layoutMode === "horizontal" ? "vertical" : "horizontal");
+    }
+
+    const allViews: WorkspaceView[] = ["map", "diagram", "timetable", "dispatch", "track"];
+    if (primarySlot && secondarySlot && parking) {
+      for (const v of allViews) {
+        const el = this.getViewEl(v);
+        if (!el) continue;
+        el.classList.remove("hidden");
+        if (v === this.primaryView) {
+          primarySlot.appendChild(el);
+        } else if (v === this.secondaryView) {
+          secondarySlot.appendChild(el);
+        } else {
+          parking.appendChild(el);
+        }
+      }
+    }
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-primary-view]").forEach((btn) => {
+      const isAct = btn.dataset.primaryView === this.primaryView;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", String(isAct));
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-bottom-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.bottomTab === this.secondaryView);
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-layout-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.layoutMode === this.layoutMode);
+    });
+
+    if (this.secondaryView !== "map") {
+      this.bottomTab = this.secondaryView;
+    }
+    this.applyPaneBasis();
+  }
+
+  private setPrimaryView(view: WorkspaceView) {
+    if (view === this.primaryView) return;
+    if (view === this.secondaryView) {
+      this.secondaryView = this.primaryView;
+    }
+    this.primaryView = view;
+    if (this.secondaryView !== "map") this.bottomTab = this.secondaryView;
+    this.syncWorkspaceLayout();
+    this.invalidateAnalysisCache();
+    this.saveUiPrefs();
+    this.renderVisibleViews();
+  }
+
+  private setSecondaryView(view: WorkspaceView) {
+    if (view === this.primaryView) {
+      this.primaryView = this.secondaryView;
+    }
+    this.secondaryView = view;
+    if (view !== "map") this.bottomTab = view;
+    this.setBottomCollapsed(false);
+    this.syncWorkspaceLayout();
+    this.invalidateAnalysisCache();
+    this.saveUiPrefs();
+    this.renderVisibleViews();
+  }
+
+  private swapPanes() {
+    const tmp = this.primaryView;
+    this.primaryView = this.secondaryView;
+    this.secondaryView = tmp;
+    if (this.secondaryView !== "map") this.bottomTab = this.secondaryView;
+    this.syncWorkspaceLayout();
+    this.saveUiPrefs();
+    this.renderVisibleViews();
+  }
+
+  private setLayoutMode(mode: LayoutMode) {
+    this.layoutMode = mode;
+    if (mode !== "single") this.bottomCollapsed = false;
+    const bp = this.root.querySelector("#bottom-pane") as HTMLElement | null;
+    bp?.classList.toggle("collapsed", this.bottomCollapsed);
+    this.syncWorkspaceLayout();
+    this.saveUiPrefs();
+    this.renderVisibleViews();
+  }
+
+  private applyWorkflowPreset(preset: "track" | "timetable" | "dispatch") {
+    if (preset === "track") {
+      this.primaryView = "map";
+      this.secondaryView = "track";
+    } else if (preset === "timetable") {
+      this.primaryView = "diagram";
+      this.secondaryView = "timetable";
+    } else {
+      this.primaryView = "map";
+      this.secondaryView = "dispatch";
+    }
+    this.bottomTab = this.secondaryView as BottomTab;
+    if (this.layoutMode === "single") this.layoutMode = "horizontal";
+    this.setBottomCollapsed(false);
+    this.syncWorkspaceLayout();
+    this.invalidateAnalysisCache();
+    this.saveUiPrefs();
+    this.renderVisibleViews();
+  }
+
+  private renderVisibleViews(force = false) {
+    if (this.isViewVisible("map")) {
+      this.renderCanvas();
+    }
+    for (const v of ["diagram", "timetable", "dispatch", "track"] as BottomTab[]) {
+      if (!this.isViewVisible(v)) continue;
+      if (!force && !this.dirtyPanels[v]) continue;
+      if (v === "diagram") this.renderDiagramPane();
+      else if (v === "timetable") this.renderTimetablePane();
+      else if (v === "dispatch") this.renderDispatchPane();
+      else this.renderTrackEditorPane();
+      this.dirtyPanels[v] = false;
+    }
+  }
+
+  private toggleShortcutsModal(open?: boolean) {
+    this.shortcutsModalOpen = open ?? !this.shortcutsModalOpen;
+    const modal = this.root.querySelector("#shortcuts-modal") as HTMLElement | null;
+    if (!modal) return;
+    modal.classList.toggle("hidden", !this.shortcutsModalOpen);
+  }
+
+  private setBottomCollapsed(collapsed: boolean) {
+    this.bottomCollapsed = collapsed;
+    const bp = this.root.querySelector("#bottom-pane") as HTMLElement | null;
+    bp?.classList.toggle("collapsed", collapsed);
+    this.applyPaneBasis();
+    if (this.isViewVisible("map")) {
+      this.renderCanvas();
+    }
   }
 
   private getPanelEl(tab: BottomTab): HTMLElement {
@@ -499,8 +796,7 @@ class SujimiaApp {
       this.mobileTab = "timetable";
       this.syncMobilePaneVisibility();
     } else {
-      this.setBottomCollapsed(false);
-      this.syncBottomTabs();
+      this.setSecondaryView("timetable");
     }
     this.invalidateAnalysisCache();
     this.markPanelsDirty(["timetable"]);
@@ -623,13 +919,15 @@ class SujimiaApp {
 
     const tick = (now: number) => {
       if (!this.playing) return;
-      const minIntervalMs = 1000 / this.fpsCap;
+      const targetFps = this.fpsMode === "auto" ? this.effectiveFps : this.fpsMode;
+      const minIntervalMs = 1000 / targetFps;
       const elapsedMs = now - this.lastFrameTs;
       if (elapsedMs < minIntervalMs) {
         this.rafId = requestAnimationFrame(tick);
         return;
       }
       this.lastFrameTs = now;
+      const workStart = performance.now();
       const prevPhase2 = this.simState?.phase2Complete ?? false;
       const prevActiveInc = this.simState?.kpi.activeIncidentCount ?? 0;
       const dtSim = Math.min(elapsedMs / 1000, 0.2) * this.speedMultiplier;
@@ -637,20 +935,21 @@ class SujimiaApp {
         this.simState = stepSimulation(this.simState, this.trackGraph, dtSim);
       }
       this.updateTopbarLiveValues();
-      this.renderCanvas();
-      if (!this.bottomCollapsed) {
-        if (this.bottomTab === "diagram" || this.mobileTab === "diagram") {
-          // 毎フレームは現在時刻カーソル線のみ直接移動し、SVG 全体の再構築は 500ms 間隔にスロットル
-          this.updateDiagramCursorLine();
-          if (now - this.lastDiagramRedrawTs >= 500) {
-            this.lastDiagramRedrawTs = now;
-            this.refreshDiagramSvgOnly();
-          }
-        } else if (this.bottomTab === "dispatch" || this.mobileTab === "dispatch") {
-          if (now - this.lastDispatchRedrawTs >= 350) {
-            this.lastDispatchRedrawTs = now;
-            this.renderDispatchPane();
-          }
+      if (this.isViewVisible("map")) {
+        this.renderCanvas();
+      }
+      if (this.isViewVisible("diagram")) {
+        // 毎フレームは現在時刻カーソル線のみ直接移動し、動的レイヤ（実績スジ）のみ 500ms 間隔にスロットル
+        this.updateDiagramCursorLine();
+        if (now - this.lastDiagramRedrawTs >= 500) {
+          this.lastDiagramRedrawTs = now;
+          this.refreshDiagramDynamicOnly();
+        }
+      }
+      if (this.isViewVisible("dispatch")) {
+        if (now - this.lastDispatchRedrawTs >= 350) {
+          this.lastDispatchRedrawTs = now;
+          this.renderDispatchPane();
         }
       }
       if (
@@ -660,6 +959,45 @@ class SujimiaApp {
         this.renderTopbar();
         this.renderBanners();
       }
+
+      // 自動適応 FPS（EMA ヒステリシス制御）
+      if (this.fpsMode === "auto") {
+        const workMs = performance.now() - workStart;
+        this.emaFrameWorkMs = this.emaFrameWorkMs * 0.85 + workMs * 0.15;
+        let nextFps = this.effectiveFps;
+        if (
+          (this.effectiveFps === 60 && this.emaFrameWorkMs > 12) ||
+          (this.effectiveFps === 30 && this.emaFrameWorkMs > 22) ||
+          (this.effectiveFps === 20 && this.emaFrameWorkMs > 34)
+        ) {
+          this.fpsOverStreak++;
+          this.fpsUnderStreak = 0;
+          if (this.fpsOverStreak >= 8) {
+            nextFps = this.effectiveFps === 60 ? 30 : this.effectiveFps === 30 ? 20 : 15;
+            this.fpsOverStreak = 0;
+          }
+        } else if (
+          (this.effectiveFps === 30 && this.emaFrameWorkMs < 5) ||
+          (this.effectiveFps === 20 && this.emaFrameWorkMs < 11) ||
+          (this.effectiveFps === 15 && this.emaFrameWorkMs < 18)
+        ) {
+          this.fpsUnderStreak++;
+          this.fpsOverStreak = 0;
+          if (this.fpsUnderStreak >= 25) {
+            nextFps = this.effectiveFps === 15 ? 20 : this.effectiveFps === 20 ? 30 : 60;
+            this.fpsUnderStreak = 0;
+          }
+        } else {
+          this.fpsOverStreak = 0;
+          this.fpsUnderStreak = 0;
+        }
+        if (nextFps !== this.effectiveFps) {
+          this.effectiveFps = nextFps;
+          const fpsBtn = this.root.querySelector("#btn-fps");
+          if (fpsBtn) fpsBtn.textContent = this.fpsButtonLabel();
+        }
+      }
+
       this.rafId = requestAnimationFrame(tick);
     };
 
@@ -739,9 +1077,23 @@ class SujimiaApp {
           <button type="button" data-mobile-tab="track">配線</button>
         </nav>
 
-        <main class="workspace">
-          <section id="map-pane" class="pane map-pane mobile-visible" aria-label="路線・需要マップ">
-            <div class="tool-strip" role="toolbar" aria-label="路線敷設・信号ツール">
+        <main class="workspace layout-horizontal">
+          <section id="map-pane" class="pane map-pane mobile-visible" aria-label="主作業ペイン">
+            <div class="pane-header primary-pane-header">
+              <div class="bottom-tabs" role="group" aria-label="主ペイン表示">
+                <button type="button" data-primary-view="map" class="active" aria-pressed="true">路線マップ</button>
+                <button type="button" data-primary-view="diagram" aria-pressed="false">スジ図</button>
+                <button type="button" data-primary-view="timetable" aria-pressed="false">時刻表・運用</button>
+                <button type="button" data-primary-view="dispatch" aria-pressed="false">運行整理</button>
+                <button type="button" data-primary-view="track" aria-pressed="false">配線・設備</button>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-swap-panes" title="主ペインと副ペインを入れ替え">⇄ 入替</button>
+              </div>
+            </div>
+            <div id="primary-slot" class="primary-slot">
+              <div id="view-map" class="view-panel">
+                <div class="tool-strip" role="toolbar" aria-label="路線敷設・信号ツール">
               <div class="tool-group">
                 <button type="button" data-tool="select" class="active">選択・編集</button>
                 <button type="button" data-tool="build-track">線路敷設</button>
@@ -827,13 +1179,16 @@ class SujimiaApp {
               <canvas id="track-canvas" tabindex="0" aria-label="路線マップキャンバス。右ドラッグ/中ドラッグ/Shift+ドラッグ/WASD・矢印キーで移動、+/-で拡大縮小、0で全体表示、Escで敷設中断"></canvas>
               <div id="canvas-hint" class="canvas-hint">選択モード: 駅・車庫・信号クリック編集 / 右ドラッグ・中ドラッグ・Shift+ドラッグ・矢印/WASDキーで移動（42.0km × 26.25km）</div>
             </div>
+              </div>
+            </div>
           </section>
 
-          <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="horizontal" aria-label="マップと下部パネルの高さ調整" tabindex="0"></div>
+          <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="主ペインと副ペインのサイズ調整" tabindex="0"></div>
 
           <section id="bottom-pane" class="pane bottom-pane" aria-label="ダイヤ・時刻表・運行整理台帳">
             <div class="pane-header">
-              <div class="bottom-tabs" role="tablist">
+              <div class="bottom-tabs" role="tablist" aria-label="副ペイン表示">
+                <button type="button" role="tab" data-bottom-tab="map">路線マップ</button>
                 <button type="button" role="tab" data-bottom-tab="diagram" class="active">スジ図</button>
                 <button type="button" role="tab" data-bottom-tab="timetable">時刻表・運用</button>
                 <button type="button" role="tab" data-bottom-tab="dispatch">運行整理</button>
@@ -860,7 +1215,30 @@ class SujimiaApp {
               <div id="panel-track" class="tab-panel hidden"></div>
             </div>
           </section>
+          <div id="view-parking" class="hidden" aria-hidden="true"></div>
         </main>
+
+        <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+          <div class="modal-dialog">
+            <div class="modal-header">
+              <h2 id="shortcuts-modal-title">キーボードショートカット一覧</h2>
+              <button type="button" id="btn-close-shortcuts" aria-label="閉じる">閉じる</button>
+            </div>
+            <div class="modal-body">
+              <table class="shortcut-list">
+                <tbody>
+                  <tr><th><kbd>Space</kbd></th><td>運行再生 / 一時停止</td></tr>
+                  <tr><th><kbd>Ctrl</kbd> + <kbd>Z</kbd></th><td>元に戻す</td></tr>
+                  <tr><th><kbd>Ctrl</kbd> + <kbd>Y</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></th><td>やり直し</td></tr>
+                  <tr><th><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / 矢印キー</th><td>路線マップを移動</td></tr>
+                  <tr><th><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd></th><td>路線マップ拡大 / 縮小 / 全体表示</td></tr>
+                  <tr><th><kbd>Esc</kbd></th><td>敷設中断・選択モード復帰・モーダルを閉じる</td></tr>
+                  <tr><th><kbd>?</kbd></th><td>このショートカット一覧を開閉</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
 
         <input id="tnet-file-input" type="file" accept=".tnet,.json,application/json,application/octet-stream" class="sr-only" />
         <footer class="footer-note">
@@ -943,27 +1321,32 @@ class SujimiaApp {
     this.root.querySelector("#chk-demand")?.addEventListener("change", (e) => {
       this.showDemand = (e.target as HTMLInputElement).checked;
       this.canvasRenderer?.updateOptions({ showDemand: this.showDemand });
+      this.saveUiPrefs();
       this.renderCanvas();
     });
     this.root.querySelector("#chk-signals")?.addEventListener("change", (e) => {
       this.showSignals = (e.target as HTMLInputElement).checked;
       this.canvasRenderer?.updateOptions({ showSignals: this.showSignals });
+      this.saveUiPrefs();
       this.renderCanvas();
     });
     this.root.querySelector("#chk-guides")?.addEventListener("change", (e) => {
       this.showCurvatureGuides = (e.target as HTMLInputElement).checked;
       this.canvasRenderer?.updateOptions({ showCurvatureGuides: this.showCurvatureGuides });
+      this.saveUiPrefs();
       this.renderCanvas();
     });
     this.root.querySelector("#chk-blocks")?.addEventListener("change", (e) => {
       this.showBlockMarkers = (e.target as HTMLInputElement).checked;
       this.canvasRenderer?.updateOptions({ showBlockMarkers: this.showBlockMarkers });
+      this.saveUiPrefs();
       this.renderCanvas();
     });
     this.root.querySelector("#sel-select-filter")?.addEventListener("change", (e) => {
       this.selectFilter = (e.target as HTMLSelectElement).value as SelectTargetFilter;
       this.tool = "select";
       this.canvasRenderer?.updateOptions({ selectFilter: this.selectFilter, tool: "select" });
+      this.saveUiPrefs();
       this.syncToolStrip();
     });
     const labelPrefixes: Record<keyof MapLabelSettings, { short: string; full: string }> = {
@@ -984,6 +1367,7 @@ class SujimiaApp {
         btn.setAttribute("aria-pressed", String(isAlways));
         btn.title = `${meta.full}の表示切替（クリックで「${isAlways ? "選択時のみ" : "表示"}」へ）`;
         this.canvasRenderer?.updateOptions({ labelSettings: { ...this.labelSettings } });
+        this.saveUiPrefs();
         this.renderCanvas();
       });
     });
@@ -991,23 +1375,37 @@ class SujimiaApp {
     this.root.querySelector("#btn-zoom-out")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(0.82));
     this.root.querySelector("#btn-zoom-reset")?.addEventListener("click", () => this.canvasRenderer?.resetView());
 
-    // 下部ペインの水平ドラッグリサイザー（マップ側へ広げられる）
-    const applyBottomPct = (pct: number) => {
-      this.bottomPanePct = Math.max(16, Math.min(84, Math.round(pct)));
-      const bp = this.root.querySelector("#bottom-pane") as HTMLElement | null;
-      const mp = this.root.querySelector("#map-pane") as HTMLElement | null;
-      if (bp && mp && !this.bottomCollapsed) {
-        bp.style.flexBasis = `${this.bottomPanePct}%`;
-        mp.style.flexBasis = `${100 - this.bottomPanePct}%`;
-      }
-      const expandBtn = this.root.querySelector("#btn-expand-bottom") as HTMLButtonElement | null;
-      if (expandBtn) expandBtn.textContent = this.bottomPanePct >= 60 ? "標準" : "拡大";
-      this.renderCanvas();
+    // 主ペインのビュー切替・主副入替
+    this.root.querySelectorAll<HTMLButtonElement>("[data-primary-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.setPrimaryView(btn.dataset.primaryView as WorkspaceView);
+      });
+    });
+    this.root.querySelector("#btn-swap-panes")?.addEventListener("click", () => {
+      this.swapPanes();
+    });
+
+    // ショートカット一覧モーダル
+    this.root.querySelector("#btn-close-shortcuts")?.addEventListener("click", () => {
+      this.toggleShortcutsModal(false);
+    });
+    this.root.querySelector("#shortcuts-modal")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.toggleShortcutsModal(false);
+    });
+
+    // ペインリサイザー（左右/上下 自動切替）
+    const applySecondaryPct = (pct: number) => {
+      const minP = this.layoutMode === "horizontal" ? 20 : 16;
+      const maxP = this.layoutMode === "horizontal" ? 80 : 84;
+      this.bottomPanePct = Math.max(minP, Math.min(maxP, Math.round(pct)));
+      this.applyPaneBasis();
+      if (this.isViewVisible("map")) this.renderCanvas();
     };
     const resizer = this.root.querySelector("#pane-resizer") as HTMLElement | null;
     if (resizer) {
       let resizing = false;
       resizer.addEventListener("pointerdown", (e) => {
+        if (this.layoutMode === "single") return;
         resizing = true;
         resizer.setPointerCapture(e.pointerId);
         e.preventDefault();
@@ -1017,14 +1415,20 @@ class SujimiaApp {
         const ws = this.root.querySelector(".workspace") as HTMLElement | null;
         if (!ws) return;
         const rect = ws.getBoundingClientRect();
-        if (rect.height <= 0) return;
-        const bottomPx = rect.bottom - e.clientY;
         this.bottomCollapsed = false;
         this.root.querySelector("#bottom-pane")?.classList.remove("collapsed");
-        applyBottomPct((bottomPx / rect.height) * 100);
+        if (this.layoutMode === "horizontal") {
+          if (rect.width <= 0) return;
+          applySecondaryPct(((rect.right - e.clientX) / rect.width) * 100);
+        } else {
+          if (rect.height <= 0) return;
+          applySecondaryPct(((rect.bottom - e.clientY) / rect.height) * 100);
+        }
       });
       const stopResize = () => {
+        if (!resizing) return;
         resizing = false;
+        this.saveUiPrefs();
       };
       resizer.addEventListener("pointerup", stopResize);
       resizer.addEventListener("pointercancel", stopResize);
@@ -1032,18 +1436,18 @@ class SujimiaApp {
 
     this.root.querySelector("#btn-expand-bottom")?.addEventListener("click", () => {
       this.setBottomCollapsed(false);
-      applyBottomPct(this.bottomPanePct >= 60 ? 38 : 74);
+      if (this.layoutMode === "horizontal") {
+        applySecondaryPct(this.bottomPanePct >= 56 ? 44 : 66);
+      } else {
+        applySecondaryPct(this.bottomPanePct >= 60 ? 38 : 74);
+      }
+      this.saveUiPrefs();
     });
 
-    // 下部タブ（DOM を破棄せず表示切替のみ行い、入力状態を完全保持）
+    // 副ペインタブ（DOM を破棄せず配置移動のみ行い、入力状態を完全保持）
     this.root.querySelectorAll<HTMLButtonElement>("[data-bottom-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.bottomTab = btn.dataset.bottomTab as BottomTab;
-        this.setBottomCollapsed(false);
-        this.syncBottomTabs();
-        this.invalidateAnalysisCache();
-        this.renderBottomPane();
-        this.renderCanvas();
+        this.setSecondaryView(btn.dataset.bottomTab as WorkspaceView);
       });
     });
 
@@ -1069,9 +1473,8 @@ class SujimiaApp {
       this.simState = triggerRandomIncident(this.simState, this.trackGraph, forced);
       const last = this.simState.incidents[this.simState.incidents.length - 1];
       this.bottomTab = "dispatch";
+      this.setSecondaryView("dispatch");
       this.markPanelsDirty(["dispatch"]);
-      this.setBottomCollapsed(false);
-      this.syncBottomTabs();
       if (window.innerWidth < 960) {
         this.mobileTab = "dispatch";
         this.syncMobilePaneVisibility();
@@ -1119,14 +1522,21 @@ class SujimiaApp {
       if (e.key === " ") {
         e.preventDefault();
         this.togglePlay();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        this.toggleShortcutsModal();
       } else if (e.key === "Escape") {
+        if (this.shortcutsModalOpen) {
+          this.toggleShortcutsModal(false);
+          return;
+        }
         const wasPickWp = this.tool === "pick-waypoint";
         this.tool = "select";
         this.syncToolStrip();
         this.canvasRenderer?.cancelBuildChain();
         if (wasPickWp) {
           this.markPanelsDirty(["timetable"]);
-          if (this.bottomTab === "timetable") this.renderTimetablePane();
+          if (this.isViewVisible("timetable")) this.renderTimetablePane();
         }
       } else if (e.key === "w" || e.key === "W") {
         this.canvasRenderer?.panBy(0, 70);
@@ -1177,7 +1587,7 @@ class SujimiaApp {
 
   private syncBottomTabs() {
     this.root.querySelectorAll<HTMLButtonElement>("[data-bottom-tab]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.bottomTab === this.bottomTab);
+      b.classList.toggle("active", b.dataset.bottomTab === this.secondaryView);
     });
   }
 
@@ -1189,14 +1599,19 @@ class SujimiaApp {
     const bottomPane = this.root.querySelector("#bottom-pane")!;
     mapPane.classList.toggle("mobile-visible", this.mobileTab === "map");
     bottomPane.classList.toggle("mobile-visible", this.mobileTab !== "map");
-    if (this.mobileTab !== "map") {
+    if (this.mobileTab === "map") {
+      if (this.primaryView !== "map") {
+        this.primaryView = "map";
+        this.syncWorkspaceLayout();
+      }
+      this.renderCanvas();
+    } else {
+      this.secondaryView = this.mobileTab;
       this.bottomTab = this.mobileTab;
       this.setBottomCollapsed(false);
-      this.syncBottomTabs();
+      this.syncWorkspaceLayout();
       this.invalidateAnalysisCache();
       this.renderBottomPane();
-    } else {
-      this.renderCanvas();
     }
   }
 
@@ -1741,6 +2156,17 @@ class SujimiaApp {
       </div>
 
       <div class="topbar-right">
+        <span class="layout-switch-group" role="group" aria-label="画面分割">
+          <button type="button" id="btn-layout-horizontal" data-layout-mode="horizontal" class="${this.layoutMode === "horizontal" ? "active" : ""}" title="左右2分割表示">左右</button>
+          <button type="button" id="btn-layout-vertical" data-layout-mode="vertical" class="${this.layoutMode === "vertical" ? "active" : ""}" title="上下2分割表示">上下</button>
+          <button type="button" id="btn-layout-single" data-layout-mode="single" class="${this.layoutMode === "single" ? "active" : ""}" title="主ペインのみ1画面表示">1画面</button>
+        </span>
+        <span class="layout-switch-group" role="group" aria-label="ワークフロー切替">
+          <button type="button" id="btn-wf-track" title="路線マップ＋配線・設備">配線</button>
+          <button type="button" id="btn-wf-timetable" title="スジ図＋時刻表・運用">ダイヤ</button>
+          <button type="button" id="btn-wf-dispatch" title="路線マップ＋運行整理">指令</button>
+        </span>
+        <span class="sep"></span>
         <button type="button" id="btn-undo" ${this.undoStack.length === 0 ? "disabled" : ""} title="直前の変更を元に戻す（Ctrl+Z）">元に戻す</button>
         <button type="button" id="btn-redo" ${this.redoStack.length === 0 ? "disabled" : ""} title="元に戻した変更をやり直す（Ctrl+Y）">やり直し</button>
         <span class="sep"></span>
@@ -1750,7 +2176,8 @@ class SujimiaApp {
           ${[1, 5, 15, 30, 60, 120].map((v) => `<option value="${v}" ${this.speedMultiplier === v ? "selected" : ""}>${v}x</option>`).join("")}
         </select>
         <button type="button" id="btn-reset-sim">初期化</button>
-        <button type="button" id="btn-fps">${this.fpsCap}fps</button>
+        <button type="button" id="btn-fps" title="描画FPS切替（自動 → 60fps → 30fps）">${this.fpsButtonLabel()}</button>
+        <button type="button" id="btn-shortcuts" title="キーボードショートカット一覧（?）">?</button>
         <span class="sep"></span>
         <button type="button" id="btn-export-tnet">.tnet出力</button>
         <button type="button" id="btn-import-tnet">.tnet読込</button>
@@ -1758,6 +2185,16 @@ class SujimiaApp {
         <button type="button" id="btn-auth">${this.currentUser ? escapeHtml(this.currentUser.displayName) : "ログイン"}</button>
       </div>
     `;
+
+    el.querySelectorAll<HTMLButtonElement>("[data-layout-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.setLayoutMode(btn.dataset.layoutMode as LayoutMode);
+      });
+    });
+    el.querySelector("#btn-wf-track")?.addEventListener("click", () => this.applyWorkflowPreset("track"));
+    el.querySelector("#btn-wf-timetable")?.addEventListener("click", () => this.applyWorkflowPreset("timetable"));
+    el.querySelector("#btn-wf-dispatch")?.addEventListener("click", () => this.applyWorkflowPreset("dispatch"));
+    el.querySelector("#btn-shortcuts")?.addEventListener("click", () => this.toggleShortcutsModal());
 
     el.querySelector("#btn-undo")?.addEventListener("click", () => this.undo());
     el.querySelector("#btn-redo")?.addEventListener("click", () => this.redo());
@@ -1778,13 +2215,26 @@ class SujimiaApp {
     el.querySelector("#btn-play")?.addEventListener("click", () => this.togglePlay());
     el.querySelector("#sel-speed")?.addEventListener("change", (e) => {
       this.speedMultiplier = Number((e.target as HTMLSelectElement).value);
+      this.saveUiPrefs();
     });
     el.querySelector("#btn-reset-sim")?.addEventListener("click", () => {
       this.resetSimulation();
       this.setBanner("シミュレーションを始発時刻に戻しました。", "info");
     });
     el.querySelector("#btn-fps")?.addEventListener("click", () => {
-      this.fpsCap = this.fpsCap === 60 ? 30 : 60;
+      if (this.fpsMode === "auto") {
+        this.fpsMode = 60;
+        this.effectiveFps = 60;
+      } else if (this.fpsMode === 60) {
+        this.fpsMode = 30;
+        this.effectiveFps = 30;
+      } else {
+        this.fpsMode = "auto";
+        this.effectiveFps = 60;
+        this.fpsOverStreak = 0;
+        this.fpsUnderStreak = 0;
+      }
+      this.saveUiPrefs();
       this.renderTopbar();
     });
     el.querySelector("#btn-export-tnet")?.addEventListener("click", async () => {
@@ -1903,24 +2353,8 @@ class SujimiaApp {
   }
 
   private renderBottomPane(force = false) {
-    const tabs: BottomTab[] = ["diagram", "timetable", "dispatch", "track"];
-    for (const t of tabs) {
-      const p = this.getPanelEl(t);
-      if (p) p.classList.toggle("hidden", t !== this.bottomTab);
-    }
-    if (!force && !this.dirtyPanels[this.bottomTab]) {
-      return;
-    }
-    if (this.bottomTab === "diagram") {
-      this.renderDiagramPane();
-    } else if (this.bottomTab === "timetable") {
-      this.renderTimetablePane();
-    } else if (this.bottomTab === "dispatch") {
-      this.renderDispatchPane();
-    } else {
-      this.renderTrackEditorPane();
-    }
-    this.dirtyPanels[this.bottomTab] = false;
+    this.syncWorkspaceLayout();
+    this.renderVisibleViews(force);
   }
 
   private getDiagramViewRange(): { minT: number; maxT: number } | undefined {
@@ -2014,6 +2448,27 @@ class SujimiaApp {
 
       this.bindDiagramTrainClicks(el);
     });
+  }
+
+  private refreshDiagramDynamicOnly() {
+    const el = this.getPanelEl("diagram");
+    if (!el) return;
+    const dynLayer = el.querySelector<SVGGElement>("#diagram-dynamic-layer");
+    if (!dynLayer) {
+      this.refreshDiagramSvgOnly();
+      return;
+    }
+    const evalRes = this.getEval();
+    dynLayer.innerHTML = renderDiagramDynamicLayerHtml({
+      graph: this.trackGraph,
+      timetable: this.timetable,
+      sim: this.simState,
+      conflicts: evalRes.conflicts,
+      selectedTrainId: this.selectedTrainId,
+      lineMode: this.diagramLineMode,
+      viewRange: this.getDiagramViewRange(),
+    });
+    this.updateDiagramCursorLine();
   }
 
   private refreshDiagramSvgOnly() {

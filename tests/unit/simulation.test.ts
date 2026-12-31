@@ -937,4 +937,34 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
 
     expect(falseThroatStops).toBe(0);
   }, 20000);
+
+  it("構造共有・稼働中絞り込み最適化後も 10分一括と 1秒×600回が完全一致する", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    const init = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    // 朝ラッシュの途中から開始
+    let base = init;
+    const targetStart = 7 * 3600 + 20 * 60;
+    while (base.timeSec < targetStart) {
+      base = stepSimulation(base, graph, Math.min(600, targetStart - base.timeSec));
+    }
+
+    const bulk = stepSimulation(base, graph, 600);
+    let stepByStep = base;
+    for (let i = 0; i < 600; i++) {
+      stepByStep = stepSimulation(stepByStep, graph, 1);
+    }
+
+    expect(Math.round(bulk.timeSec)).toBe(Math.round(stepByStep.timeSec));
+    expect(bulk.kpi.onTimeRate).toBeCloseTo(stepByStep.kpi.onTimeRate, 5);
+    expect(bulk.kpi.avgDelaySec).toBeCloseTo(stepByStep.kpi.avgDelaySec, 3);
+    expect(bulk.trains.length).toBe(stepByStep.trains.length);
+    for (let i = 0; i < bulk.trains.length; i++) {
+      expect(bulk.trains[i].status).toBe(stepByStep.trains[i].status);
+      expect(bulk.trains[i].edgeId).toBe(stepByStep.trains[i].edgeId);
+      expect(bulk.trains[i].distanceOnEdgeM).toBeCloseTo(stepByStep.trains[i].distanceOnEdgeM, 3);
+    }
+  }, 20000);
 });

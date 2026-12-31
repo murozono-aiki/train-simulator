@@ -8,6 +8,35 @@
 
 ---
 
+## [1.1.0] - 2026-12-31
+
+### 変更内容
+- **Phase 0（負荷計測ベンチマーク基盤）**:
+  - `scripts/perf-bench.test.ts`・`vitest.bench.config.ts`・`package.json` の `bench` スクリプトを追加し、Scenario A（8駅・92本）と Scenario B（30駅・300本）で `stepSimulation`・スジ図描画・`.tnet` 容量を定量計測可能化。
+- **Phase 1（ワークスペース刷新）**:
+  - `src/client/main.ts` / `src/client/styles/main.css`: デスクトップ既定を**左右2分割**（`左右 / 上下 / 1画面` 切替可）へ刷新し、主ペイン（`#primary-slot`）・副ペイン（`#bottom-body`）へ 5 ビュー（路線マップ/スジ図/時刻表・運用/運行整理/配線・設備）を永続 DOM 移動で自由に割り当て可能化（`⇄ 入替`・重複時自動スワップ・`@container` 狭幅対応）。
+  - トップバーにワークフロー切替（`配線` / `ダイヤ` / `指令`）およびショートカット一覧モーダル（`?` キー／ボタン・`Esc` 閉じ）を追加。
+  - レイアウト・分割比率・表示トグル・ラベル設定・対象フィルタ・FPS モード・再生倍率を `localStorage`（`sujimia_ui_prefs_v1`）へ自動保存・復元。
+- **Phase 2（コア・描画・スジ図軽量化＋自動適応 FPS）**:
+  - `src/core/simulation.ts` / `src/core/control.ts`: `WeakMap` グラフ索引キャッシュ（`getSimGraphIndex`）、構造共有＋稼働中＆対象時間内・支障対象列車への絞り込み、`fleetTopologyChanged` ダーティ管理による留置編成・車庫状態再計算の削減、`preFilteredActiveTrains` 引数を導入。
+  - `src/client/canvas/mapCanvas.ts`: 背景・グリッド・ホーム・静的軌道・渡り線ダイヤモンド・ノードをオフスクリーン `staticLayerCanvas` へキャッシュし、低ズーム（`< 0.025`）時の簡易列車カプセル LOD を追加。
+  - `src/client/canvas/diagramSvg.ts`: `Map` 索引化（`nodeGroupById` / `runtimeByTrainId`）、時間窓カリング `[minT-300, maxT+300]`、静的計画層（`#diagram-static-layer`）と動的実績層（`#diagram-dynamic-layer`）分離および `renderDiagramDynamicLayerHtml` を追加。
+  - `src/client/main.ts`: EMA ヒステリシスによる**自動適応 FPS（`自動:60 → 30 → 20 → 15`）**モード（既定 `"auto"`）および非表示ビューの再生描画スキップを追加。
+- `tests/unit/diagram.test.ts`（新規）・`tests/unit/simulation.test.ts`（10分一括 vs 1秒×600回決定論テスト）・`tests/e2e/sujimia.spec.ts`（レイアウト/ワークフロー/入替/ショートカット/自動FPS/永続化）を追加・更新。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md`・`docs/records/ROADMAP.md` を `1.1.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-024: 2スロット柔軟ワークスペース刷新・実測駆動の軽量化方針（Web Worker 先送り）
+- **背景**: 路線マップとスジ図・時刻表を同時表示したいという要望と、都市部 30駅・300本規模への拡張を見据えた軽量化方針（Web Worker 化の要否含む）の判断が必要だった。
+- **決定**:
+  - 永続 DOM を維持した 2 スロット構成で左右/上下/1画面と自由ビュー割当・入替を実現する（モバイル `<960px` は現行タブ UI 維持）。
+  - Phase 0 実測の結果、30駅・300本・120x 再生でも `stepSimulation` 1フレームは `2.0〜4.2 ms` と十分軽量だったため、全面 Web Worker 化は急務とせず Phase 5 以降へ先送りする。一方、スジ図の再生更新は `84.61 ms → 3.56 ms`（約 24 倍高速化）に改善し、`.tnet` 非圧縮 JSON の `512 KB` 超過（30駅時 `1367.7 KB`、gzip `108.9 KB`）を Phase 5 着手前の最優先容量課題として位置づける。
+- **影響・利点**:
+  - 配線・ダイヤ作成・運行整理の作業効率が向上し、既存 UI 資産を保ったまま 30駅級へ備える明確な数値基準が確立できた。
+
+---
+
 ## [1.0.0] - 2026-12-31
 
 ### 変更内容
