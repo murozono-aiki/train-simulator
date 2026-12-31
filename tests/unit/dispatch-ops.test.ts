@@ -4,9 +4,11 @@ import { computeTrainLengthM } from "../../src/core/control";
 import { generateProceduralDemandMap } from "../../src/core/demand";
 import {
   applyDispatchAction,
+  computeTrainManualHazardOverlay,
   createInitialSimulationState,
   fastForwardSimulationTo,
   getSwitchBranchOptions,
+  getTrainEffectiveManualMode,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
   stepSimulation,
@@ -310,5 +312,191 @@ describe("v1.6.0: anti-warp, future-station hold, turnback duty assignment, and 
       const interlockWarn = sim.logs[sim.logs.length - 1]?.message.includes("転換不可");
       expect(locked === opts[0].edgeId || interlockWarn).toBe(true);
     }
+  }, 20000);
+});
+
+describe("v1.7.0: specific-train manual drive modes, guardrails, auto-revert, bulk clear, and hazard overlay", () => {
+  it("enforces non_block guardrails (confirmation & <=25km/h) and allows 25km/h red-signal bypass when confirmed", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 6 * 3600 + 45 * 60);
+
+    // 1) 高速走行中（> 30km/h）の列車で無閉塞切替を試みると確認未了・速度超過のどちらでも拒否される
+    const fastRunner = sim.trains.find((t) => t.status === "running" && !t.cancelled && t.speedKmh > 30);
+    expect(fastRunner).toBeTruthy();
+    if (!fastRunner) return;
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: fastRunner.trainId,
+      mode: "non_block",
+      scope: "timed",
+      durationSec: 60,
+      confirmed: false,
+    });
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === fastRunner.trainId)!)).toBe("auto");
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: fastRunner.trainId,
+      mode: "non_block",
+      scope: "timed",
+      durationSec: 60,
+      confirmed: true,
+    });
+    // 高速走行中のためガードレールで拒否される
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === fastRunner.trainId)!)).toBe("auto");
+    expect(sim.logs[sim.logs.length - 1]?.message).toContain("指令拒否");
+
+    // 2) 手動進路（manual_route）は走行中でも即座に切替可能
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: fastRunner.trainId,
+      mode: "manual_route",
+      scope: "until_turnback",
+    });
+    const afterMr = sim.trains.find((t) => t.trainId === fastRunner.trainId)!;
+    expect(getTrainEffectiveManualMode(afterMr)).toBe("manual_route");
+    expect(afterMr.manualScope).toBe("until_turnback");
+
+    // 3) 停車中・低速列車に対して confirmed: true で non_block へ切替すると、赤信号でも 25km/h 上限で徐行進行できる
+    const stoppedOrSlow = sim.trains.find(
+      (t) =>
+        t.trainId !== fastRunner.trainId &&
+        !t.cancelled &&
+        (t.status === "stopped" || (t.status === "running" && t.speedKmh <= 25)) &&
+        t.edgeId,
+    );
+    expect(stoppedOrSlow).toBeTruthy();
+    if (!stoppedOrSlow) return;
+
+    // 対象列車の前方信号をすべて手動赤(R)にする
+    const curEdgeSignals = (graph.signals ?? []).filter((s) => s.edgeId === stoppedOrSlow.edgeId);
+    for (const sig of curEdgeSignals) {
+      sim = applyDispatchAction(sim, graph, { type: "SET_MANUAL_SIGNAL", signalId: sig.id, mode: "R" });
+    }
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: stoppedOrSlow.trainId,
+      mode: "non_block",
+      scope: "timed",
+      durationSec: 25,
+      confirmed: true,
+    });
+    const nbTrain = sim.trains.find((t) => t.trainId === stoppedOrSlow.trainId)!;
+    expect(getTrainEffectiveManualMode(nbTrain)).toBe("non_block");
+    expect(nbTrain.manualOverrideUntilSec).toBe(sim.timeSec + 25);
+
+    // 10秒進めて 25km/h 上限が守られることを確認
+    let maxSpeed = 0;
+    for (let s = 0; s < 10; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      const cur = sim.trains.find((t) => t.trainId === stoppedOrSlow.trainId)!;
+      maxSpeed = Math.max(maxSpeed, cur.speedKmh);
+    }
+    expect(maxSpeed).toBeLessThanOrEqual(25.5);
+
+    // 残り 18 秒以上進めると時限自動復帰（[自動復帰] ログ出力 & AUTO 復帰 & バイパス解除）が発生すること
+    for (let s = 0; s < 20; s++) {
+      sim = stepSimulation(sim, graph, 1);
+    }
+    const reverted = sim.trains.find((t) => t.trainId === stoppedOrSlow.trainId)!;
+    expect(getTrainEffectiveManualMode(reverted)).toBe("auto");
+    expect(reverted.manualOverrideUntilSec).toBeUndefined();
+    expect(reverted.autoOvertakeBypassUntilSec).toBeUndefined();
+    expect(sim.logs.some((l) => l.message.includes("[自動復帰]") && l.message.includes(reverted.number))).toBe(true);
+  }, 20000);
+
+  it("auto-reverts next_station scope on arrival, supports bulk clear actions, and computes hazard overlay", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 6 * 3600 + 35 * 60);
+
+    const active = sim.trains.filter((t) => !t.cancelled && (t.status === "running" || t.status === "stopped") && t.edgeId);
+    expect(active.length).toBeGreaterThanOrEqual(2);
+    const tA = active[0];
+    const tB = active.find((t) => t.trainId !== tA.trainId && t.speedKmh <= 25) ?? active[1];
+
+    // tA を manual_route (next_station) に、tB を停車→non_block (train) に設定
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: tA.trainId,
+      mode: "manual_route",
+      scope: "next_station",
+    });
+
+    // ハザードオーバーレイ取得確認
+    const ovA = computeTrainManualHazardOverlay(sim, graph, tA.trainId);
+    expect(ovA).toBeTruthy();
+    expect(ovA!.mode).toBe("manual_route");
+    expect(ovA!.plannedEdgeIds.length).toBeGreaterThanOrEqual(1);
+    expect(ovA!.cautionEdgeIds.length).toBe(0);
+
+    // tB が走行中なら抑止/手動停止させてから non_block に切替
+    if (sim.trains.find((t) => t.trainId === tB.trainId)!.speedKmh > 25) {
+      sim = applyDispatchAction(sim, graph, { type: "TOGGLE_MANUAL_MODE", trainId: tB.trainId, enabled: true });
+      for (let s = 0; s < 40; s++) {
+        sim = stepSimulation(sim, graph, 1);
+        if (sim.trains.find((t) => t.trainId === tB.trainId)!.speedKmh <= 0.5) break;
+      }
+      sim = applyDispatchAction(sim, graph, { type: "TOGGLE_MANUAL_MODE", trainId: tB.trainId, enabled: false });
+    }
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: tB.trainId,
+      mode: "non_block",
+      scope: "train",
+      confirmed: true,
+    });
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === tB.trainId)!)).toBe("non_block");
+
+    const ovB = computeTrainManualHazardOverlay(sim, graph, tB.trainId);
+    expect(ovB).toBeTruthy();
+    expect(ovB!.mode).toBe("non_block");
+    expect(ovB!.cautionEdgeIds.length).toBeGreaterThanOrEqual(1);
+
+    // CLEAR_ALL_NON_BLOCK: non_block のみ解除し、manual_route (tA) は維持される
+    sim = applyDispatchAction(sim, graph, { type: "CLEAR_ALL_NON_BLOCK" });
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === tB.trainId)!)).toBe("auto");
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === tA.trainId)!)).toBe("manual_route");
+
+    // REVERT_ALL_MANUAL_TO_AUTO: 残りの manual_route も全て自動復帰する
+    sim = applyDispatchAction(sim, graph, { type: "REVERT_ALL_MANUAL_TO_AUTO" });
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === tA.trainId)!)).toBe("auto");
+
+    // next_station スコープ: 次停車駅へ到着すると自動復帰すること
+    const runner = sim.trains.find(
+      (t) =>
+        t.status === "running" &&
+        !t.cancelled &&
+        t.currentStopIndex + 1 < t.effectiveStops.length &&
+        !t.effectiveStops[t.currentStopIndex + 1].pass,
+    );
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+    sim = applyDispatchAction(sim, graph, {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+      trainId: runner.trainId,
+      mode: "manual_route",
+      scope: "next_station",
+    });
+    expect(getTrainEffectiveManualMode(sim.trains.find((t) => t.trainId === runner.trainId)!)).toBe("manual_route");
+
+    let revertedOnArrival = false;
+    for (let s = 0; s < 420; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      const cur = sim.trains.find((t) => t.trainId === runner.trainId)!;
+      if (getTrainEffectiveManualMode(cur) === "auto") {
+        revertedOnArrival = true;
+        break;
+      }
+    }
+    expect(revertedOnArrival).toBe(true);
+    expect(sim.logs.some((l) => l.message.includes("[自動復帰]") && l.message.includes(runner.number))).toBe(true);
   }, 20000);
 });

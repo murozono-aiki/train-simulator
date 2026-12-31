@@ -21,6 +21,11 @@ import {
   TRAIN_CAR_LEN_M,
 } from "../../core/control";
 import {
+  computeTrainManualHazardOverlay,
+  formatManualScopeLabel,
+  getTrainEffectiveManualMode,
+} from "../../core/simulation";
+import {
   computeStationTrackOffsets,
   DEPOT_STABLING_LEN_M,
   estimateTurnoutNumberForRadius,
@@ -1050,6 +1055,7 @@ export class MapCanvasRenderer {
 
     if (this.latestSim) {
       this.drawIncidentZones(ctx, this.latestSim);
+      this.drawManualHazardOverlay(ctx, graph, this.latestSim);
     }
     this.drawGroupLabels(ctx, this.latestSim);
     this.drawParkedTrainsets(ctx, graph, this.latestSim);
@@ -1594,6 +1600,106 @@ export class MapCanvasRenderer {
     }
   }
 
+  /**
+   * 選択列車が手動進路／無閉塞運転中のとき、予定進路ハイライト・徐行注意区間・前方在線／不通危険区間の
+   * 斜線ハッチングと警告バッジをマップ上へ同時描画する。
+   */
+  private drawManualHazardOverlay(
+    ctx: CanvasRenderingContext2D,
+    graph: TrackGraph,
+    sim: SimulationState,
+  ) {
+    const selId = this.opts.selectedTrainId;
+    if (!selId) return;
+    const overlay = computeTrainManualHazardOverlay(sim, graph, selId);
+    if (!overlay) return;
+
+    const strokeEdgeCurve = (edge: TrackEdge) => {
+      ctx.beginPath();
+      ctx.moveTo(edge.p0.x, edge.p0.y);
+      ctx.bezierCurveTo(edge.p1.x, edge.p1.y, edge.p2.x, edge.p2.y, edge.p3.x, edge.p3.y);
+      ctx.stroke();
+    };
+
+    ctx.save();
+    // 1) 手動予定進路ライン（通常選択の青と明確に区別するアンバー破線）
+    ctx.strokeStyle = overlay.mode === "non_block" ? "rgba(217, 119, 6, 0.52)" : "rgba(217, 119, 6, 0.44)";
+    ctx.lineWidth = Math.max(26, 9 / this.zoom);
+    ctx.lineCap = "round";
+    ctx.setLineDash([Math.max(90, 14 / this.zoom), Math.max(55, 8 / this.zoom)]);
+    for (const eid of overlay.plannedEdgeIds) {
+      const edge = this.cachedEdgeById.get(eid);
+      if (edge) strokeEdgeCurve(edge);
+    }
+    ctx.setLineDash([]);
+
+    // 2) 無閉塞運転時の前方徐行注意区間（25km/h上限ゾーン）
+    if (overlay.mode === "non_block" && overlay.cautionEdgeIds.length > 0) {
+      ctx.strokeStyle = "rgba(234, 179, 8, 0.42)";
+      ctx.lineWidth = Math.max(38, 13 / this.zoom);
+      ctx.lineCap = "butt";
+      for (const eid of overlay.cautionEdgeIds) {
+        const edge = this.cachedEdgeById.get(eid);
+        if (edge) strokeEdgeCurve(edge);
+      }
+    }
+
+    // 3) 在線あり／不通危険区間の赤橙ハッチング＋占有列車番号バッジ
+    const hatchSpan = Math.max(24, 6 / this.zoom);
+    const hatchStep = Math.max(70, 14 / this.zoom);
+    for (const hz of overlay.occupiedHazardEdges) {
+      const edge = this.cachedEdgeById.get(hz.edgeId);
+      if (!edge) continue;
+      const lut = getCachedArcLengthTable(edge);
+      ctx.strokeStyle = hz.suspended ? "#be185d" : "#dc2626";
+      ctx.lineWidth = Math.max(3.5, 2.2 / this.zoom);
+      ctx.beginPath();
+      for (let d = hatchStep * 0.5; d < lut.totalLengthM; d += hatchStep) {
+        const s = sampleByDistance(lut, d);
+        const hx = (s.normal.x + s.tangent.x * 0.55) * hatchSpan;
+        const hy = (s.normal.y + s.tangent.y * 0.55) * hatchSpan;
+        ctx.moveTo(s.point.x - hx, s.point.y - hy);
+        ctx.lineTo(s.point.x + hx, s.point.y + hy);
+      }
+      ctx.stroke();
+
+      const mid = sampleByDistance(lut, lut.totalLengthM * 0.5);
+      const badgeTxt = hz.suspended
+        ? `⚠ 不通区間${hz.occupantNumbers.length > 0 ? `・在線:${hz.occupantNumbers.join(",")}` : ""}`
+        : `⚠ 在線:${hz.occupantNumbers.join(",")}`;
+      const fs = Math.max(9 / this.zoom, 88);
+      ctx.font = `bold ${fs}px monospace`;
+      const tw = ctx.measureText(badgeTxt).width;
+      const bx = mid.point.x - tw / 2 - 24;
+      const by = mid.point.y + Math.max(50, 10 / this.zoom);
+      ctx.fillStyle = "rgba(185, 28, 28, 0.94)";
+      ctx.fillRect(bx, by, tw + 48, fs * 1.3);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(badgeTxt, bx + 24, by + fs * 0.98);
+    }
+
+    // 4) 前方在線あり警告バッジ（選択列車の直上に表示）
+    if (overlay.aheadOccupied) {
+      const tr = sim.trains.find((t) => t.trainId === selId);
+      if (tr) {
+        const warnTxt = "⚠ 前方在線あり（衝突注意）";
+        const fs = Math.max(9.5 / this.zoom, 94);
+        ctx.font = `bold ${fs}px sans-serif`;
+        const tw = ctx.measureText(warnTxt).width;
+        const wx = tr.position.x - tw / 2 - 26;
+        const wy = tr.position.y - Math.max(255, 30 / this.zoom);
+        ctx.fillStyle = "#b91c1c";
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = Math.max(2, 1.5 / this.zoom);
+        ctx.fillRect(wx, wy - fs, tw + 52, fs * 1.34);
+        ctx.strokeRect(wx, wy - fs, tw + 52, fs * 1.34);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(warnTxt, wx + 26, wy - fs * 0.08);
+      }
+    }
+    ctx.restore();
+  }
+
   private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
     const groups = this.cachedDisplayGroups;
     const fs = Math.max(10 / this.zoom, 118);
@@ -1826,21 +1932,40 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 列車ラベル（文字情報表示設定「列車」に対応）
-      const showTrainLabel = this.opts.labelSettings.train === "always" || isSelected;
+      // 列車ラベル（文字情報表示設定「列車」に対応。手動進路／無閉塞中は常時表示して戻し忘れを防止）
+      const effMode = getTrainEffectiveManualMode(tr);
+      const showTrainLabel =
+        this.opts.labelSettings.train === "always" || isSelected || effMode !== "auto";
       if (showTrainLabel) {
         const fs = Math.max(8.5 / this.zoom, 88);
         ctx.save();
         ctx.font = `bold ${fs}px monospace`;
         const delayMin = Math.floor(tr.delaySec / 60);
         const paceTag = tr.pacingActive ? " 調整" : "";
-        const manualTag = tr.manualReverse ? " [退行]" : tr.manualMode ? " [手動]" : "";
+        const scopeShort = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, sim.timeSec);
+        const manualTag =
+          effMode === "non_block"
+            ? ` [無閉塞 ${scopeShort}]`
+            : tr.manualReverse
+              ? " [退行 25k]"
+              : effMode === "manual_route"
+                ? ` [手動進路 ${scopeShort}]`
+                : "";
         const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
         const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${manualTag}${congTag}`;
         const tw = ctx.measureText(label).width;
         const lx = tr.position.x - tw / 2 - 20;
         const ly = tr.position.y - Math.max(120, 14 / this.zoom);
-        ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.manualReverse ? "#0f766e" : tr.heldByUser ? "#b45309" : "#1f2937";
+        ctx.fillStyle =
+          effMode === "non_block"
+            ? "#b91c1c"
+            : tr.faulted || delayMin >= 3
+              ? "#9b2c2c"
+              : tr.manualReverse
+                ? "#0f766e"
+                : effMode === "manual_route" || tr.heldByUser
+                  ? "#b45309"
+                  : "#1f2937";
         ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, lx + 20, ly - fs * 0.12);

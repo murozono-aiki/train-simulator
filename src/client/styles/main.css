@@ -883,6 +883,109 @@ table.ledger-table tr.row-cancelled {
   flex: 0 0 auto;
 }
 
+.topbar-manual-btn {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-sub);
+  color: var(--ink-muted);
+}
+
+.topbar-manual-btn.is-warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.topbar-manual-btn.is-danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.dispatch-manual-summary {
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  font-size: 0.75rem;
+}
+
+.dispatch-manual-summary.is-warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.dispatch-manual-summary.is-danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.dispatch-manual-summary button {
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 0.72rem;
+}
+
+.dispatch-manual-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  padding: 2px 6px;
+  font-size: 0.71rem;
+}
+
+.dispatch-manual-chip.is-warn {
+  border-color: var(--warn);
+}
+
+.dispatch-manual-chip.is-danger {
+  border-color: var(--danger);
+}
+
+.dispatch-manual-chip button.link-like {
+  border: none;
+  background: transparent;
+  padding: 0;
+  min-height: auto;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.dispatch-4block-grid {
+  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+}
+
+.mode-segment-group {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.mode-segment-group button.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+.mode-segment-group button.danger.active {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: var(--danger);
+}
+
+.nonblock-confirm-box {
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  padding: 5px 7px;
+  font-size: 0.72rem;
+}
+
 .dispatch-detail-card {
   flex: 0 0 auto;
   border: 1px solid var(--border-strong);

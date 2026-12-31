@@ -275,8 +275,35 @@ export function autoGenerateTrackNetwork(
   let graph: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
 
   const mainStations: ReturnType<typeof buildStationTopology>[] = [];
-  // 標準 8 駅幹線: st-3(支線ハブ5線)・st-5/st-7(4線待避)・st-6(3線)・両端(3線)
+  // 標準 8 駅幹線: st-3(支線ハブ5線)・st-5/st-7(4線待避)・st-6(3線・中線折返し駅)・両端(3線)
   const stdTrackCounts = [3, 2, 5, 2, 4, 3, 4, 3];
+
+  // 大都市圏（10〜30駅）では途中主要駅1〜2箇所に2面3線（上下共用の中線折返し線）を配置
+  const midTurnbackIndices = new Set<number>();
+  if (isLargeUrban && mainTowns.length >= 10) {
+    const rawTargets =
+      mainTowns.length >= 18
+        ? [Math.round(mainTowns.length * 0.42), Math.round(mainTowns.length * 0.72)]
+        : [Math.round(mainTowns.length * 0.5)];
+    for (const raw of rawTargets) {
+      for (const delta of [0, 1, -1, 2, -2]) {
+        const cand = raw + delta;
+        if (
+          cand >= 2 &&
+          cand <= mainTowns.length - 3 &&
+          !hubPlanByIdx.has(cand) &&
+          !hubPlanByIdx.has(cand - 1) &&
+          !hubPlanByIdx.has(cand + 1) &&
+          !midTurnbackIndices.has(cand) &&
+          !midTurnbackIndices.has(cand - 1) &&
+          !midTurnbackIndices.has(cand + 1)
+        ) {
+          midTurnbackIndices.add(cand);
+          break;
+        }
+      }
+    }
+  }
 
   let cumulativeKm = 0;
   for (let i = 0; i < mainTowns.length; i++) {
@@ -295,6 +322,9 @@ export function autoGenerateTrackNetwork(
     } else if (i === 0 || i === mainTowns.length - 1) {
       // 大都市圏ターミナルは 4 番線（交互発着・両渡り折返し対応）
       tc = 4;
+    } else if (midTurnbackIndices.has(i)) {
+      // 途中折返し対応駅（2面3線: 2番線が上下共用の中線折返し線・通常区間運転および異常時山切り兼用）
+      tc = 3;
     } else if (i === 1 || i === mainTowns.length - 2 || hubPlanByIdx.has(i - 1) || hubPlanByIdx.has(i + 1)) {
       // ターミナル隣接駅・ハブ隣接駅は 2 番線にしてスロート干渉を防止
       tc = 2;
@@ -773,16 +803,24 @@ export function autoGenerateTrackNetwork(
     });
   }
 
+  let lastIntermediateScissorsSeg = -10;
   for (let i = 0; i < mainStations.length - 1; i++) {
     const a = mainStations[i];
     const pA = stationPorts[i];
     const pB = stationPorts[i + 1];
     const isFirstSeg = i === 0;
     const isLastSeg = i === mainStations.length - 2;
-    const willTryScissors = isFirstSeg || isLastSeg;
+    // 途中主要駅（4番線・5番線）の外側にも実両渡り線（シーサス）を設置し、異常時山切り・途中折返しを可能にする
+    const isIntermediateScissorsCandidate =
+      !isFirstSeg &&
+      !isLastSeg &&
+      a.westNodes.length >= 4 &&
+      i - lastIntermediateScissorsSeg >= 4 &&
+      (isLargeUrban ? i >= 2 && i <= mainStations.length - 3 : i === 4);
+    const willTryScissors = isFirstSeg || isLastSeg || isIntermediateScissorsCandidate;
     const ctrl: TrackEdge["controlSystem"] = isLargeUrban || i === 1 || i === 2 ? "ATC" : "ATS";
 
-    // 駅間は複線（下り1本・上り1本）を接続。両端区間はシーサス分割後に外側本線へ信号を配置する
+    // 駅間は複線（下り1本・上り1本）を接続。両端および途中渡り線区間はシーサス分割後に外側本線へ信号を配置する
     const fwdEdge = connectPair(pA.eastOut, pB.westOut, {
       maxSpeedKmh: 110,
       controlSystem: ctrl,
@@ -798,11 +836,12 @@ export function autoGenerateTrackNetwork(
       deferSignals: willTryScissors,
     });
 
-    // 両端駅外側に実シーサスクロッシング（両渡り線 2 本交差・スパン確保で R>=165m 保証）
+    // 両端駅および一部途中主要駅の外側に実シーサスクロッシング（両渡り線 2 本交差・スパン確保で R>=165m 保証）
     // 分割後の「シーサスより外側」の本線サブエッジのみに信号を置くことで、
-    // ターミナル全番線↔上下本線間の折返し経路を 100% 双方向フリー＋対向分岐防護済みとする
+    // 対象駅の全番線↔上下本線間の折返し経路を 100% 双方向フリー＋対向分岐防護済みとする
     let placedScissors = false;
-    if (willTryScissors && fwdEdge.lengthM >= 620 && bwdEdge.lengthM >= 620) {
+    const minScissorsEdgeLenM = isIntermediateScissorsCandidate ? 860 : 620;
+    if (willTryScissors && fwdEdge.lengthM >= minScissorsEdgeLenM && bwdEdge.lengthM >= minScissorsEdgeLenM) {
       const evalPt = (e: TrackEdge, t: number) => {
         const u = 1 - t;
         return {
@@ -824,14 +863,15 @@ export function autoGenerateTrackNetwork(
         return { x: dx / len, y: dy / len };
       };
       const minLen = Math.min(fwdEdge.lengthM, bwdEdge.lengthM);
-      const spanDist = Math.min(Math.max(460, Math.min(820, minLen * 0.28)), minLen * 0.62);
-      const t1 = isFirstSeg ? 0.05 : Math.max(0.28, 0.95 - spanDist / minLen);
-      const t2Adj = isFirstSeg ? Math.min(0.72, t1 + spanDist / minLen) : 0.95;
+      const spanDist = Math.min(Math.max(460, Math.min(780, minLen * 0.28)), minLen * 0.58);
+      const nearWestSide = isFirstSeg || isIntermediateScissorsCandidate;
+      const t1 = nearWestSide ? 0.05 : Math.max(0.28, 0.95 - spanDist / minLen);
+      const t2Adj = nearWestSide ? Math.min(0.72, t1 + spanDist / minLen) : 0.95;
 
-      const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: "渡り分岐", kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: "渡り分岐", kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
 
       const tanF1 = evalTan(fwdEdge, t1);
       const tanF2 = evalTan(fwdEdge, t2Adj);
@@ -900,8 +940,8 @@ export function autoGenerateTrackNetwork(
       };
 
       // シーサス外側の本線サブエッジへ信号機を設置（内側の渡り線・スロートは完全に双方向フリー）
-      const outerFwdId = isFirstSeg ? `${fwdEdge.id}-b-b` : `${fwdEdge.id}-a`;
-      const outerBwdId = isFirstSeg ? `${bwdEdge.id}-b-b` : `${bwdEdge.id}-a`;
+      const outerFwdId = nearWestSide ? `${fwdEdge.id}-b-b` : `${fwdEdge.id}-a`;
+      const outerBwdId = nearWestSide ? `${bwdEdge.id}-b-b` : `${bwdEdge.id}-a`;
       const outerFwd = graph.edges.find((e) => e.id === outerFwdId);
       const outerBwd = graph.edges.find((e) => e.id === outerBwdId);
       if (outerFwd) {
@@ -917,6 +957,9 @@ export function autoGenerateTrackNetwork(
           preset: "4-aspect",
           leaveTerminalThroatFree: "none",
         });
+      }
+      if (isIntermediateScissorsCandidate) {
+        lastIntermediateScissorsSeg = i;
       }
       placedScissors = true;
     }
@@ -947,7 +990,7 @@ export function autoGenerateTrackNetwork(
       name: `${firstSt.group.name}車両基地`,
       entryPosition: { x: entryX, y: entryY },
       orientationRad: depotAng,
-      stablingCapacity: isLargeUrban ? 16 : 8,
+      stablingCapacity: isLargeUrban ? 16 : 9,
       km: 0,
     });
     graph = westDepot.graph;
@@ -2348,6 +2391,147 @@ export function autoGenerateTimetable(
     }
   }
 
+  // 2.5) 途中駅の中線折返し線（2面3線の中線）を通常運行でも活用する区間普通（西ターミナル↔途中折返し駅）
+  let midTurnbackGroupIdx = -1;
+  let midTurnbackNode: TrackNode | null = null;
+  for (let gi = mainGroups.length - 2; gi >= 2; gi--) {
+    const members = getGroupNodes(mainGroups[gi]).filter((m) => !dedicatedBranchPlatIds.has(m.id));
+    if (members.length === 3) {
+      midTurnbackGroupIdx = gi;
+      midTurnbackNode = members[1];
+      break;
+    }
+  }
+  const usedWestSlotIds = new Set(trains.map((t) => t.originDepotNodeId).filter(Boolean));
+  const midSlotNode = [...westSlots].reverse().find((s) => !usedWestSlotIds.has(s.id));
+  if (midTurnbackGroupIdx >= 2 && midTurnbackNode && midSlotNode && westTermNode && westDepot) {
+    const midGroup = mainGroups[midTurnbackGroupIdx];
+    const buildMidOutSeq = (startNode: TrackNode): TrackNode[] => {
+      const seq: TrackNode[] = [startNode];
+      for (let i = 1; i < midTurnbackGroupIdx; i++) {
+        const p = pickPlatform(mainGroups[i], "outbound", false);
+        if (p) seq.push(p);
+      }
+      seq.push(midTurnbackNode!);
+      return seq;
+    };
+    const buildMidInSeq = (endNode: TrackNode): TrackNode[] => {
+      const seq: TrackNode[] = [midTurnbackNode!];
+      for (let i = midTurnbackGroupIdx - 1; i >= 1; i--) {
+        const p = pickPlatform(mainGroups[i], "inbound", false);
+        if (p) seq.push(p);
+      }
+      seq.push(endNode);
+      return seq;
+    };
+
+    const setId = "F09";
+    const dutyNumber = "09運用";
+    const midChain: TrainSchedule[] = [];
+    let order = 1;
+    const dhOutMid = buildScheduledLeg({
+      id: `tr-${setId}-dhout`,
+      number: "回809M",
+      name: `${westDepot.name}→${mainGroups[0].name} 出庫回送`,
+      trainClass: "deadhead",
+      direction: "outbound",
+      seqNodes: [midSlotNode, westTermNode],
+      departSec: 6 * 3600 + 25 * 60,
+      cars: 4,
+      trainsetId: setId,
+      dutyNumber,
+      dutyOrder: order++,
+      originDepotNodeId: midSlotNode.id,
+      returnDepotNodeId: midSlotNode.id,
+      isDeadhead: true,
+      expectedTailLayoverSec: 150,
+    });
+    if (dhOutMid) {
+      midChain.push(dhOutMid);
+      let prevArrSec = dhOutMid.stops[dhOutMid.stops.length - 1].arrivalSec;
+      let curStartNode = westTermNode;
+      let lastArrNode = westTermNode;
+      let validCycles = 0;
+      const cycleTargetDeps = [prevArrSec + 120, 11 * 3600 + 35 * 60, 17 * 3600 + 25 * 60];
+
+      for (let cy = 0; cy < cycleTargetDeps.length; cy++) {
+        const outDep = Math.max(prevArrSec + 240, cycleTargetDeps[cy]);
+        const outLeg = buildScheduledLeg({
+          id: `tr-${setId}-out-${cy + 1}`,
+          number: `${151 + cy * 20}M`,
+          name: `区間普通 ${mainGroups[0].name}→${midGroup.name}（中線折返し）`,
+          trainClass: "local",
+          direction: "outbound",
+          seqNodes: buildMidOutSeq(curStartNode),
+          departSec: outDep,
+          cars: 4,
+          trainsetId: setId,
+          dutyNumber,
+          dutyOrder: order,
+          originDepotNodeId: midSlotNode.id,
+          returnDepotNodeId: midSlotNode.id,
+          prevArrivalSec: prevArrSec,
+          expectedTailLayoverSec: 260,
+        });
+        if (!outLeg) break;
+        order++;
+        midChain.push(outLeg);
+
+        const outArrSec = outLeg.stops[outLeg.stops.length - 1].arrivalSec;
+        const isFinal = cy === cycleTargetDeps.length - 1;
+        const inEndCands = isFinal ? [westTermNode] : westTurnCands;
+        const inPicked = pickAlternatingLeg(inEndCands, cy % inEndCands.length, (endCand) => ({
+          id: `tr-${setId}-in-${cy + 1}`,
+          number: `${152 + cy * 20}M`,
+          name: `区間普通 ${midGroup.name}→${mainGroups[0].name}（中線始発）`,
+          trainClass: "local",
+          direction: "inbound",
+          seqNodes: buildMidInSeq(endCand),
+          departSec: outArrSec + 210,
+          cars: 4,
+          trainsetId: setId,
+          dutyNumber,
+          dutyOrder: order,
+          originDepotNodeId: midSlotNode.id,
+          returnDepotNodeId: midSlotNode.id,
+          prevArrivalSec: outArrSec,
+          expectedTailLayoverSec: isFinal ? 150 : 300,
+        }));
+        if (!inPicked) break;
+        order++;
+        midChain.push(inPicked.leg);
+        prevArrSec = inPicked.leg.stops[inPicked.leg.stops.length - 1].arrivalSec;
+        curStartNode = inPicked.endNode;
+        lastArrNode = inPicked.endNode;
+        validCycles++;
+      }
+
+      if (validCycles > 0) {
+        const dhInMid = buildScheduledLeg({
+          id: `tr-${setId}-dhin`,
+          number: "回810M",
+          name: `${mainGroups[0].name}→${westDepot.name} 入庫回送`,
+          trainClass: "deadhead",
+          direction: "inbound",
+          seqNodes: [lastArrNode, midSlotNode],
+          departSec: prevArrSec + 90,
+          cars: 4,
+          trainsetId: setId,
+          dutyNumber,
+          dutyOrder: order++,
+          originDepotNodeId: midSlotNode.id,
+          returnDepotNodeId: midSlotNode.id,
+          isDeadhead: true,
+          prevArrivalSec: prevArrSec,
+        });
+        if (dhInMid) {
+          midChain.push(dhInMid);
+          appendChain(midChain);
+        }
+      }
+    }
+  }
+
   // 3) 支線シャトル（複数駅支線チェーンにも対応し、各支線ごとに端ホーム↔終端駅を 05:18〜24:10 往復）
   const branchChains = detectBranchChains(graph, mainGroups, branchGroups, getCachedPath);
   let brIdx = 1;
@@ -2787,7 +2971,20 @@ function autoGenerateUrbanDenseTimetable(
 
   const fleet: FleetUnit[] = [];
   let setSeq = 1;
+  // 大都市圏の途中中線折返し駅（2面3線）が存在し車庫スロットに余裕がある場合は、通常区間普通用に各端 1 スロットを確保
+  const urbanMidTurnbacks: Array<{ idx: number; group: (typeof mainGroups)[number]; midNode: TrackNode }> = [];
+  for (let gi = 2; gi <= mainGroups.length - 3; gi++) {
+    const members = getGroupNodes(mainGroups[gi]).filter((m) => !dedicatedBranchPlatIds.has(m.id));
+    if (members.length === 3) {
+      urbanMidTurnbacks.push({ idx: gi, group: mainGroups[gi], midNode: members[1] });
+    }
+  }
+  const reservedMidWestSlot =
+    urbanMidTurnbacks.length >= 1 && westSlots.length >= 10 ? westSlots[westSlots.length - 1] : null;
+  const reservedMidEastSlot =
+    urbanMidTurnbacks.length >= 2 && eastSlots.length >= 10 ? eastSlots[eastSlots.length - 1] : null;
   for (const slot of westSlots) {
+    if (reservedMidWestSlot && slot.id === reservedMidWestSlot.id) continue;
     const id = `F${String(setSeq).padStart(2, "0")}`;
     fleet.push({
       setId: id,
@@ -2804,6 +3001,7 @@ function autoGenerateUrbanDenseTimetable(
     setSeq++;
   }
   for (const slot of eastSlots) {
+    if (reservedMidEastSlot && slot.id === reservedMidEastSlot.id) continue;
     const id = `F${String(setSeq).padStart(2, "0")}`;
     fleet.push({
       setId: id,
@@ -3147,6 +3345,192 @@ function autoGenerateUrbanDenseTimetable(
     // 完全に出庫→帰庫（または営業完了）した編成を登録
     if (unit.trips.length >= 2) {
       for (const tr of unit.trips) trains.push(tr);
+    }
+  }
+
+  // 3.5) 大都市圏の途中中線折返し駅（2面3線）を通常運行でも活用する区間普通シャトル
+  const unusedWestSlots = [
+    ...(reservedMidWestSlot ? [reservedMidWestSlot] : []),
+    ...fleet.filter((u) => u.home === "west" && u.trips.length === 0).map((u) => u.slotNode),
+  ];
+  const unusedEastSlots = [
+    ...(reservedMidEastSlot ? [reservedMidEastSlot] : []),
+    ...fleet.filter((u) => u.home === "east" && u.trips.length === 0).map((u) => u.slotNode),
+  ];
+  for (let mIdx = 0; mIdx < Math.min(2, urbanMidTurnbacks.length); mIdx++) {
+    const tb = urbanMidTurnbacks[mIdx];
+    const fromWest = mIdx === 0;
+    const slotNode = fromWest ? unusedWestSlots.shift() : unusedEastSlots.shift();
+    const termGroup = fromWest ? westGroup : eastGroup;
+    const termPlats = fromWest ? usableWestPlats : usableEastPlats;
+    const homeDepot = fromWest ? westDepot : eastDepot;
+    if (!slotNode || termPlats.length === 0 || !homeDepot) continue;
+
+    const midSetId = `FM${mIdx + 1}`;
+    const midDutyNumber = `区${mIdx + 1}運用`;
+
+    const seqToMid = (startPlat: TrackNode): TrackNode[] => {
+      const seq: TrackNode[] = [startPlat];
+      if (fromWest) {
+        for (let i = 1; i < tb.idx; i++) {
+          const p = pickMainPlatform(mainGroups[i], "outbound");
+          if (p) seq.push(p);
+        }
+      } else {
+        for (let i = mainGroups.length - 2; i > tb.idx; i--) {
+          const p = pickMainPlatform(mainGroups[i], "inbound");
+          if (p) seq.push(p);
+        }
+      }
+      seq.push(tb.midNode);
+      return seq;
+    };
+    const seqFromMid = (endPlat: TrackNode): TrackNode[] => {
+      const seq: TrackNode[] = [tb.midNode];
+      if (fromWest) {
+        for (let i = tb.idx - 1; i >= 1; i--) {
+          const p = pickMainPlatform(mainGroups[i], "inbound");
+          if (p) seq.push(p);
+        }
+      } else {
+        for (let i = tb.idx + 1; i < mainGroups.length - 1; i++) {
+          const p = pickMainPlatform(mainGroups[i], "outbound");
+          if (p) seq.push(p);
+        }
+      }
+      seq.push(endPlat);
+      return seq;
+    };
+
+    let order = 1;
+    const midTrips: TrainSchedule[] = [];
+    let dhPicked: { res: NonNullable<ReturnType<typeof buildUrbanLeg>>; plat: TrackNode } | null = null;
+    for (let pi = 0; pi < termPlats.length; pi++) {
+      const candPlat = termPlats[(mIdx + pi) % termPlats.length];
+      const trial = buildUrbanLeg({
+        id: `tr-${midSetId}-dhout`,
+        number: `回${880 + mIdx * 10 + (fromWest ? 1 : 2)}M`,
+        name: `${homeDepot.name}→${termGroup.name} 出庫回送`,
+        trainClass: "deadhead",
+        direction: fromWest ? "outbound" : "inbound",
+        seqNodes: [slotNode, candPlat],
+        departSec: 6 * 3600 + 25 * 60 + mIdx * 18 * 60,
+        cars: 6,
+        trainsetId: midSetId,
+        dutyNumber: midDutyNumber,
+        dutyOrder: order,
+        originDepotNodeId: slotNode.id,
+        returnDepotNodeId: slotNode.id,
+        isDeadhead: true,
+        tailLayoverSec: 180,
+        maxShiftSteps: 24,
+        shiftStepSec: 45,
+        dryRun: true,
+      });
+      if (trial) {
+        dhPicked = { res: trial, plat: candPlat };
+        break;
+      }
+    }
+    if (!dhPicked) continue;
+    commitUrbanBookings(dhPicked.res.bookings);
+    order++;
+    midTrips.push(dhPicked.res.leg);
+    let curPlat = dhPicked.plat;
+    let prevArr = dhPicked.res.leg.stops[dhPicked.res.leg.stops.length - 1].arrivalSec;
+    let completed = 0;
+
+    // ターミナルホームを長時間塞がないよう、短い折返し時分（3〜4分）で連続往復する
+    const maxCycles = 4;
+    for (let cy = 0; cy < maxCycles; cy++) {
+      const goDep = prevArr + 180;
+      if (goDep > 20 * 3600) break;
+      const goRes = buildUrbanLeg({
+        id: `tr-${midSetId}-go-${cy + 1}`,
+        number: `${4100 + mIdx * 100 + cy * 4 + (fromWest ? 1 : 2)}M`,
+        name: `区間普通 ${termGroup.name}→${tb.group.name}（中線折返し）`,
+        trainClass: "local",
+        direction: fromWest ? "outbound" : "inbound",
+        seqNodes: seqToMid(curPlat),
+        departSec: goDep,
+        cars: 6,
+        trainsetId: midSetId,
+        dutyNumber: midDutyNumber,
+        dutyOrder: order,
+        originDepotNodeId: slotNode.id,
+        returnDepotNodeId: slotNode.id,
+        prevArrSec: prevArr,
+        tailLayoverSec: 240,
+        maxShiftSteps: 20,
+        shiftStepSec: 45,
+        dryRun: true,
+      });
+      if (!goRes) break;
+      const goArr = goRes.leg.stops[goRes.leg.stops.length - 1].arrivalSec;
+
+      let retPicked: { res: NonNullable<ReturnType<typeof buildUrbanLeg>>; plat: TrackNode } | null = null;
+      for (let pi = 0; pi < termPlats.length; pi++) {
+        const candPlat = termPlats[(cy + pi) % termPlats.length];
+        const trial = buildUrbanLeg({
+          id: `tr-${midSetId}-ret-${cy + 1}`,
+          number: `${4100 + mIdx * 100 + cy * 4 + (fromWest ? 2 : 1)}M`,
+          name: `区間普通 ${tb.group.name}→${termGroup.name}（中線始発）`,
+          trainClass: "local",
+          direction: fromWest ? "inbound" : "outbound",
+          seqNodes: seqFromMid(candPlat),
+          departSec: goArr + 210,
+          cars: 6,
+          trainsetId: midSetId,
+          dutyNumber: midDutyNumber,
+          dutyOrder: order + 1,
+          originDepotNodeId: slotNode.id,
+          returnDepotNodeId: slotNode.id,
+          prevArrSec: goArr,
+          tailLayoverSec: 240,
+          maxShiftSteps: 20,
+          shiftStepSec: 45,
+          dryRun: true,
+        });
+        if (trial) {
+          retPicked = { res: trial, plat: candPlat };
+          break;
+        }
+      }
+      if (!retPicked) break;
+      commitUrbanBookings(goRes.bookings);
+      commitUrbanBookings(retPicked.res.bookings);
+      order += 2;
+      midTrips.push(goRes.leg);
+      midTrips.push(retPicked.res.leg);
+      prevArr = retPicked.res.leg.stops[retPicked.res.leg.stops.length - 1].arrivalSec;
+      curPlat = retPicked.plat;
+      completed++;
+    }
+
+    if (completed > 0) {
+      const dhIn = buildUrbanLeg({
+        id: `tr-${midSetId}-dhin`,
+        number: `回${880 + mIdx * 10 + (fromWest ? 2 : 1)}M`,
+        name: `${termGroup.name}→${homeDepot.name} 入庫回送`,
+        trainClass: "deadhead",
+        direction: fromWest ? "inbound" : "outbound",
+        seqNodes: [curPlat, slotNode],
+        departSec: prevArr + 120,
+        cars: 6,
+        trainsetId: midSetId,
+        dutyNumber: midDutyNumber,
+        dutyOrder: order++,
+        originDepotNodeId: slotNode.id,
+        returnDepotNodeId: slotNode.id,
+        isDeadhead: true,
+        prevArrSec: prevArr,
+        maxShiftSteps: 24,
+        shiftStepSec: 45,
+      });
+      if (dhIn) {
+        midTrips.push(dhIn.leg);
+        for (const tr of midTrips) trains.push(tr);
+      }
     }
   }
 

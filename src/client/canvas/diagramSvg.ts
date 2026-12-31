@@ -1,4 +1,8 @@
 import {
+  formatManualScopeLabel,
+  getTrainEffectiveManualMode,
+} from "../../core/simulation";
+import {
   getNodeGroupId,
   getStationDisplayGroups,
 } from "../../core/topology";
@@ -291,8 +295,10 @@ function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutCo
   };
 }
 
-function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable): string[] {
+function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable, simNowSec?: number): string[] {
   const {
+    width,
+    margin,
     minT,
     maxT,
     yBySectionGroup,
@@ -307,14 +313,19 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable)
   const padSec = 300;
   const cullMin = minT - padSec;
   const cullMax = maxT + padSec;
+  let manualRouteCount = 0;
+  let nonBlockCount = 0;
 
   for (const train of timetable.trains) {
     if (train.isSpare || train.stops.length < 2) continue;
     const rt = runtimeByTrainId.get(train.id);
     if (!rt) continue;
+    const effMode = !rt.cancelled && rt.status !== "returned" ? getTrainEffectiveManualMode(rt) : "auto";
+    if (effMode === "non_block") nonBlockCount++;
+    else if (effMode === "manual_route") manualRouteCount++;
     const hasShortTurn = Boolean(rt.shortTurnNodeId);
     const hasTrail = rt.actualTrail.length >= 2;
-    if (!hasShortTurn && !hasTrail) continue;
+    if (!hasShortTurn && !hasTrail && effMode === "auto") continue;
 
     const isCancelled = rt.cancelled;
     const isConflict = conflictTrainIds.has(train.id);
@@ -432,17 +443,47 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable)
         }
       }
     }
+
+    // 手動進路・無閉塞モードの動的バッジ（スジ図上でもモード状態を即時可視化）
+    if (effMode !== "auto") {
+      const anchorPt = rt.actualTrail[rt.actualTrail.length - 1];
+      const anchorStop = rt.effectiveStops[Math.min(rt.currentStopIndex, rt.effectiveStops.length - 1)];
+      const badgeT = simNowSec ?? anchorPt?.timeSec ?? anchorStop?.departureSec;
+      const anchorNodeId = anchorPt?.nodeId ?? anchorStop?.nodeId;
+      if (badgeT !== undefined && badgeT >= cullMin && badgeT <= cullMax && anchorNodeId) {
+        const gId = nodeGroupById.get(anchorNodeId) ?? anchorNodeId;
+        const yPos = rowYByGroupFallback.get(gId);
+        if (yPos !== undefined) {
+          const bx = tx(badgeT);
+          const scopeShort = formatManualScopeLabel(rt.manualScope, rt.manualOverrideUntilSec, simNowSec);
+          const badgeTxt = effMode === "non_block" ? `${train.number}[無閉塞:${scopeShort}]` : `${train.number}[手動進路]`;
+          const fillCol = effMode === "non_block" ? "#b91c1c" : "#b45309";
+          const bw = Math.max(54, badgeTxt.length * 5.6 + 8);
+          parts.push(
+            `<g data-manual-badge-train-id="${escapeHtml(train.id)}"><rect x="${(bx + 3).toFixed(1)}" y="${(yPos - 13).toFixed(1)}" width="${bw.toFixed(1)}" height="12" rx="2" fill="${fillCol}" opacity="0.94"/><text x="${(bx + 6).toFixed(1)}" y="${(yPos - 4).toFixed(1)}" font-size="8" font-weight="bold" fill="#ffffff" font-family="monospace">${escapeHtml(badgeTxt)}</text></g>`,
+          );
+        }
+      }
+    }
+  }
+
+  if (manualRouteCount > 0 || nonBlockCount > 0) {
+    const legendTxt = `手動介入中: ${manualRouteCount + nonBlockCount}本（手動進路 ${manualRouteCount} / 無閉塞 ${nonBlockCount}）`;
+    const lx = Math.max(margin.left + 8, width - margin.right - 230);
+    parts.push(
+      `<g data-manual-legend="1"><rect x="${lx.toFixed(1)}" y="${(margin.top + 3).toFixed(1)}" width="224" height="16" rx="2" fill="${nonBlockCount > 0 ? "#fef2f2" : "#fffbeb"}" stroke="${nonBlockCount > 0 ? "#b91c1c" : "#b45309"}" stroke-width="1"/><text x="${(lx + 6).toFixed(1)}" y="${(margin.top + 14).toFixed(1)}" font-size="9.5" font-weight="bold" fill="${nonBlockCount > 0 ? "#991b1b" : "#92400e"}">${escapeHtml(legendTxt)}</text></g>`,
+    );
   }
   return parts;
 }
 
 /**
- * 運行再生中に差分更新する動的レイヤ（実績スジ・途中折返しマーカー）の SVG HTML のみを返す。
+ * 運行再生中に差分更新する動的レイヤ（実績スジ・途中折返しマーカー・手動モードバッジ）の SVG HTML のみを返す。
  */
 export function renderDiagramDynamicLayerHtml(params: DiagramRenderParams): string {
   const ctx = buildDiagramLayoutContext(params);
   if (!ctx) return "";
-  return buildDynamicLayerParts(ctx, params.timetable).join("");
+  return buildDynamicLayerParts(ctx, params.timetable, params.sim?.timeSec).join("");
 }
 
 /**
@@ -681,9 +722,9 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   }
   parts.push(`</g>`);
 
-  // 動的レイヤ（実績スジ・途中折返しマーカーのみ再生中に差分更新）
+  // 動的レイヤ（実績スジ・途中折返しマーカー・手動モードバッジのみ再生中に差分更新）
   parts.push(`<g id="diagram-dynamic-layer">`);
-  parts.push(...buildDynamicLayerParts(ctx, timetable));
+  parts.push(...buildDynamicLayerParts(ctx, timetable, sim?.timeSec));
   parts.push(`</g>`);
 
   // パターンダイヤプレビュー層（半透明破線）

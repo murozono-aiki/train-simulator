@@ -353,6 +353,10 @@ export type TurnbackAssignmentOption =
       number?: string;
     };
 
+export type ManualDriveMode = "auto" | "manual_route" | "non_block";
+
+export type ManualOperationScope = "train" | "until_turnback" | "next_station" | "timed";
+
 export type DispatchAction =
   | { type: "HOLD_TRAIN"; trainId: string; reason?: string }
   | { type: "RELEASE_HOLD"; trainId: string }
@@ -379,6 +383,17 @@ export type DispatchAction =
   | { type: "SKIP_STOP"; trainId: string; stopIndex: number }
   | { type: "DELAY_DEPARTURE"; trainId: string; stopIndex: number; delaySec: number }
   | { type: "CHANGE_PLATFORM_LIVE"; trainId: string; stopIndex: number; platform: number }
+  | {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE";
+      trainId: string;
+      mode: ManualDriveMode;
+      scope?: ManualOperationScope;
+      durationSec?: number;
+      reason?: string;
+      confirmed?: boolean;
+    }
+  | { type: "CLEAR_ALL_NON_BLOCK" }
+  | { type: "REVERT_ALL_MANUAL_TO_AUTO" }
   | { type: "TOGGLE_MANUAL_MODE"; trainId: string; enabled: boolean }
   | { type: "MANUAL_REVERSE_DIRECTION"; trainId: string }
   | { type: "MANUAL_DRIVE_COMMAND"; trainId: string; command: "proceed" | "stop" }
@@ -479,6 +494,14 @@ export interface TrainRuntimeState {
   manualCommand?: "stop" | "proceed";
   /** 退行運転で前駅ホームへ帰着停車した物理ノードID */
   manualArrivedNodeId?: string;
+  /** 特定列車の手動操作モード（AUTO / 手動進路 / 無閉塞運転） */
+  manualDriveMode?: ManualDriveMode;
+  /** 手動操作の有効スコープ（列車全体 / 次の折返しまで / 次駅到着まで / 時限指定） */
+  manualScope?: ManualOperationScope;
+  /** 時限手動／無閉塞モードの自動失効時刻 [秒] */
+  manualOverrideUntilSec?: number;
+  /** 手動モード適用の理由（監査タイムライン用） */
+  manualOverrideReason?: string;
 }
 
 export interface DepotRuntimeState {

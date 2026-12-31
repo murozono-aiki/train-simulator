@@ -35,6 +35,8 @@ import type {
   DispatchAction,
   Incident,
   IncidentType,
+  ManualDriveMode,
+  ManualOperationScope,
   ParkedTrainset,
   Point2D,
   RouteWaypoint,
@@ -61,6 +63,229 @@ const DEPOT_BUMPER_MARGIN_M = 30;
 const MANUAL_REVERSE_SPEED_LIMIT_KMH = 25;
 const MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH = 25;
 const MANUAL_SUSPENDED_EVAC_SPEED_LIMIT_KMH = 15;
+
+export function getTrainEffectiveManualMode(
+  tr: Pick<TrainRuntimeState, "manualDriveMode" | "manualMode" | "manualSignalOverride">,
+): ManualDriveMode {
+  if (tr.manualDriveMode === "non_block" || tr.manualSignalOverride) return "non_block";
+  if (tr.manualDriveMode === "manual_route" || tr.manualMode) return "manual_route";
+  return "auto";
+}
+
+export function formatManualScopeLabel(
+  scope?: ManualOperationScope,
+  untilSec?: number,
+  nowSec?: number,
+): string {
+  if (scope === "next_station") return "次駅着まで";
+  if (scope === "until_turnback") return "次折返まで";
+  if (scope === "timed") {
+    if (untilSec !== undefined && nowSec !== undefined) {
+      return `残${Math.max(0, Math.ceil(untilSec - nowSec))}秒`;
+    }
+    return "時限指定";
+  }
+  return "列車全体";
+}
+
+export interface TrainManualHazardOverlay {
+  mode: ManualDriveMode;
+  plannedEdgeIds: string[];
+  cautionEdgeIds: string[];
+  occupiedHazardEdges: Array<{ edgeId: string; occupantNumbers: string[]; suspended?: boolean }>;
+  aheadOccupied: boolean;
+}
+
+/**
+ * 手動進路・無閉塞運転中の列車について、予定進路・徐行注意区間・前方在線／不通危険区間を算出する。
+ */
+export function computeTrainManualHazardOverlay(
+  sim: SimulationState,
+  graph: TrackGraph,
+  trainId: string,
+): TrainManualHazardOverlay | null {
+  const train = sim.trains.find((t) => t.trainId === trainId);
+  if (!train || train.cancelled || train.status === "returned" || !train.edgeId) return null;
+  const mode = getTrainEffectiveManualMode(train);
+  if (mode === "auto") return null;
+
+  const { edgeById } = getSimGraphIndex(graph);
+  const plannedEdgeIds: string[] = [];
+  const seen = new Set<string>();
+  const pushEdge = (eid: string) => {
+    if (!seen.has(eid)) {
+      seen.add(eid);
+      plannedEdgeIds.push(eid);
+    }
+  };
+
+  pushEdge(train.edgeId);
+  if (train.manualMode) {
+    let curE = edgeById.get(train.edgeId);
+    let curRev = train.edgeReversed;
+    for (let step = 0; step < 5 && curE; step++) {
+      const next = chooseManualNextEdge(
+        graph,
+        curE,
+        curRev,
+        sim.manualSwitchOverrides,
+        step === 0 ? train.traveledEdges : undefined,
+        Boolean(train.manualReverse),
+      );
+      if (!next || seen.has(next.edge.id)) break;
+      pushEdge(next.edge.id);
+      curE = next.edge;
+      curRev = next.reversed;
+    }
+  } else {
+    const leg = train.legPaths?.[train.currentStopIndex] ?? [];
+    const legIdx = train.currentLegStepIndex ?? 0;
+    let accumM = 0;
+    for (let i = legIdx + 1; i < leg.length && plannedEdgeIds.length < 8; i++) {
+      const eid = leg[i].edgeId;
+      pushEdge(eid);
+      accumM += edgeById.get(eid)?.lengthM ?? 0;
+      if (accumM >= 2200) break;
+    }
+    if (accumM < 1400 && train.legPaths) {
+      for (
+        let sIdx = train.currentStopIndex + 1;
+        sIdx < train.effectiveStops.length - 1 && plannedEdgeIds.length < 8 && accumM < 2200;
+        sIdx++
+      ) {
+        const nextLeg = train.legPaths[sIdx];
+        if (!nextLeg) break;
+        for (const st of nextLeg) {
+          pushEdge(st.edgeId);
+          accumM += edgeById.get(st.edgeId)?.lengthM ?? 0;
+          if (plannedEdgeIds.length >= 8 || accumM >= 2200) break;
+        }
+      }
+    }
+  }
+
+  const cautionEdgeIds: string[] = [];
+  if (mode === "non_block") {
+    let cautionM = 0;
+    for (const eid of plannedEdgeIds) {
+      cautionEdgeIds.push(eid);
+      cautionM += edgeById.get(eid)?.lengthM ?? 0;
+      if (cautionEdgeIds.length >= 3 || cautionM >= 1200) break;
+    }
+  }
+
+  const suspendedEdgeSet = new Set<string>();
+  for (const inc of sim.incidents) {
+    if (!inc.resolved && inc.type === "LINE_SUSPENSION" && (inc.slowLimitKmh ?? 0) === 0) {
+      for (const eid of getIncidentAffectedEdgeIds(inc)) suspendedEdgeSet.add(eid);
+    }
+  }
+
+  const occupantsByEdge = new Map<string, string[]>();
+  for (const other of sim.trains) {
+    if (
+      other.trainId === train.trainId ||
+      other.cancelled ||
+      other.status === "scheduled" ||
+      other.status === "returned" ||
+      !other.edgeId
+    ) {
+      continue;
+    }
+    // 同一エッジ上の場合は進行方向前方にいる他列車のみ危険対象とする
+    if (other.edgeId === train.edgeId) {
+      const delta = !train.edgeReversed
+        ? other.distanceOnEdgeM - train.distanceOnEdgeM
+        : train.distanceOnEdgeM - other.distanceOnEdgeM;
+      if (delta <= 0) continue;
+    }
+    const list = occupantsByEdge.get(other.edgeId) ?? [];
+    list.push(other.number);
+    occupantsByEdge.set(other.edgeId, list);
+  }
+
+  const occupiedHazardEdges: TrainManualHazardOverlay["occupiedHazardEdges"] = [];
+  for (const eid of plannedEdgeIds) {
+    const occ = occupantsByEdge.get(eid) ?? [];
+    const susp = suspendedEdgeSet.has(eid);
+    if (occ.length > 0 || susp) {
+      occupiedHazardEdges.push({ edgeId: eid, occupantNumbers: occ, suspended: susp });
+    }
+  }
+
+  return {
+    mode,
+    plannedEdgeIds,
+    cautionEdgeIds,
+    occupiedHazardEdges,
+    aheadOccupied: occupiedHazardEdges.length > 0,
+  };
+}
+
+function revertTrainManualModeToAuto(
+  train: TrainRuntimeState,
+  graph: TrackGraph,
+  state: SimulationState,
+  reason: string,
+  isAutoRevert: boolean,
+): boolean {
+  const prevMode = getTrainEffectiveManualMode(train);
+  if (prevMode === "auto") return false;
+
+  if (train.manualMode) {
+    if (train.manualReverse) {
+      // 退行中はワープ防止のため自由操縦を維持しつつ、無閉塞のみ安全停止で解除
+      train.manualSignalOverride = false;
+      train.manualDriveMode = "manual_route";
+      train.manualOverrideUntilSec = undefined;
+      train.manualCommand = "stop";
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "warn",
+        `${isAutoRevert ? "[自動復帰]" : "[指令]"} 列車 ${train.number} は退行中のため無閉塞のみ解除し安全停止しました（理由: ${reason}）。`,
+      );
+      return false;
+    }
+    const rec = reconcileTrainLegPathsAfterEdit(train, graph);
+    if (!rec.ok) {
+      train.manualSignalOverride = false;
+      train.manualDriveMode = "manual_route";
+      train.manualOverrideUntilSec = undefined;
+      train.manualCommand = "stop";
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "warn",
+        `${isAutoRevert ? "[自動復帰]" : "[指令]"} 列車 ${train.number} は自動経路へ復帰できないため無閉塞のみ解除し停止しました（${rec.reason}）。`,
+      );
+      return false;
+    }
+    train.legPaths = rec.legPaths;
+    train.currentLegStepIndex = rec.currentLegStepIndex;
+    train.manualMode = false;
+    train.manualCommand = undefined;
+    if (train.status === "stopped" && train.edgeId) {
+      train.status = "running";
+    }
+  }
+
+  train.manualDriveMode = "auto";
+  train.manualSignalOverride = false;
+  train.manualScope = undefined;
+  train.manualOverrideUntilSec = undefined;
+  train.manualOverrideReason = undefined;
+  train.autoOvertakeBypassUntilSec = undefined;
+  train.limitReason = isAutoRevert ? `自動復帰（${reason}）` : "自動運転復帰";
+
+  state.logs = appendLog(
+    state.logs,
+    state.timeSec,
+    "ok",
+    `${isAutoRevert ? "[自動復帰]" : "[指令]"} 列車 ${train.number} を AUTO（既定）へ復帰しました（${reason}）。`,
+  );
+  return true;
+}
 
 function getEdgeExitNodeId(edge: TrackEdge, reversed: boolean): string {
   return reversed ? edge.fromNodeId : edge.toNodeId;
@@ -1582,6 +1807,15 @@ export function stepSimulation(
       const train = workingTrains[wi];
       if (train.cancelled || train.status === "returned") continue;
 
+      // 時限手動オーバーライドの自動復帰チェック
+      if (
+        train.manualOverrideUntilSec !== undefined &&
+        state.timeSec >= train.manualOverrideUntilSec &&
+        getTrainEffectiveManualMode(train) !== "auto"
+      ) {
+        revertTrainManualModeToAuto(train, graph, state, "時限満了", true);
+      }
+
       const stops = train.effectiveStops;
       if (stops.length < 2) {
         train.status = "returned";
@@ -1955,11 +2189,12 @@ export function stepSimulation(
           train.limitReason = surgeInc ? "乗降遅延（旅客集中）" : "停車取扱中";
         }
 
-        // 時刻表と合流線路に基づく自動追抜き待ち（複数本の通過待ちにも対応。手動先発指示で解除可）
+        // 時刻表と合流線路に基づく自動追抜き待ち（複数本の通過待ちにも対応。手動進路/無閉塞/先発指示でバイパス可）
         if (
           state.timeSec >= earliestDepartSec &&
           !emgActive &&
           !train.heldByUser &&
+          getTrainEffectiveManualMode(train) === "auto" &&
           train.currentStopIndex < stops.length - 1 &&
           !(train.autoOvertakeBypassUntilSec && state.timeSec < train.autoOvertakeBypassUntilSec) &&
           state.timeSec < stop.departureSec + 300
@@ -2081,10 +2316,15 @@ export function stepSimulation(
         if (le) remLegDistM += leg[k].stopAtProgressM ?? le.lengthM;
       }
 
+      const effectiveManualMode = getTrainEffectiveManualMode(train);
+      const isNonBlock = effectiveManualMode === "non_block";
+
       const eff = computeEffectiveSpeedLimitKmh({
         edge,
         radiusM: sample.radiusM,
-        signalAspectKmh: authority.signalLimitKmh,
+        signalAspectKmh: isNonBlock
+          ? MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH
+          : authority.signalLimitKmh,
         incidentSlowKmh: authority.incidentSlowKmh,
         passingStation: nextStop.pass && (edge.edgeRole === "platform" || remLegDistM <= 200),
       });
@@ -2110,7 +2350,16 @@ export function stepSimulation(
       const remSchedSec = paceStop.arrivalSec - state.timeSec;
       let targetSpeedKmh = eff.limitKmh;
       let limitReason = eff.reason;
-      if (authority.activeSignalAspect && authority.signalLimitKmh <= eff.limitKmh + 1) {
+      if (isNonBlock) {
+        targetSpeedKmh = Math.min(targetSpeedKmh, MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH);
+        const remTag =
+          train.manualScope === "timed" && train.manualOverrideUntilSec !== undefined
+            ? `・残${Math.max(0, Math.ceil(train.manualOverrideUntilSec - state.timeSec))}秒`
+            : "";
+        limitReason = authority.blockedByIncident
+          ? "支障停止（無閉塞）"
+          : `無閉塞運転（${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}k上限${remTag}）`;
+      } else if (authority.activeSignalAspect && authority.signalLimitKmh <= eff.limitKmh + 1) {
         limitReason =
           authority.activeSignalAspect === "R"
             ? "停止現示(R)"
@@ -2126,11 +2375,11 @@ export function stepSimulation(
         );
         if (approachCap < targetSpeedKmh) {
           targetSpeedKmh = approachCap;
-          limitReason = "停車減速";
+          limitReason = isNonBlock ? `${limitReason} / 停車減速` : "停車減速";
         }
       }
 
-      if (!authority.blockedByIncident && remSchedSec > 8 && train.delaySec <= 15 && paceDistM > 60) {
+      if (!isNonBlock && !authority.blockedByIncident && remSchedSec > 8 && train.delaySec <= 15 && paceDistM > 60) {
         const reqMps = paceDistM / Math.max(6, remSchedSec - 4);
         const pacingKmh = Math.max(28, Math.round(mpsToKmh(reqMps) * 1.12));
         if (pacingKmh < targetSpeedKmh) {
@@ -2140,13 +2389,13 @@ export function stepSimulation(
         }
       }
 
-      train.signalLimitKmh = authority.signalLimitKmh;
+      train.signalLimitKmh = isNonBlock ? MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH : authority.signalLimitKmh;
       train.targetSpeedKmh = targetSpeedKmh;
       train.limitReason = limitReason;
       train.pacingActive = pacingActive;
 
       const decel =
-        authority.blockedByIncident || authority.activeSignalAspect === "R"
+        authority.blockedByIncident || (!isNonBlock && authority.activeSignalAspect === "R")
           ? EMERGENCY_DECEL_MPS2
           : SERVICE_DECEL_MPS2;
       if (train.speedKmh < train.targetSpeedKmh) {
@@ -2160,8 +2409,8 @@ export function stepSimulation(
 
       let moveLeftM = kmhToMps(train.speedKmh) * step;
 
-      // 絶対 SPAD・交差衝突防止ハードクランプ: 赤信号（R）手前 6m / 交差支障手前を絶対に越えない
-      if (authority.redSignalDistM !== undefined) {
+      // 絶対 SPAD・交差衝突防止ハードクランプ: 無閉塞運転時は閉塞信号・交差・無信号分岐を徐行通過可（物理衝突のみ12m手前防護）
+      if (!isNonBlock && authority.redSignalDistM !== undefined) {
         const maxSafeMove = Math.max(0, authority.redSignalDistM - 6);
         if (moveLeftM >= maxSafeMove) {
           moveLeftM = maxSafeMove;
@@ -2171,7 +2420,7 @@ export function stepSimulation(
           train.activeSignalAspect = "R";
         }
       }
-      if (authority.crossingStopDistM !== undefined) {
+      if (!isNonBlock && authority.crossingStopDistM !== undefined) {
         const maxXMove = Math.max(0, authority.crossingStopDistM - 4);
         if (moveLeftM >= maxXMove) {
           moveLeftM = maxXMove;
@@ -2182,16 +2431,21 @@ export function stepSimulation(
         }
       }
       if (authority.obstacleStopDistM !== undefined) {
-        const maxObsMove = Math.max(0, authority.obstacleStopDistM - 4);
-        if (moveLeftM >= maxObsMove) {
-          moveLeftM = maxObsMove;
-          train.speedKmh = 0;
-          train.targetSpeedKmh = 0;
-          train.limitReason = "前方在線・同番線占有（閉塞停止）";
-          train.activeSignalAspect = "R";
+        const safeObsMargin = isNonBlock ? 12 : 4;
+        const maxObsMove = Math.max(0, authority.obstacleStopDistM - safeObsMargin);
+        if (!isNonBlock || authority.obstacleStopDistM <= 20) {
+          if (moveLeftM >= maxObsMove) {
+            moveLeftM = maxObsMove;
+            train.speedKmh = 0;
+            train.targetSpeedKmh = 0;
+            train.limitReason = isNonBlock
+              ? "無閉塞 前方在線近接停止（物理防護）"
+              : "前方在線・同番線占有（閉塞停止）";
+            train.activeSignalAspect = "R";
+          }
         }
       }
-      if (authority.unprotectedTurnoutStopDistM !== undefined) {
+      if (!isNonBlock && authority.unprotectedTurnoutStopDistM !== undefined) {
         const maxUTMove = Math.max(0, authority.unprotectedTurnoutStopDistM - 4);
         if (moveLeftM >= maxUTMove) {
           moveLeftM = maxUTMove;
@@ -2413,6 +2667,39 @@ export function stepSimulation(
         const triggeredStationHold = Boolean(arrivedStop.holdOnArrival);
         if (triggeredStationHold) {
           arrivedStop.holdOnArrival = false;
+        }
+
+        // スコープ条件（次駅着まで／次折返しまで／終着完了）到達時の手動オーバーライド自動復帰
+        if (getTrainEffectiveManualMode(train) !== "auto") {
+          const reachedTerminal = train.currentStopIndex >= stops.length - 1;
+          if (train.manualScope === "next_station" && !arrivedStop.pass) {
+            revertTrainManualModeToAuto(
+              train,
+              graph,
+              state,
+              `次駅「${formatNodeDisplayName(graph, arrivedStop.nodeId)}」到着`,
+              true,
+            );
+          } else if (
+            train.manualScope === "until_turnback" &&
+            (reachedTerminal || arrivedStop.switchback)
+          ) {
+            revertTrainManualModeToAuto(
+              train,
+              graph,
+              state,
+              `折返し「${formatNodeDisplayName(graph, arrivedStop.nodeId)}」到着`,
+              true,
+            );
+          } else if (reachedTerminal) {
+            revertTrainManualModeToAuto(
+              train,
+              graph,
+              state,
+              `終着「${formatNodeDisplayName(graph, arrivedStop.nodeId)}」到着`,
+              true,
+            );
+          }
         }
 
         if (train.currentStopIndex >= stops.length - 1) {
@@ -3371,6 +3658,12 @@ export function applyDispatchAction(
         tr.manualMode = false;
         tr.manualReverse = false;
         tr.manualCommand = undefined;
+        tr.manualDriveMode = "auto";
+        tr.manualSignalOverride = false;
+        tr.manualScope = undefined;
+        tr.manualOverrideUntilSec = undefined;
+        tr.manualOverrideReason = undefined;
+        tr.autoOvertakeBypassUntilSec = undefined;
         for (const inc of state.incidents) {
           if (inc.targetTrainId === tr.trainId && !inc.resolved) {
             inc.resolved = true;
@@ -3543,6 +3836,130 @@ export function applyDispatchAction(
       break;
     }
 
+    case "SET_TRAIN_MANUAL_DRIVE_MODE": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "returned") {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          "[指令] 終了・運休済みの列車は運転モードを変更できません。",
+        );
+        break;
+      }
+      if (action.mode === "auto") {
+        revertTrainManualModeToAuto(tr, graph, state, action.reason ?? "手動解除", false);
+        break;
+      }
+      if (action.mode === "manual_route") {
+        const scope: ManualOperationScope = action.scope ?? "until_turnback";
+        tr.manualDriveMode = "manual_route";
+        tr.manualSignalOverride = false;
+        tr.manualScope = scope;
+        if (scope === "timed") {
+          const dur = Math.max(15, Math.min(1800, Math.round(action.durationSec ?? 180)));
+          tr.manualOverrideUntilSec = state.timeSec + dur;
+        } else {
+          tr.manualOverrideUntilSec = undefined;
+        }
+        tr.manualOverrideReason = action.reason;
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "info",
+          `[指令] 列車 ${tr.number} を 手動進路 へ切替（スコープ: ${formatManualScopeLabel(scope, tr.manualOverrideUntilSec, state.timeSec)}${action.reason ? ` / ${action.reason}` : ""}）。`,
+        );
+        break;
+      }
+      // action.mode === "non_block"
+      if (!action.confirmed) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `[指令拒否] 列車 ${tr.number} の無閉塞運転には「閉塞信号無視・衝突リスクあり」の確認が必要です。`,
+        );
+        break;
+      }
+      if (tr.speedKmh > MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH + 0.5) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `[指令拒否] 列車 ${tr.number} は走行速度 ${Math.round(tr.speedKmh)}km/h のため無閉塞運転へ切替不可（25km/h以下または停車中のみ可）。`,
+        );
+        break;
+      }
+      const scope: ManualOperationScope = action.scope ?? "timed";
+      tr.manualDriveMode = "non_block";
+      tr.manualSignalOverride = true;
+      tr.manualScope = scope;
+      if (scope === "timed") {
+        const dur = Math.max(15, Math.min(1800, Math.round(action.durationSec ?? 180)));
+        tr.manualOverrideUntilSec = state.timeSec + dur;
+      } else {
+        tr.manualOverrideUntilSec = undefined;
+      }
+      tr.manualOverrideReason = action.reason ?? "閉塞支障・手動誘導";
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "warn",
+        `[指令] 列車 ${tr.number} を 無閉塞運転（${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h上限）へ切替（スコープ: ${formatManualScopeLabel(scope, tr.manualOverrideUntilSec, state.timeSec)} / 閉塞信号無視・衝突注意）。`,
+      );
+      break;
+    }
+
+    case "CLEAR_ALL_NON_BLOCK": {
+      let cleared = 0;
+      for (const tr of state.trains) {
+        if (tr.cancelled || tr.status === "returned") continue;
+        if (getTrainEffectiveManualMode(tr) !== "non_block") continue;
+        if (tr.manualMode) {
+          tr.manualSignalOverride = false;
+          tr.manualDriveMode = "manual_route";
+          tr.manualOverrideUntilSec = undefined;
+        } else {
+          tr.manualDriveMode = "auto";
+          tr.manualSignalOverride = false;
+          tr.manualScope = undefined;
+          tr.manualOverrideUntilSec = undefined;
+          tr.manualOverrideReason = undefined;
+          tr.autoOvertakeBypassUntilSec = undefined;
+          tr.limitReason = "無閉塞一括解除";
+        }
+        cleared++;
+      }
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        cleared > 0 ? "ok" : "info",
+        cleared > 0
+          ? `[指令] 無閉塞運転を一括解除しました（${cleared}本）。`
+          : "[指令] 無閉塞運転中の列車はありません。",
+      );
+      break;
+    }
+
+    case "REVERT_ALL_MANUAL_TO_AUTO": {
+      let reverted = 0;
+      let keptReversing = 0;
+      for (const tr of state.trains) {
+        if (tr.cancelled || tr.status === "returned") continue;
+        if (getTrainEffectiveManualMode(tr) === "auto") continue;
+        const ok = revertTrainManualModeToAuto(tr, graph, state, "全自動復帰", false);
+        if (ok) reverted++;
+        else keptReversing++;
+      }
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        keptReversing > 0 ? "warn" : "ok",
+        `[指令] 全自動復帰を実行しました（復帰 ${reverted}本${keptReversing > 0 ? ` / 退行・経路未接続で停止維持 ${keptReversing}本` : ""}）。`,
+      );
+      break;
+    }
+
     case "TOGGLE_MANUAL_MODE": {
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) {
@@ -3551,10 +3968,12 @@ export function applyDispatchAction(
       }
       if (action.enabled) {
         tr.manualMode = true;
+        tr.manualDriveMode = tr.manualSignalOverride ? "non_block" : "manual_route";
+        tr.manualScope = tr.manualScope ?? "train";
         tr.manualCommand = "stop";
         tr.heldByUser = false;
         tr.limitReason = "手動運転モード（停止・指示待ち）";
-        state.logs = appendLog(state.logs, state.timeSec, "info", `列車 ${tr.number} を手動特殊運転モードへ切替しました。`);
+        state.logs = appendLog(state.logs, state.timeSec, "info", `[指令] 列車 ${tr.number} を手動特殊運転モードへ切替しました。`);
       } else {
         if (tr.manualReverse) {
           state.logs = appendLog(
@@ -3578,11 +3997,16 @@ export function applyDispatchAction(
         tr.manualMode = false;
         tr.manualCommand = undefined;
         tr.manualSignalOverride = false;
+        tr.manualDriveMode = "auto";
+        tr.manualScope = undefined;
+        tr.manualOverrideUntilSec = undefined;
+        tr.manualOverrideReason = undefined;
+        tr.autoOvertakeBypassUntilSec = undefined;
         tr.legPaths = rec.legPaths;
         tr.currentLegStepIndex = rec.currentLegStepIndex;
         tr.status = "running";
         tr.limitReason = "自動運転復帰";
-        state.logs = appendLog(state.logs, state.timeSec, "ok", `列車 ${tr.number} を自動運転モードへ復帰しました。`);
+        state.logs = appendLog(state.logs, state.timeSec, "ok", `[指令] 列車 ${tr.number} を自動運転モードへ復帰しました。`);
       }
       break;
     }
@@ -3596,6 +4020,8 @@ export function applyDispatchAction(
         break;
       }
       tr.manualMode = true;
+      tr.manualDriveMode = tr.manualSignalOverride ? "non_block" : "manual_route";
+      tr.manualScope = tr.manualScope ?? "train";
       tr.manualReverse = !tr.manualReverse;
       tr.manualCommand = "stop";
       tr.heldByUser = false;
@@ -3608,7 +4034,7 @@ export function applyDispatchAction(
         state.logs,
         state.timeSec,
         "info",
-        `列車 ${tr.number} の進行方向を${tr.manualReverse ? `退行（逆走・自動${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限）` : "順方向"}へ反転しました（エンド交換・ワープなし）。`,
+        `[指令] 列車 ${tr.number} の進行方向を${tr.manualReverse ? `退行（逆走・自動${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限）` : "順方向"}へ反転しました（エンド交換・ワープなし）。`,
       );
       break;
     }
@@ -3617,6 +4043,7 @@ export function applyDispatchAction(
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) break;
       tr.manualMode = true;
+      tr.manualDriveMode = tr.manualSignalOverride ? "non_block" : "manual_route";
       tr.manualCommand = action.command;
       tr.heldByUser = false;
       if (action.command === "proceed" && !tr.faulted) {
@@ -3625,11 +4052,11 @@ export function applyDispatchAction(
           state.logs,
           state.timeSec,
           "info",
-          `列車 ${tr.number} に手動発車（${tr.manualReverse ? `退行 ${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限` : tr.manualSignalOverride ? `無閉塞 ${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限` : "手動運転"}）を指令しました。`,
+          `[指令] 列車 ${tr.number} に手動発車（${tr.manualReverse ? `退行 ${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限` : tr.manualSignalOverride ? `無閉塞 ${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限` : "手動運転"}）を指令しました。`,
         );
       } else {
         tr.limitReason = "手動停止指令";
-        state.logs = appendLog(state.logs, state.timeSec, "info", `列車 ${tr.number} に手動停止を指令しました。`);
+        state.logs = appendLog(state.logs, state.timeSec, "info", `[指令] 列車 ${tr.number} に手動停止を指令しました。`);
       }
       break;
     }
@@ -3639,13 +4066,15 @@ export function applyDispatchAction(
       if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned") break;
       tr.manualMode = true;
       tr.manualSignalOverride = action.enabled;
+      tr.manualDriveMode = action.enabled ? "non_block" : "manual_route";
+      tr.manualScope = tr.manualScope ?? "train";
       state.logs = appendLog(
         state.logs,
         state.timeSec,
         action.enabled ? "warn" : "ok",
         action.enabled
-          ? `列車 ${tr.number} に信号無視（無閉塞運転・自動${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限）を許可しました。`
-          : `列車 ${tr.number} の信号無視許可を解除しました。`,
+          ? `[指令] 列車 ${tr.number} に信号無視（無閉塞運転・自動${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限）を許可しました。`
+          : `[指令] 列車 ${tr.number} の信号無視許可を解除しました。`,
       );
       break;
     }

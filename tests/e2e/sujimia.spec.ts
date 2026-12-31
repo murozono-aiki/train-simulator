@@ -579,6 +579,58 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     expect(scrollAfter).toBeGreaterThanOrEqual(scrollBefore - 20);
   });
 
+  test("v1.7.0: 4ブロック指令パネル・手動進路/無閉塞ガードレール・トップバー手動件数と一括解除", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 初期状態でトップバーに手動件数ボタン（手動: 0本）が表示されること
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+
+    // 運行整理タブへ切替
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 4ブロック構成が全て表示されること
+    await expect(page.locator('[data-dispatch-block="depart-stop"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="stop-pass"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="manual-mode"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="schedule-ops"]')).toBeVisible();
+
+    // Block 1: 延発 +3分ボタンが動作すること
+    await page.locator('button[data-detail-delay="180"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("+3分");
+
+    // Block 2: 臨時通過 / 臨時停車ボタンが表示されていること
+    await expect(page.locator("#sel-dispatch-stop-mod")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-extra-stop")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-skip-stop")).toBeVisible();
+
+    // Block 3: 手動進路へ切替 → トップバー件数と集約バーが更新されること
+    await page.locator("#btn-mode-manual-route").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 1本");
+    await expect(page.locator("#dispatch-manual-summary")).toContainText("手動制御中 1本");
+
+    // Block 3: 無閉塞クリック → 段階的ガードレール確認パネルが表示されること
+    await page.locator("#btn-mode-non-block").click();
+    await expect(page.locator("#dispatch-nonblock-confirm")).toBeVisible();
+    await expect(page.locator("#dispatch-nonblock-confirm")).toContainText("閉塞信号無視・衝突リスクあり");
+
+    // 初期状態は停車中（0 km/h）のため実行ボタンが有効 → 無閉塞へ切替
+    await expect(page.locator("#btn-confirm-nonblock")).toBeEnabled();
+    await page.locator("#btn-confirm-nonblock").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("無閉塞 1");
+
+    // 集約バー「無閉塞のみ一括解除」で解除されること
+    await page.locator("#btn-clear-all-nonblock").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+
+    // 再度手動進路にして「全自動復帰」で全解除されること
+    await page.locator("#btn-mode-manual-route").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 1本");
+    await page.locator("#btn-revert-all-manual").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

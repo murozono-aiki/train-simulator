@@ -79,7 +79,23 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
       expect(computeRoutePathWithWaypoints(graph, ep.id, eastPrevIn.id, [], { allowSwitchback: false })).toBeTruthy();
     }
 
+    // v1.7.0: 途中駅に折返し中線（2面3線）および途中駅渡り線（シーサス）が生成されること
+    const midMainStations = mainStations.slice(1, -1);
+    const midTurnbackStations = midMainStations.filter((s) => s.trackCount === 3);
+    expect(midTurnbackStations.length).toBeGreaterThanOrEqual(2);
+    const crossoverEdges = graph.edges.filter((e) => e.edgeRole === "crossover");
+    expect(crossoverEdges.length).toBeGreaterThanOrEqual(10);
+
     const tt = autoGenerateTimetable(dm, graph, { density: "urban-dense", daytimeHeadwayMin: 8 });
+    // v1.7.0: 途中駅折返し中線を通常運行（区間普通）で実際に使用していること
+    const midTurnbackNodeIds = new Set(midTurnbackStations.flatMap((s) => s.nodeIds));
+    const midShortTurnTrains = tt.trains.filter(
+      (t) =>
+        !t.isDeadhead &&
+        (midTurnbackNodeIds.has(t.stops[0]?.nodeId ?? "") ||
+          midTurnbackNodeIds.has(t.stops[t.stops.length - 1]?.nodeId ?? "")),
+    );
+    expect(midShortTurnTrains.length).toBeGreaterThanOrEqual(4);
     const daytimeTrains = tt.trains.filter((t) => {
       const h = (t.stops[0]?.departureSec ?? 0) / 3600;
       return h >= 10 && h < 16;
@@ -152,6 +168,34 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
       }
     }
     expect(sawNonHorizontal).toBe(true);
+  });
+
+  it("generates intermediate turnback middle track, intermediate crossovers, and normal-service short-turn trains on standard 8-station network (v1.7.0)", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+
+    const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"));
+    const mainSorted = [...groups].sort((a, b) => a.km - b.km);
+    const mid3Track = mainSorted.slice(1, -1).filter((s) => s.trackCount === 3);
+    expect(mid3Track.length).toBeGreaterThanOrEqual(1);
+
+    // 両端ターミナル＋途中駅渡り線で合計 6 本以上の crossover エッジが存在すること
+    const crossovers = graph.edges.filter((e) => e.edgeRole === "crossover");
+    expect(crossovers.length).toBeGreaterThanOrEqual(6);
+
+    // 途中駅中線（2番線）を発着する通常運行の区間普通が生成され、致命競合 0 であること
+    const midNodeIds = new Set(mid3Track.flatMap((s) => s.nodeIds));
+    const midShuttles = tt.trains.filter(
+      (t) =>
+        !t.isDeadhead &&
+        (midNodeIds.has(t.stops[0]?.nodeId ?? "") || midNodeIds.has(t.stops[t.stops.length - 1]?.nodeId ?? "")),
+    );
+    expect(midShuttles.length).toBeGreaterThanOrEqual(4);
+    const conflicts = detectNetworkConflicts(graph, tt);
+    expect(conflicts.filter((c) => c.severity === "fatal")).toHaveLength(0);
+    expect(conflicts.filter((c) => c.kind === "depot_slot_overlap")).toHaveLength(0);
+    expect(conflicts.filter((c) => c.kind === "trainset_warp")).toHaveLength(0);
   });
 
   it("uses parametricOnly .tnet serialization to shrink JSON and restores grids seamlessly", async () => {

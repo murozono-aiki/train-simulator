@@ -21,7 +21,9 @@ import {
   computeOperationReport,
   createInitialSimulationState,
   fastForwardSimulationTo,
+  formatManualScopeLabel,
   getSwitchBranchOptions,
+  getTrainEffectiveManualMode,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
   stepSimulation,
@@ -90,6 +92,8 @@ import type {
   DispatchAction,
   EdgeRole,
   IncidentType,
+  ManualDriveMode,
+  ManualOperationScope,
   PatternTimetableRule,
   Point2D,
   RouteWaypoint,
@@ -249,6 +253,11 @@ class SujimiaApp {
   private dispatchTurnbackDestNodeId = "";
   private dispatchTurnbackDepHm = "";
   private dispatchTurnbackClass: TrainClass = "local";
+  private dispatchStopModIdx: number | null = null;
+  private dispatchManualScope: ManualOperationScope = "until_turnback";
+  private dispatchManualDurationSec = 180;
+  private dispatchNonBlockConfirmTrainId: string | null = null;
+  private lastAutoRevertLogKey = "";
   private dispatchStructuralKey = "";
   private lastSnapshotMinute = -1;
   private lastActionSnapshotWallMs = 0;
@@ -1400,6 +1409,21 @@ class SujimiaApp {
         const curMin = Math.floor(this.simState.timeSec / 60);
         if (this.lastSnapshotMinute < 0 || curMin - this.lastSnapshotMinute >= 10) {
           this.captureSimSnapshot("定期");
+        }
+        // 自動復帰ログが発生したらバナー通知＋表示更新
+        const logs = this.simState.logs;
+        for (let li = logs.length - 1; li >= Math.max(0, logs.length - 5); li--) {
+          const entry = logs[li];
+          if (entry.message.startsWith("[自動復帰]")) {
+            const k = `${entry.timeSec}:${entry.message}`;
+            if (k !== this.lastAutoRevertLogKey) {
+              this.lastAutoRevertLogKey = k;
+              this.setBanner(entry.message, entry.level === "warn" ? "warn" : "ok");
+              if (this.isViewVisible("dispatch")) this.renderDispatchPane();
+              if (this.isViewVisible("diagram")) this.refreshDiagramDynamicOnly();
+            }
+            break;
+          }
         }
       }
       this.updateTopbarLiveValues();
@@ -2855,6 +2879,50 @@ class SujimiaApp {
     this.renderBottomPane();
   }
 
+  private getManualTrainSummary(sim: SimulationState | null): {
+    manualTrains: SimulationState["trains"];
+    manualRouteCount: number;
+    nonBlockCount: number;
+    total: number;
+  } {
+    if (!sim) return { manualTrains: [], manualRouteCount: 0, nonBlockCount: 0, total: 0 };
+    const manualTrains: SimulationState["trains"] = [];
+    let manualRouteCount = 0;
+    let nonBlockCount = 0;
+    for (const t of sim.trains) {
+      if (t.cancelled || t.status === "returned") continue;
+      const mode = getTrainEffectiveManualMode(t);
+      if (mode === "non_block") {
+        nonBlockCount++;
+        manualTrains.push(t);
+      } else if (mode === "manual_route") {
+        manualRouteCount++;
+        manualTrains.push(t);
+      }
+    }
+    return { manualTrains, manualRouteCount, nonBlockCount, total: manualTrains.length };
+  }
+
+  private formatModeBadgeText(tr: SimulationState["trains"][number], nowSec: number): {
+    mode: ManualDriveMode;
+    text: string;
+    cls: string;
+  } {
+    const mode = getTrainEffectiveManualMode(tr);
+    if (mode === "non_block") {
+      const sc = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, nowSec);
+      return { mode, text: `無閉塞 25k・${sc}`, cls: "danger" };
+    }
+    if (tr.manualReverse) {
+      return { mode, text: "退行 25k", cls: "warn" };
+    }
+    if (mode === "manual_route") {
+      const sc = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, nowSec);
+      return { mode, text: `手動進路・${sc}`, cls: "warn" };
+    }
+    return { mode: "auto", text: "AUTO", cls: "ok" };
+  }
+
   private updateTopbarLiveValues() {
     const sim = this.simState;
     if (!sim) return;
@@ -2866,12 +2934,25 @@ class SujimiaApp {
     if (delayEl) {
       delayEl.textContent = `${Math.round(sim.kpi.avgDelaySec / 60)}分${Math.round(sim.kpi.avgDelaySec % 60)}秒`;
     }
+    const manBtn = this.root.querySelector("#btn-topbar-manual-count") as HTMLButtonElement | null;
+    if (manBtn) {
+      const ms = this.getManualTrainSummary(sim);
+      manBtn.textContent =
+        ms.total === 0
+          ? "手動: 0本"
+          : ms.nonBlockCount > 0
+            ? `手動: ${ms.total}本（無閉塞 ${ms.nonBlockCount}）`
+            : `手動: ${ms.total}本`;
+      manBtn.classList.toggle("is-danger", ms.nonBlockCount > 0);
+      manBtn.classList.toggle("is-warn", ms.total > 0 && ms.nonBlockCount === 0);
+    }
   }
 
   private renderTopbar() {
     const el = this.root.querySelector("#topbar")!;
     const evalRes = this.getEval();
     const sim = this.simState;
+    const ms = this.getManualTrainSummary(sim);
 
     const phase1Tag = evalRes.isPhase1Complete
       ? `<span class="status-tag ok" data-testid="phase1-badge">ダイヤ目標達成</span>`
@@ -2882,6 +2963,14 @@ class SujimiaApp {
       : (sim?.kpi.activeIncidentCount ?? 0) > 0
         ? `<span class="status-tag danger" data-testid="phase2-badge">支障${sim?.kpi.activeIncidentCount}</span>`
         : "";
+
+    const manualCountLabel =
+      ms.total === 0
+        ? "手動: 0本"
+        : ms.nonBlockCount > 0
+          ? `手動: ${ms.total}本（無閉塞 ${ms.nonBlockCount}）`
+          : `手動: ${ms.total}本`;
+    const manualBtnCls = ms.nonBlockCount > 0 ? "is-danger" : ms.total > 0 ? "is-warn" : "";
 
     el.innerHTML = `
       <div class="topbar-left">
@@ -2895,6 +2984,7 @@ class SujimiaApp {
         <span class="stat-inline">平均遅延 <strong id="kpi-delay">${Math.round((sim?.kpi.avgDelaySec ?? 0) / 60)}分${Math.round((sim?.kpi.avgDelaySec ?? 0) % 60)}秒</strong></span>
         ${phase1Tag}
         ${phase2Tag}
+        <button type="button" id="btn-topbar-manual-count" class="topbar-manual-btn ${manualBtnCls}" title="手動進路・無閉塞運転中の列車一覧と一括解除へ移動">${manualCountLabel}</button>
       </div>
 
       <div class="topbar-right">
@@ -2937,6 +3027,15 @@ class SujimiaApp {
     el.querySelector("#btn-wf-track")?.addEventListener("click", () => this.applyWorkflowPreset("track"));
     el.querySelector("#btn-wf-timetable")?.addEventListener("click", () => this.applyWorkflowPreset("timetable"));
     el.querySelector("#btn-wf-dispatch")?.addEventListener("click", () => this.applyWorkflowPreset("dispatch"));
+    el.querySelector("#btn-topbar-manual-count")?.addEventListener("click", () => {
+      if (!this.isViewVisible("dispatch")) {
+        this.applyWorkflowPreset("dispatch");
+      } else {
+        this.renderDispatchPane();
+      }
+      const summaryEl = this.getPanelEl("dispatch")?.querySelector("#dispatch-manual-summary");
+      summaryEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
     el.querySelector("#btn-shortcuts")?.addEventListener("click", () => this.toggleShortcutsModal());
 
     el.querySelector("#btn-undo")?.addEventListener("click", () => this.undo());
@@ -5525,7 +5624,7 @@ class SujimiaApp {
     const trKey = sim.trains
       .map(
         (t) =>
-          `${t.trainId}:${t.status}:${t.cancelled ? 1 : 0}:${t.heldByUser ? 1 : 0}:${t.faulted ? 1 : 0}:${t.manualMode ? 1 : 0}:${t.manualReverse ? 1 : 0}:${t.manualSignalOverride ? 1 : 0}:${t.manualCommand ?? ""}:${t.manualArrivedNodeId ?? ""}:${t.currentStopIndex}:${t.effectiveStops.length}:${t.effectiveStops.map((s) => (s.holdOnArrival ? "H" : ".")).join("")}`,
+          `${t.trainId}:${t.status}:${t.cancelled ? 1 : 0}:${t.heldByUser ? 1 : 0}:${t.faulted ? 1 : 0}:${t.manualDriveMode ?? "auto"}:${t.manualScope ?? ""}:${t.manualMode ? 1 : 0}:${t.manualReverse ? 1 : 0}:${t.manualSignalOverride ? 1 : 0}:${t.manualCommand ?? ""}:${t.manualArrivedNodeId ?? ""}:${t.currentStopIndex}:${t.effectiveStops.length}:${t.effectiveStops.map((s) => `${s.holdOnArrival ? "H" : "."}${s.pass ? "P" : "S"}${s.platform ?? ""}`).join("")}`,
       )
       .join("|");
     const sigKey = Object.entries(sim.manualSignalOverrides ?? {})
@@ -5536,14 +5635,20 @@ class SujimiaApp {
       .map(([k, v]) => `${k}=${v}`)
       .sort()
       .join(",");
-    return `${sim.trains.length}#${incKey}#${sigKey}#${swKey}#${trKey}`;
+    return `${sim.trains.length}#${this.dispatchNonBlockConfirmTrainId ?? ""}#${incKey}#${sigKey}#${swKey}#${trKey}`;
   }
 
   private formatDispatchStatusCell(tr: SimulationState["trains"][number]): string {
+    const nowSec = this.simState?.timeSec ?? 0;
     const flags: string[] = [];
-    if (tr.manualMode) flags.push("手動");
-    if (tr.manualReverse) flags.push("退行");
-    if (tr.manualSignalOverride) flags.push("信号無視");
+    const mode = getTrainEffectiveManualMode(tr);
+    if (mode === "non_block") {
+      flags.push(`無閉塞:${formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, nowSec)}`);
+    } else if (tr.manualReverse) {
+      flags.push("退行25k");
+    } else if (mode === "manual_route") {
+      flags.push(`手動進路:${formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, nowSec)}`);
+    }
     if (tr.effectiveStops.some((s, idx) => idx >= tr.currentStopIndex && s.holdOnArrival)) {
       flags.push("先駅抑止");
     }
@@ -5595,8 +5700,23 @@ class SujimiaApp {
       if (tr) {
         const delayMin = Math.floor(tr.delaySec / 60);
         detailStatus.textContent = `${this.formatDispatchStatusCell(tr)} / ${Math.round(tr.speedKmh)} km/h / ${delayMin >= 1 ? `+${delayMin}分` : "定時"}`;
+        const modeBadge = el.querySelector<HTMLElement>("#dispatch-detail-mode-badge");
+        if (modeBadge) {
+          const mb = this.formatModeBadgeText(tr, sim.timeSec);
+          modeBadge.textContent = mb.text;
+          modeBadge.className = `status-tag ${mb.cls}`;
+        }
       }
     }
+    // 手動サマリーバー内の時限カウントダウンも軽量更新
+    el.querySelectorAll<HTMLElement>("[data-manual-chip-badge]").forEach((badgeEl) => {
+      const tid = badgeEl.dataset.manualChipBadge;
+      if (!tid) return;
+      const tr = byId.get(tid);
+      if (!tr) return;
+      const mb = this.formatModeBadgeText(tr, sim.timeSec);
+      badgeEl.textContent = mb.text;
+    });
 
     const logList = el.querySelector<HTMLUListElement>("ul.log-list");
     if (logList && logList.dataset.logCount !== String(sim.logs.length)) {
@@ -5871,6 +5991,61 @@ class SujimiaApp {
 
         const delayMin = Math.floor(tr.delaySec / 60);
         const canReverseNow = tr.speedKmh <= 0.5 && !tr.cancelled && tr.status !== "returned";
+        const modeInfo = this.formatModeBadgeText(tr, sim.timeSec);
+        const isActiveTrain = !tr.cancelled && tr.status !== "returned";
+        const nonBlockSpeedOk = tr.speedKmh <= 25.5;
+
+        // 2B) 停車・通過系（次駅以降の途中駅候補）
+        const minModIdx = Math.max(1, tr.currentStopIndex + 1);
+        const stopModOptions = tr.effectiveStops
+          .map((st, idx) => ({ st, idx }))
+          .filter(({ idx }) => idx >= minModIdx && idx < tr.effectiveStops.length - 1);
+        const activeStopModIdx =
+          this.dispatchStopModIdx !== null && stopModOptions.some((o) => o.idx === this.dispatchStopModIdx)
+            ? this.dispatchStopModIdx
+            : (stopModOptions[0]?.idx ?? -1);
+        this.dispatchStopModIdx = activeStopModIdx >= 0 ? activeStopModIdx : null;
+        const selectedModStop = activeStopModIdx >= 0 ? tr.effectiveStops[activeStopModIdx] : undefined;
+        const stopModOptHtml = stopModOptions.length
+          ? stopModOptions
+              .map(
+                ({ st, idx }) =>
+                  `<option value="${idx}" ${idx === activeStopModIdx ? "selected" : ""}>${escapeHtml(formatStopShortLabel(st.nodeId))}（${formatHm(st.arrivalSec)}・${st.pass ? "現在:通過" : "現在:停車"}）</option>`,
+              )
+              .join("")
+          : `<option value="">変更可能な次駅以降なし</option>`;
+
+        // 次停車駅の番線変更オプション（Block 2 内に統合）
+        const detailNextStopIdx = Math.min(
+          tr.effectiveStops.length - 1,
+          tr.status === "running" ? tr.currentStopIndex + 1 : Math.max(0, tr.currentStopIndex),
+        );
+        const detailNextStop = tr.effectiveStops[detailNextStopIdx];
+        const detailNextNode = detailNextStop ? nodeById.get(detailNextStop.nodeId) : undefined;
+        const detailNextGroup = detailNextNode?.stationGroupId
+          ? groups.find((g) => g.id === detailNextNode.stationGroupId)
+          : undefined;
+        const detailPlatControlHtml =
+          isActiveTrain && detailNextStop && detailNextGroup && detailNextGroup.trackCount > 1
+            ? (() => {
+                const isStoppedHere = tr.status === "stopped" && detailNextStopIdx === tr.currentStopIndex;
+                const opts = Array.from({ length: detailNextGroup.trackCount }, (_, i) => {
+                  const pNum = i + 1;
+                  const chk = isStoppedHere
+                    ? { ok: false, reason: "すでにホームへ入線・停車中です。" }
+                    : canChangePlatformLive(sim, this.trackGraph, tr.trainId, detailNextStopIdx, pNum);
+                  return `<option value="${pNum}" ${detailNextStop.platform === pNum ? "selected" : ""} ${!chk.ok && detailNextStop.platform !== pNum ? `disabled title="${escapeHtml(chk.reason ?? "変更不可")}"` : ""}>${pNum}番線${!chk.ok && detailNextStop.platform !== pNum ? "×" : ""}</option>`;
+                }).join("");
+                return `<div class="btn-row" style="margin-top:2px">
+                  <span style="font-size:0.71rem;color:var(--ink-muted)">次駅番線（${escapeHtml(detailNextGroup.name)}）:</span>
+                  <select id="sel-detail-live-plat" data-stop-idx="${detailNextStopIdx}" ${isStoppedHere ? "disabled" : ""}>${opts}</select>
+                </div>`;
+              })()
+            : "";
+
+        const showNonBlockConfirm = this.dispatchNonBlockConfirmTrainId === tr.trainId && modeInfo.mode !== "non_block";
+        const effectiveScope: ManualOperationScope =
+          modeInfo.mode !== "auto" && tr.manualScope ? tr.manualScope : this.dispatchManualScope;
 
         detailCardHtml = `
           <section id="dispatch-detail-card" class="dispatch-detail-card" aria-label="選択列車の詳細運転整理">
@@ -5878,30 +6053,114 @@ class SujimiaApp {
               <div class="btn-row">
                 <strong>対象列車</strong>
                 <select id="sel-dispatch-train" aria-label="運転整理対象列車">${trainSelectOpts}</select>
+                <span id="dispatch-detail-mode-badge" class="status-tag ${modeInfo.cls}">${escapeHtml(modeInfo.text)}</span>
                 <span id="dispatch-detail-status" data-train-id="${escapeHtml(tr.trainId)}" class="num" style="color:var(--ink-muted)">
                   ${escapeHtml(this.formatDispatchStatusCell(tr))} / ${Math.round(tr.speedKmh)} km/h / ${delayMin >= 1 ? `+${delayMin}分` : "定時"}
                 </span>
               </div>
               <div class="btn-row">
+                ${
+                  modeInfo.mode !== "auto"
+                    ? `<button type="button" id="btn-dispatch-quick-auto" class="primary" title="この列車をAUTO（既定）へ戻し、待避バイパス等も解除">AUTOへ復帰</button>`
+                    : ""
+                }
                 <button type="button" id="btn-dispatch-focus-map" title="マップ上でこの列車を選択・強調">マップ強調</button>
               </div>
             </div>
-            <div class="dispatch-detail-grid">
-              <div class="dispatch-subbox">
+            <div class="dispatch-detail-grid dispatch-4block-grid">
+              <div class="dispatch-subbox" data-dispatch-block="depart-stop">
                 <div class="dispatch-subbox-title">
-                  <span>先の駅での抑止予約</span>
-                  <button type="button" id="btn-dispatch-hold-now">${tr.heldByUser ? "即時抑止解除" : "即時抑止"}</button>
+                  <span>① 発車・停止系（延発 / 抑止）</span>
+                  <button type="button" id="btn-dispatch-hold-now" class="${tr.heldByUser ? "primary" : ""}" ${!isActiveTrain ? "disabled" : ""}>${tr.heldByUser ? "抑止解除" : "抑止"}</button>
+                </div>
+                <div class="btn-row">
+                  <span style="font-size:0.71rem;color:var(--ink-muted)">延発:</span>
+                  <button type="button" data-detail-delay="60" ${!isActiveTrain ? "disabled" : ""}>+1分</button>
+                  <button type="button" data-detail-delay="120" ${!isActiveTrain ? "disabled" : ""}>+2分</button>
+                  <button type="button" data-detail-delay="180" ${!isActiveTrain ? "disabled" : ""}>+3分</button>
+                  <button type="button" data-detail-delay="300" ${!isActiveTrain ? "disabled" : ""}>+5分</button>
                 </div>
                 <div class="btn-row">
                   <select id="sel-dispatch-hold-stop" aria-label="抑止予約駅" style="flex:1">${holdStopOptHtml}</select>
-                  <button type="button" id="btn-dispatch-hold-at-station" ${holdStopOptions.length === 0 || tr.cancelled ? "disabled" : ""}>指定駅で抑止予約</button>
+                  <button type="button" id="btn-dispatch-hold-at-station" ${holdStopOptions.length === 0 || !isActiveTrain ? "disabled" : ""}>先駅抑止予約</button>
                 </div>
-                ${scheduledHoldChips ? `<div class="dispatch-chip-row">${scheduledHoldChips}</div>` : `<span style="color:var(--ink-muted);font-size:0.71rem">指定駅へ到着したタイミングで自動停車・抑止します。</span>`}
+                ${scheduledHoldChips ? `<div class="dispatch-chip-row">${scheduledHoldChips}</div>` : `<span style="color:var(--ink-muted);font-size:0.7rem">指定駅到着時に自動停止・抑止します。</span>`}
               </div>
 
-              <div class="dispatch-subbox">
+              <div class="dispatch-subbox" data-dispatch-block="stop-pass">
                 <div class="dispatch-subbox-title">
-                  <span>先駅での山切り・折返し運用割当</span>
+                  <span>② 停車・通過系（次駅以降の臨時変更）</span>
+                </div>
+                <div class="btn-row">
+                  <select id="sel-dispatch-stop-mod" aria-label="臨時停車・通過の対象駅" style="flex:1">${stopModOptHtml}</select>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="btn-dispatch-extra-stop" ${!isActiveTrain || !selectedModStop || !selectedModStop.pass ? "disabled" : ""}>臨時停車</button>
+                  <button type="button" id="btn-dispatch-skip-stop" ${!isActiveTrain || !selectedModStop || selectedModStop.pass || selectedModStop.switchback ? "disabled" : ""}>臨時通過</button>
+                </div>
+                ${detailPlatControlHtml || `<span style="color:var(--ink-muted);font-size:0.7rem">変更はスジ図・時刻表へ即時反映されます。</span>`}
+              </div>
+
+              <div class="dispatch-subbox" data-dispatch-block="manual-mode">
+                <div class="dispatch-subbox-title">
+                  <span>③ 運転モード・保安装置（特定列車手動）</span>
+                  <span class="status-tag ${modeInfo.cls}">${escapeHtml(modeInfo.text)}</span>
+                </div>
+                <div class="btn-row">
+                  <span class="mode-segment-group" role="group" aria-label="運転モード切替">
+                    <button type="button" id="btn-mode-auto" class="${modeInfo.mode === "auto" ? "active" : ""}" ${!isActiveTrain ? "disabled" : ""}>AUTO</button>
+                    <button type="button" id="btn-mode-manual-route" class="${modeInfo.mode === "manual_route" ? "active" : ""}" ${!isActiveTrain ? "disabled" : ""} title="閉塞遵守のまま手動進路・自動待避バイパス">手動進路</button>
+                    <button type="button" id="btn-mode-non-block" class="${modeInfo.mode === "non_block" ? "danger active" : ""}" ${!isActiveTrain ? "disabled" : ""} title="閉塞信号を無視して25km/h上限で進入（要確認）">無閉塞 25k</button>
+                  </span>
+                  <select id="sel-manual-scope" aria-label="手動適用スコープ" title="自動復帰のタイミング">
+                    <option value="until_turnback" ${effectiveScope === "until_turnback" ? "selected" : ""}>次の折返しまで</option>
+                    <option value="next_station" ${effectiveScope === "next_station" ? "selected" : ""}>次駅到着まで</option>
+                    <option value="timed" ${effectiveScope === "timed" ? "selected" : ""}>時限指定</option>
+                    <option value="train" ${effectiveScope === "train" ? "selected" : ""}>列車全体</option>
+                  </select>
+                  ${
+                    effectiveScope === "timed"
+                      ? `<select id="sel-manual-duration" aria-label="時限秒数">
+                          <option value="60" ${this.dispatchManualDurationSec === 60 ? "selected" : ""}>60秒</option>
+                          <option value="180" ${this.dispatchManualDurationSec === 180 ? "selected" : ""}>3分(180s)</option>
+                          <option value="300" ${this.dispatchManualDurationSec === 300 ? "selected" : ""}>5分(300s)</option>
+                        </select>`
+                      : ""
+                  }
+                </div>
+                ${
+                  showNonBlockConfirm
+                    ? `<div id="dispatch-nonblock-confirm" class="nonblock-confirm-box" role="alert">
+                        <div><strong>⚠ 無閉塞運転（25km/h上限）の確認</strong>: 閉塞信号無視・衝突リスクあり。${!nonBlockSpeedOk ? `<span style="text-decoration:underline">現在 ${Math.round(tr.speedKmh)}km/h のため、25km/h以下または停車中に実行してください。</span>` : ""}</div>
+                        <div class="btn-row" style="margin-top:4px">
+                          <button type="button" id="btn-confirm-nonblock" class="danger" ${!nonBlockSpeedOk ? "disabled" : ""}>確認して無閉塞開始</button>
+                          <button type="button" id="btn-cancel-nonblock">キャンセル</button>
+                        </div>
+                      </div>`
+                    : ""
+                }
+                <div class="btn-row">
+                  <button type="button" id="btn-dispatch-manual-mode" class="${tr.manualMode ? "active" : ""}" title="自由操縦（退行・個別発停）のON/OFF">${tr.manualMode ? "自由操縦解除" : "自由操縦ON"}</button>
+                  <button type="button" id="btn-dispatch-manual-reverse" ${!canReverseNow ? `disabled title="停車中（0.5km/h以下）のみ進行方向を反転できます"` : ""} class="${tr.manualReverse ? "active" : ""}">${tr.manualReverse ? "前進へ復帰" : "進行方向反転(退行25k)"}</button>
+                  <button type="button" id="btn-dispatch-manual-drive" ${!isActiveTrain ? "disabled" : ""} class="${tr.manualCommand === "proceed" ? "primary" : ""}">手動発車</button>
+                  <button type="button" id="btn-dispatch-manual-stop" ${!isActiveTrain ? "disabled" : ""}>手動停止</button>
+                  <button type="button" id="btn-dispatch-signal-override" ${!isActiveTrain ? "disabled" : ""} class="${tr.manualSignalOverride ? "danger" : ""}" title="自由操縦時の信号無視許可トグル">${tr.manualSignalOverride ? "信号無視ON" : "信号無視(自由)"}</button>
+                </div>
+                <div class="dispatch-manual-grid">
+                  <div>
+                    <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺分岐器（手動開通）</div>
+                    <div style="display:flex;flex-direction:column;gap:2px">${manualSwitchHtml}</div>
+                  </div>
+                  <div>
+                    <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺信号機（手動現示）</div>
+                    <div style="display:flex;flex-direction:column;gap:2px">${manualSignalHtml}</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="dispatch-subbox" data-dispatch-block="schedule-ops">
+                <div class="dispatch-subbox-title">
+                  <span>④ ダイヤ変更・山切り・運用整理</span>
                   ${tr.manualArrivedNodeId ? `<span class="status-tag ok">退行到着: ${escapeHtml(formatNodeDisplayName(this.trackGraph, tr.manualArrivedNodeId))}</span>` : ""}
                 </div>
                 <div class="btn-row">
@@ -5929,36 +6188,18 @@ class SujimiaApp {
                       : ""
                 }
                 <div class="btn-row">
-                  <button type="button" class="primary" id="btn-dispatch-short-turn" ${tbStopOptions.length === 0 || tr.cancelled ? "disabled" : ""}>指定駅で山切り実行</button>
+                  <button type="button" class="primary" id="btn-dispatch-short-turn" ${tbStopOptions.length === 0 || !isActiveTrain ? "disabled" : ""}>指定駅で山切り実行</button>
                   ${
                     canDirectAssignAtStation
                       ? `<button type="button" id="btn-dispatch-assign-duty" ${this.dispatchTurnbackMode === "none" ? "disabled title='引継または新規作成を選択してください'" : ""}>現在駅から折返し運用を割当</button>`
                       : ""
                   }
                 </div>
-              </div>
-
-              <div class="dispatch-subbox">
-                <div class="dispatch-subbox-title">
-                  <span>手動特殊運転（不通時の退行・無閉塞・分岐/信号）</span>
-                  <span class="status-tag ${tr.manualMode ? "warn" : ""}">${tr.manualMode ? "手動有効" : "自動"}</span>
-                </div>
-                <div class="btn-row">
-                  <button type="button" id="btn-dispatch-manual-mode" class="${tr.manualMode ? "active" : ""}">${tr.manualMode ? "手動解除" : "手動運転ON"}</button>
-                  <button type="button" id="btn-dispatch-manual-reverse" ${!canReverseNow ? `disabled title="停車中（0.5km/h以下）のみ進行方向を反転できます"` : ""} class="${tr.manualReverse ? "active" : ""}">${tr.manualReverse ? "前進へ復帰" : "進行方向反転(退行25k)"}</button>
-                  <button type="button" id="btn-dispatch-manual-drive" ${tr.cancelled ? "disabled" : ""} class="${tr.manualCommand === "proceed" ? "primary" : ""}">手動発車</button>
-                  <button type="button" id="btn-dispatch-manual-stop" ${tr.cancelled ? "disabled" : ""}>手動停止</button>
-                  <button type="button" id="btn-dispatch-signal-override" ${tr.cancelled ? "disabled" : ""} class="${tr.manualSignalOverride ? "danger" : ""}" title="閉塞信号を無視して25km/h以下で前進/退行（無閉塞運転）">${tr.manualSignalOverride ? "信号無視ON(25k)" : "信号無視(25k)"}</button>
-                </div>
-                <div class="dispatch-manual-grid">
-                  <div>
-                    <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺分岐器（手動開通）</div>
-                    <div style="display:flex;flex-direction:column;gap:2px">${manualSwitchHtml}</div>
-                  </div>
-                  <div>
-                    <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺信号機（手動現示）</div>
-                    <div style="display:flex;flex-direction:column;gap:2px">${manualSignalHtml}</div>
-                  </div>
+                <div class="btn-row" style="margin-top:2px">
+                  ${passingGroups[0] ? `<button type="button" id="btn-detail-passing" ${!isActiveTrain ? "disabled" : ""}>待避変更</button>` : ""}
+                  <button type="button" id="btn-detail-reorder" ${!isActiveTrain ? "disabled" : ""}>先発順序</button>
+                  ${tr.faulted ? `<button type="button" class="primary" id="btn-detail-swap">車両差替</button>` : ""}
+                  <button type="button" class="danger" id="btn-detail-cancel" ${!isActiveTrain ? "disabled" : ""}>${tr.cancelled ? "運休済" : tr.status === "returned" ? "運転終了" : "全運休"}</button>
                 </div>
               </div>
             </div>
@@ -6092,6 +6333,37 @@ class SujimiaApp {
         .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label)}</option>`)
         .join("");
 
+      const manualSummary = this.getManualTrainSummary(sim);
+      const manualSummaryChipsHtml = manualSummary.manualTrains
+        .map((mt) => {
+          const mb = this.formatModeBadgeText(mt, sim.timeSec);
+          return `<span class="dispatch-manual-chip ${mb.mode === "non_block" ? "is-danger" : "is-warn"}">
+            <button type="button" class="link-like" data-manual-jump="${escapeHtml(mt.trainId)}"><strong>${escapeHtml(mt.number)}</strong></button>
+            <span data-manual-chip-badge="${escapeHtml(mt.trainId)}">${escapeHtml(mb.text)}</span>
+            <button type="button" data-manual-revert="${escapeHtml(mt.trainId)}" title="AUTOへ復帰">AUTO復帰</button>
+          </span>`;
+        })
+        .join("");
+      const manualSummaryBarHtml = `
+        <div id="dispatch-manual-summary" class="dispatch-manual-summary ${manualSummary.nonBlockCount > 0 ? "is-danger" : manualSummary.total > 0 ? "is-warn" : ""}">
+          <div class="btn-row" style="justify-content:space-between;width:100%">
+            <div class="btn-row">
+              <strong>運転モード管理:</strong>
+              ${
+                manualSummary.total === 0
+                  ? `<span class="status-tag ok">全列車 AUTO（既定）稼働中</span>`
+                  : `<span class="status-tag ${manualSummary.nonBlockCount > 0 ? "danger" : "warn"}">手動制御中 ${manualSummary.total}本（手動進路 ${manualSummary.manualRouteCount} / 無閉塞 ${manualSummary.nonBlockCount}）</span>`
+              }
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-clear-all-nonblock" class="${manualSummary.nonBlockCount > 0 ? "danger" : ""}" ${manualSummary.nonBlockCount === 0 ? "disabled" : ""}>無閉塞のみ一括解除</button>
+              <button type="button" id="btn-revert-all-manual" class="${manualSummary.total > 0 ? "primary" : ""}" ${manualSummary.total === 0 ? "disabled" : ""}>全自動復帰</button>
+            </div>
+          </div>
+          ${manualSummaryChipsHtml ? `<div class="dispatch-chip-row" style="margin-top:4px">${manualSummaryChipsHtml}</div>` : ""}
+        </div>
+      `;
+
       el.innerHTML = `
         <div class="diagram-toolbar" style="margin-bottom:6px">
           <div class="btn-row">
@@ -6108,6 +6380,7 @@ class SujimiaApp {
             <button type="button" id="btn-op-report">評価レポート</button>
           </div>
         </div>
+        ${manualSummaryBarHtml}
         ${crewHtml}
         <div class="depot-strip">${depotChips}</div>
         ${incHtml}
@@ -6122,6 +6395,36 @@ class SujimiaApp {
         </div>
         <ul class="log-list" data-scroll-key="dispatch-logs" data-log-count="${sim.logs.length}" aria-label="指令ログ">${logsHtml}</ul>
       `;
+
+      // 手動制御サマリーバーの一括解除・ジャンプハンドラ
+      el.querySelector("#btn-clear-all-nonblock")?.addEventListener("click", () => {
+        this.dispatchNonBlockConfirmTrainId = null;
+        this.applyAction({ type: "CLEAR_ALL_NON_BLOCK" });
+      });
+      el.querySelector("#btn-revert-all-manual")?.addEventListener("click", () => {
+        this.dispatchNonBlockConfirmTrainId = null;
+        this.applyAction({ type: "REVERT_ALL_MANUAL_TO_AUTO" });
+      });
+      el.querySelectorAll<HTMLButtonElement>("[data-manual-jump]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tid = btn.dataset.manualJump;
+          if (!tid) return;
+          this.selectedTrainId = tid;
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.refreshSelectedHighlightOnly();
+          if (this.isViewVisible("map")) this.renderCanvas();
+          this.renderDispatchPane();
+          this.scrollDispatchToTrain(tid);
+        });
+      });
+      el.querySelectorAll<HTMLButtonElement>("[data-manual-revert]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tid = btn.dataset.manualRevert;
+          if (!tid) return;
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.applyAction({ type: "SET_TRAIN_MANUAL_DRIVE_MODE", trainId: tid, mode: "auto", reason: "一括バー解除" });
+        });
+      });
 
       // 詳細操作カードのイベントハンドラ
       if (selectedTrain) {
@@ -6152,12 +6455,210 @@ class SujimiaApp {
           if (!nextId) return;
           this.selectedTrainId = nextId;
           this.dispatchHoldStopIdx = null;
+          this.dispatchStopModIdx = null;
           this.dispatchTurnbackStopIdx = null;
           this.dispatchTurnbackDepHm = "";
+          this.dispatchNonBlockConfirmTrainId = null;
           this.refreshSelectedHighlightOnly();
           if (this.isViewVisible("map")) this.renderCanvas();
           this.renderDispatchPane();
           this.scrollDispatchToTrain(nextId);
+        });
+
+        el.querySelector("#btn-dispatch-quick-auto")?.addEventListener("click", () => {
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.applyAction({
+            type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+            trainId: selectedTrain.trainId,
+            mode: "auto",
+            reason: "ワンクリック復帰",
+          });
+        });
+
+        el.querySelectorAll<HTMLButtonElement>("[data-detail-delay]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const delaySec = Number(btn.dataset.detailDelay);
+            if (!Number.isFinite(delaySec) || delaySec <= 0) return;
+            const stopIndex = Math.max(0, selectedTrain.currentStopIndex);
+            this.applyAction({
+              type: "DELAY_DEPARTURE",
+              trainId: selectedTrain.trainId,
+              stopIndex,
+              delaySec,
+            });
+          });
+        });
+
+        el.querySelector("#sel-dispatch-stop-mod")?.addEventListener("change", (e) => {
+          const v = Number((e.target as HTMLSelectElement).value);
+          this.dispatchStopModIdx = Number.isFinite(v) ? v : null;
+          this.renderDispatchPane();
+        });
+
+        el.querySelector("#btn-dispatch-extra-stop")?.addEventListener("click", () => {
+          const selVal = (el.querySelector("#sel-dispatch-stop-mod") as HTMLSelectElement | null)?.value;
+          const idx = Number(selVal);
+          if (!Number.isFinite(idx) || idx < 0) return;
+          this.applyAction({
+            type: "EXTRA_STOP",
+            trainId: selectedTrain.trainId,
+            stopIndex: idx,
+            dwellSec: 45,
+          });
+        });
+
+        el.querySelector("#btn-dispatch-skip-stop")?.addEventListener("click", () => {
+          const selVal = (el.querySelector("#sel-dispatch-stop-mod") as HTMLSelectElement | null)?.value;
+          const idx = Number(selVal);
+          if (!Number.isFinite(idx) || idx < 0) return;
+          this.applyAction({
+            type: "SKIP_STOP",
+            trainId: selectedTrain.trainId,
+            stopIndex: idx,
+          });
+        });
+
+        el.querySelector("#sel-detail-live-plat")?.addEventListener("change", (e) => {
+          const sel = e.target as HTMLSelectElement;
+          const stopIndex = Number(sel.dataset.stopIdx);
+          const platform = Number(sel.value);
+          const chk = canChangePlatformLive(sim, this.trackGraph, selectedTrain.trainId, stopIndex, platform);
+          if (!chk.ok) {
+            this.setBanner(`番線変更不可: ${chk.reason ?? "条件未達"}`, "warn");
+            this.renderDispatchPane();
+            return;
+          }
+          this.captureSimSnapshot("番線変更前");
+          this.applyAction({
+            type: "CHANGE_PLATFORM_LIVE",
+            trainId: selectedTrain.trainId,
+            stopIndex,
+            platform,
+          });
+        });
+
+        el.querySelector("#sel-manual-scope")?.addEventListener("change", (e) => {
+          const sc = (e.target as HTMLSelectElement).value as ManualOperationScope;
+          this.dispatchManualScope = sc;
+          const curMode = getTrainEffectiveManualMode(selectedTrain);
+          if (curMode === "manual_route") {
+            this.applyAction({
+              type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+              trainId: selectedTrain.trainId,
+              mode: "manual_route",
+              scope: sc,
+              durationSec: this.dispatchManualDurationSec,
+            });
+          } else if (curMode === "non_block") {
+            this.applyAction({
+              type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+              trainId: selectedTrain.trainId,
+              mode: "non_block",
+              scope: sc,
+              durationSec: this.dispatchManualDurationSec,
+              confirmed: true,
+            });
+          } else {
+            this.renderDispatchPane();
+          }
+        });
+
+        el.querySelector("#sel-manual-duration")?.addEventListener("change", (e) => {
+          const dur = Number((e.target as HTMLSelectElement).value) || 180;
+          this.dispatchManualDurationSec = dur;
+          const curMode = getTrainEffectiveManualMode(selectedTrain);
+          if (curMode === "manual_route" && selectedTrain.manualScope === "timed") {
+            this.applyAction({
+              type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+              trainId: selectedTrain.trainId,
+              mode: "manual_route",
+              scope: "timed",
+              durationSec: dur,
+            });
+          } else if (curMode === "non_block" && selectedTrain.manualScope === "timed") {
+            this.applyAction({
+              type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+              trainId: selectedTrain.trainId,
+              mode: "non_block",
+              scope: "timed",
+              durationSec: dur,
+              confirmed: true,
+            });
+          }
+        });
+
+        el.querySelector("#btn-mode-auto")?.addEventListener("click", () => {
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.applyAction({
+            type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+            trainId: selectedTrain.trainId,
+            mode: "auto",
+            reason: "モード切替",
+          });
+        });
+
+        el.querySelector("#btn-mode-manual-route")?.addEventListener("click", () => {
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.applyAction({
+            type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+            trainId: selectedTrain.trainId,
+            mode: "manual_route",
+            scope: this.dispatchManualScope,
+            durationSec: this.dispatchManualDurationSec,
+          });
+        });
+
+        el.querySelector("#btn-mode-non-block")?.addEventListener("click", () => {
+          if (getTrainEffectiveManualMode(selectedTrain) === "non_block") return;
+          this.dispatchNonBlockConfirmTrainId = selectedTrain.trainId;
+          this.renderDispatchPane();
+        });
+
+        el.querySelector("#btn-confirm-nonblock")?.addEventListener("click", () => {
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.applyAction({
+            type: "SET_TRAIN_MANUAL_DRIVE_MODE",
+            trainId: selectedTrain.trainId,
+            mode: "non_block",
+            scope: this.dispatchManualScope,
+            durationSec: this.dispatchManualDurationSec,
+            confirmed: true,
+          });
+        });
+
+        el.querySelector("#btn-cancel-nonblock")?.addEventListener("click", () => {
+          this.dispatchNonBlockConfirmTrainId = null;
+          this.renderDispatchPane();
+        });
+
+        el.querySelector("#btn-detail-passing")?.addEventListener("click", () => {
+          if (!passingGroups[0]) return;
+          this.applyAction({
+            type: "CHANGE_PASSING_STATION",
+            trainId: selectedTrain.trainId,
+            stationNodeId: passingGroups[0].representativeNodeId,
+          });
+        });
+
+        el.querySelector("#btn-detail-reorder")?.addEventListener("click", () => {
+          const other = sim.trains.find(
+            (t) => t.trainId !== selectedTrain.trainId && !t.cancelled && t.status !== "returned",
+          );
+          if (!other) return;
+          this.applyAction({
+            type: "REORDER_TRAINS",
+            stationNodeId: passingGroups[0]?.representativeNodeId ?? this.trackGraph.nodes[0].id,
+            leadTrainId: selectedTrain.trainId,
+            yieldTrainId: other.trainId,
+          });
+        });
+
+        el.querySelector("#btn-detail-swap")?.addEventListener("click", () => {
+          this.applyAction({ type: "SWAP_VEHICLE", trainId: selectedTrain.trainId });
+        });
+
+        el.querySelector("#btn-detail-cancel")?.addEventListener("click", () => {
+          this.applyAction({ type: "CANCEL_TRAIN", trainId: selectedTrain.trainId });
         });
 
         el.querySelector("#btn-dispatch-focus-map")?.addEventListener("click", () => {
