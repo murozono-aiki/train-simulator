@@ -49,6 +49,9 @@ export type CanvasTool =
   | "pick-waypoint"
   | "delete";
 
+export type SelectTargetFilter = "all" | "track" | "station" | "signal" | "train";
+export type MapLabelMode = "all" | "selected" | "none";
+
 export interface BuildTrackEvent {
   startSnap: SnapTarget | null;
   startPoint: Point2D;
@@ -61,6 +64,8 @@ export interface BuildTrackEvent {
 
 export interface MapCanvasOptions {
   tool: CanvasTool;
+  selectFilter: SelectTargetFilter;
+  labelMode: MapLabelMode;
   buildTrackCount: number;
   buildStationTrackCount: number;
   buildStationArrangement: "island" | "side" | "none";
@@ -108,6 +113,8 @@ export class MapCanvasRenderer {
   private dragMode: "none" | "pan" | "p1" | "p2" | "node" = "none";
   private lastPointer: Point2D = { x: 0, y: 0 };
   private dragId: string | null = null;
+  private panStartButton = 0;
+  private panDraggedPx = 0;
 
   private chainStartPoint: Point2D | null = null;
   private chainStartTangent: Point2D | null = null;
@@ -156,6 +163,23 @@ export class MapCanvasRenderer {
     this.redraw();
   }
 
+  /**
+   * マップの4端が表示画面の中央を越えて外側へ離れないよう panX/panY をクランプする。
+   */
+  private clampPan() {
+    if (!this.latestDemand) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = rect.width || 0;
+    const h = rect.height || 0;
+    if (w < 50 || h < 50) return;
+    const minPanX = w / 2 - this.latestDemand.widthMeters * this.zoom;
+    const maxPanX = w / 2;
+    const minPanY = h / 2 - this.latestDemand.heightMeters * this.zoom;
+    const maxPanY = h / 2;
+    this.panX = Math.max(minPanX, Math.min(maxPanX, this.panX));
+    this.panY = Math.max(minPanY, Math.min(maxPanY, this.panY));
+  }
+
   public fitToDemand(demandMap: DemandMap) {
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(300, rect.width || 900);
@@ -166,6 +190,8 @@ export class MapCanvasRenderer {
     this.panX = (w - demandMap.widthMeters * this.zoom) / 2;
     this.panY = (h - demandMap.heightMeters * this.zoom) / 2;
     this.fitted = true;
+    this.latestDemand = demandMap;
+    this.clampPan();
   }
 
   public focusWorldPoint(pt: Point2D, targetZoom = 0.22) {
@@ -173,6 +199,7 @@ export class MapCanvasRenderer {
     this.zoom = Math.max(0.015, Math.min(2.5, targetZoom));
     this.panX = rect.width / 2 - pt.x * this.zoom;
     this.panY = rect.height / 2 - pt.y * this.zoom;
+    this.clampPan();
     this.redraw();
   }
 
@@ -185,12 +212,14 @@ export class MapCanvasRenderer {
     this.zoom = Math.max(0.015, Math.min(2.5, this.zoom * factor));
     this.panX = cx - wx * this.zoom;
     this.panY = cy - wy * this.zoom;
+    this.clampPan();
     this.redraw();
   }
 
   public panBy(dxPx: number, dyPx: number) {
     this.panX += dxPx;
     this.panY += dyPx;
+    this.clampPan();
     this.redraw();
   }
 
@@ -392,10 +421,7 @@ export class MapCanvasRenderer {
 
   private bindEvents() {
     this.canvas.addEventListener("contextmenu", (e) => {
-      if (this.chainStartPoint) {
-        e.preventDefault();
-        this.cancelBuildChain();
-      }
+      e.preventDefault();
     });
 
     this.canvas.addEventListener(
@@ -410,18 +436,27 @@ export class MapCanvasRenderer {
         this.zoom = Math.max(0.015, Math.min(2.5, this.zoom * factor));
         this.panX = sx - before.x * this.zoom;
         this.panY = sy - before.y * this.zoom;
+        this.clampPan();
         this.redraw();
       },
       { passive: false },
     );
 
     this.canvas.addEventListener("pointerdown", (e) => {
-      if (e.button === 2) return;
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       const world = this.screenToWorld(sx, sy);
       this.lastPointer = { x: sx, y: sy };
+
+      // 全ツール共通: 右ドラッグ / 中ボタンドラッグ / Shift・Alt+左ドラッグで地図移動
+      if (e.button === 2 || e.button === 1 || (e.button === 0 && (e.shiftKey || e.altKey))) {
+        this.dragMode = "pan";
+        this.panStartButton = e.button;
+        this.panDraggedPx = 0;
+        this.canvas.setPointerCapture(e.pointerId);
+        return;
+      }
 
       if (!this.latestGraph) return;
 
@@ -575,11 +610,16 @@ export class MapCanvasRenderer {
         return;
       }
 
-      // select モード
+      // select モード（selectFilter で選択対象を絞り込み可能）
       this.canvas.setPointerCapture(e.pointerId);
+      const filter = this.opts.selectFilter;
+      const allowSignal = filter === "all" || filter === "signal";
+      const allowTrain = filter === "all" || filter === "train";
+      const allowStation = filter === "all" || filter === "station";
+      const allowTrack = filter === "all" || filter === "track";
 
       // 信号機ヒットテスト
-      if (this.opts.showSignals) {
+      if (allowSignal && (this.opts.showSignals || filter === "signal")) {
         const hitSig = this.hitTestSignal(sx, sy);
         if (hitSig) {
           this.opts.onSelectSignal(hitSig.id);
@@ -588,7 +628,7 @@ export class MapCanvasRenderer {
       }
 
       // 制御点ハンドル
-      if (this.opts.selectedEdgeId) {
+      if (allowTrack && this.opts.selectedEdgeId) {
         const edge = this.latestGraph.edges.find((ed) => ed.id === this.opts.selectedEdgeId);
         if (edge) {
           const sp1 = this.worldToScreen(edge.p1.x, edge.p1.y);
@@ -606,48 +646,97 @@ export class MapCanvasRenderer {
         }
       }
 
-      // 走行中列車
-      if (this.latestSim) {
+      // 走行中・停車中・待機中列車
+      if (allowTrain && this.latestSim) {
         for (const tr of this.latestSim.trains) {
           if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned") continue;
           const sp = this.worldToScreen(tr.position.x, tr.position.y);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= 15) {
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "train" ? 22 : 15)) {
             this.opts.onSelectTrain(tr.trainId);
+            return;
+          }
+        }
+        // 駅・車庫に留置中の編成もクリック選択可能
+        if (this.latestSim.parkedTrainsets) {
+          for (const p of this.latestSim.parkedTrainsets) {
+            const nd = this.latestGraph.nodes.find((n) => n.id === p.nodeId);
+            if (!nd) continue;
+            const sp = this.worldToScreen(nd.position.x, nd.position.y);
+            if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "train" ? 24 : 14)) {
+              const targetTrain = this.latestSim.trains.find(
+                (t) => !t.cancelled && (t.trainsetId ?? t.trainId) === p.trainsetId,
+              );
+              if (targetTrain) {
+                this.opts.onSelectTrain(targetTrain.trainId);
+                return;
+              }
+            }
+          }
+        }
+      }
+
+      // 駅・車庫・ノード
+      if (allowStation) {
+        for (const node of this.latestGraph.nodes) {
+          if (filter === "station" && node.kind !== "station" && node.kind !== "depot" && !node.stationGroupId && !node.depotGroupId) {
+            continue;
+          }
+          const sp = this.worldToScreen(node.position.x, node.position.y);
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" ? 18 : 11)) {
+            this.opts.onSelectNode(node.id);
+            this.dragMode = "node";
+            this.dragId = node.id;
             return;
           }
         }
       }
 
-      // ノード
-      for (const node of this.latestGraph.nodes) {
-        const sp = this.worldToScreen(node.position.x, node.position.y);
-        if (Math.hypot(sx - sp.x, sy - sp.y) <= 11) {
-          this.opts.onSelectNode(node.id);
-          this.dragMode = "node";
-          this.dragId = node.id;
-          return;
-        }
-      }
-
       // エッジ
-      for (const edge of this.latestGraph.edges) {
-        const lut = getCachedArcLengthTable(edge);
-        for (const s of lut.samples) {
-          const sp = this.worldToScreen(s.point.x, s.point.y);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) {
-            this.opts.onSelectEdge(edge.id);
-            return;
+      if (allowTrack) {
+        for (const edge of this.latestGraph.edges) {
+          const lut = getCachedArcLengthTable(edge);
+          for (const s of lut.samples) {
+            const sp = this.worldToScreen(s.point.x, s.point.y);
+            if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "track" ? 13 : 9)) {
+              this.opts.onSelectEdge(edge.id);
+              return;
+            }
           }
         }
       }
 
       this.dragMode = "pan";
+      this.panStartButton = e.button;
+      this.panDraggedPx = 0;
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
+
+      // パン移動はツール種類に関わらず最優先で処理（線路敷設中でも右ドラッグ・中ドラッグで移動可能）
+      if (this.dragMode === "pan") {
+        const dx = sx - this.lastPointer.x;
+        const dy = sy - this.lastPointer.y;
+        this.panDraggedPx += Math.hypot(dx, dy);
+        this.panX += dx;
+        this.panY += dy;
+        this.lastPointer = { x: sx, y: sy };
+        this.clampPan();
+        const worldAfter = this.screenToWorld(sx, sy);
+        if (this.opts.tool !== "select" && this.latestGraph) {
+          this.hoverWorld = worldAfter;
+          this.hoverSnap = snapConnectionToExistingEdge(
+            this.latestGraph,
+            worldAfter,
+            Math.max(180, 20 / this.zoom),
+          );
+        }
+        this.redraw();
+        return;
+      }
+
       const world = this.screenToWorld(sx, sy);
 
       if (this.opts.tool !== "select" && this.latestGraph) {
@@ -662,14 +751,6 @@ export class MapCanvasRenderer {
       }
 
       if (this.dragMode === "none") return;
-
-      if (this.dragMode === "pan") {
-        this.panX += sx - this.lastPointer.x;
-        this.panY += sy - this.lastPointer.y;
-        this.lastPointer = { x: sx, y: sy };
-        this.redraw();
-        return;
-      }
 
       if ((this.dragMode === "p1" || this.dragMode === "p2") && this.dragId) {
         this.opts.onMoveControlPoint(this.dragId, this.dragMode, {
@@ -688,8 +769,14 @@ export class MapCanvasRenderer {
     });
 
     const endDrag = () => {
+      // ドラッグなしの短い右クリック（<= 5px）のみ連続敷設を終了する
+      if (this.dragMode === "pan" && this.panStartButton === 2 && this.panDraggedPx <= 5) {
+        this.cancelBuildChain();
+      }
       this.dragMode = "none";
       this.dragId = null;
+      this.panStartButton = 0;
+      this.panDraggedPx = 0;
     };
     this.canvas.addEventListener("pointerup", endDrag);
     this.canvas.addEventListener("pointercancel", endDrag);
@@ -785,6 +872,7 @@ export class MapCanvasRenderer {
       this.canvas.height = height * dpr;
     }
 
+    this.clampPan();
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -869,15 +957,17 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 広域地名ラベル（駅候補ではなく都市圏の参考地名）
-      ctx.save();
-      ctx.font = `${Math.max(10.5 / this.zoom, 170)}px sans-serif`;
-      ctx.fillStyle = "rgba(65, 72, 80, 0.65)";
-      ctx.textAlign = "center";
-      for (const town of demand.demandField.towns) {
-        ctx.fillText(town.name, town.position.x, town.position.y - 360);
+      // 広域地名ラベル（通常表示モードのみ）
+      if (this.opts.labelMode === "all") {
+        ctx.save();
+        ctx.font = `${Math.max(10.5 / this.zoom, 170)}px sans-serif`;
+        ctx.fillStyle = "rgba(65, 72, 80, 0.65)";
+        ctx.textAlign = "center";
+        for (const town of demand.demandField.towns) {
+          ctx.fillText(town.name, town.position.x, town.position.y - 360);
+        }
+        ctx.restore();
       }
-      ctx.restore();
       return;
     }
 
@@ -1130,8 +1220,14 @@ export class MapCanvasRenderer {
       }
     }
 
-    // 選択中または急曲線時のみ簡潔なラベル
-    if (isSelected || edge.minCurveRadiusM < 160 || (isCrossover && this.zoom >= 0.08)) {
+    // 文字情報表示モードに従ったラベル表示
+    const showEdgeLabel =
+      this.opts.labelMode === "all"
+        ? isSelected || edge.minCurveRadiusM < 160 || (isCrossover && this.zoom >= 0.08)
+        : this.opts.labelMode === "selected"
+          ? isSelected
+          : false;
+    if (showEdgeLabel) {
       const midSample = lut.samples[Math.floor(lut.samples.length / 2)];
       const rText =
         Number.isFinite(lut.minRadiusM) && lut.minRadiusM < 20000
@@ -1270,6 +1366,7 @@ export class MapCanvasRenderer {
   }
 
   private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
+    if (this.opts.labelMode === "none") return;
     const groups = this.cachedDisplayGroups;
     const fs = Math.max(10 / this.zoom, 118);
     ctx.save();
@@ -1277,6 +1374,9 @@ export class MapCanvasRenderer {
     ctx.textAlign = "center";
 
     for (const g of groups) {
+      if (this.opts.labelMode === "selected" && g.id !== this.opts.selectedStationGroupId) {
+        continue;
+      }
       let text: string;
       let isAlert = false;
       if (g.kind === "depot") {
@@ -1346,22 +1446,26 @@ export class MapCanvasRenderer {
         }
       }
 
-      // 2) 駅待機・夜間滞泊なら先頭を進行方向側のホーム端（28m手前）に合わせて収める
+      // 2) 駅待機・夜間滞泊・折返し待機: 到着ホーム端（28m手前）に本体を据え置き、
+      // 折返し反転済み（facing !== arrivedEnd）なら最後尾をホーム端に置いたまま逆側の端に前照灯を描く
       const node = graph.nodes.find((n) => n.id === p.nodeId);
       if (!node) continue;
-      const facing: 1 | -1 = p.facingSign ?? 1;
-      const noseX = facing * (STATION_PLATFORM_LEN_M / 2 - 28);
+      const arrivedEnd: 1 | -1 = p.arrivedEndSign ?? p.facingSign ?? 1;
+      const facing: 1 | -1 = p.facingSign ?? arrivedEnd;
+      const endX = arrivedEnd * (STATION_PLATFORM_LEN_M / 2 - 28);
       ctx.save();
       ctx.translate(node.position.x, node.position.y);
       ctx.rotate(node.orientationRad ?? 0);
       for (let c = 0; c < carCount; c++) {
-        const ox = noseX - facing * (carLen / 2 + c * (carLen + gap));
+        // c=0 が arrivedEnd 側（通常は先頭、折返し時は最後尾）
+        const ox = endX - arrivedEnd * (carLen / 2 + c * (carLen + gap));
         ctx.fillStyle = color;
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 0.8 / this.zoom;
         ctx.fillRect(ox - carLen / 2, -carW / 2, carLen, carW);
         ctx.strokeRect(ox - carLen / 2, -carW / 2, carLen, carW);
-        if (c === 0) {
+        const isHeadCar = facing === arrivedEnd ? c === 0 : c === carCount - 1;
+        if (isHeadCar) {
           ctx.fillStyle = "#fef08a";
           ctx.fillRect(
             facing > 0 ? ox + carLen / 2 - carLen * 0.16 : ox - carLen / 2 + carLen * 0.02,
@@ -1481,21 +1585,25 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 列車ラベル
-      const fs = Math.max(8.5 / this.zoom, 88);
-      ctx.save();
-      ctx.font = `bold ${fs}px monospace`;
-      const delayMin = Math.floor(tr.delaySec / 60);
-      const paceTag = tr.pacingActive ? " 調整" : "";
-      const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}`;
-      const tw = ctx.measureText(label).width;
-      const lx = tr.position.x - tw / 2 - 20;
-      const ly = tr.position.y - Math.max(120, 14 / this.zoom);
-      ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.heldByUser ? "#b45309" : "#1f2937";
-      ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillText(label, lx + 20, ly - fs * 0.12);
-      ctx.restore();
+      // 列車ラベル（文字情報表示モードに対応）
+      const showTrainLabel =
+        this.opts.labelMode === "all" || (this.opts.labelMode === "selected" && isSelected);
+      if (showTrainLabel) {
+        const fs = Math.max(8.5 / this.zoom, 88);
+        ctx.save();
+        ctx.font = `bold ${fs}px monospace`;
+        const delayMin = Math.floor(tr.delaySec / 60);
+        const paceTag = tr.pacingActive ? " 調整" : "";
+        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}`;
+        const tw = ctx.measureText(label).width;
+        const lx = tr.position.x - tw / 2 - 20;
+        const ly = tr.position.y - Math.max(120, 14 / this.zoom);
+        ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.heldByUser ? "#b45309" : "#1f2937";
+        ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, lx + 20, ly - fs * 0.12);
+        ctx.restore();
+      }
     }
   }
 
@@ -1616,7 +1724,13 @@ export class MapCanvasRenderer {
 
         ctx.restore();
 
-        if (isSelected || this.zoom >= 0.14) {
+        const showSigLabel =
+          this.opts.labelMode === "all"
+            ? isSelected || this.zoom >= 0.14
+            : this.opts.labelMode === "selected"
+              ? isSelected
+              : false;
+        if (showSigLabel) {
           const txt = `${item.fwd.name}:${signalAspectShortLabel(fwdCode)} / ${item.bwd.name}:${signalAspectShortLabel(bwdCode)}`;
           ctx.font = "bold 9px monospace";
           const tw = ctx.measureText(txt).width;
@@ -1696,8 +1810,14 @@ export class MapCanvasRenderer {
 
       ctx.restore();
 
-      // 選択時または十分拡大時は信号名・現示速度を表示（非回転）
-      if (isSelected || this.zoom >= 0.14) {
+      // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示モード対応）
+      const showSingleSigLabel =
+        this.opts.labelMode === "all"
+          ? isSelected || this.zoom >= 0.14
+          : this.opts.labelMode === "selected"
+            ? isSelected
+            : false;
+      if (showSingleSigLabel) {
         const speedTxt = code === "R" ? "0" : String(aspectInfo?.speedLimitKmh ?? "");
         const txt = `${sig.name} ${signalAspectShortLabel(code)}${speedTxt}`;
         ctx.font = "bold 9.5px monospace";

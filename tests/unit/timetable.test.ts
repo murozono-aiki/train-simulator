@@ -3,9 +3,14 @@ import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/
 import { generateProceduralDemandMap, sampleDemandField } from "../../src/core/demand";
 import {
   appendDutyTrip,
+  assignTrainToTrainset,
   createCustomTrainSchedule,
+  createTrainset,
+  deleteTrainset,
+  ensureTrainsets,
   evaluateTimetableKpis,
   getTrainsetDuties,
+  getUnassignedTrains,
   reorderTrainInDuty,
   updateTrainStopTimes,
 } from "../../src/core/timetable";
@@ -148,5 +153,23 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
 
     const svgBranch = renderDiagramSvg({ graph, timetable, sim: null, conflicts: [], selectedTrainId: null, lineMode: plan.branches[0].id });
     expect(svgBranch).toContain(`data-line-mode="${plan.branches[0].id}"`);
+
+    // 5) 片道スジと車両編成（TrainsetSpec）の完全分離・割当/解除・編成削除してもスジが残ること
+    const initialSets = ensureTrainsets(graph, timetable);
+    expect(initialSets.length).toBeGreaterThanOrEqual(5);
+    const homeDepot = getStationDisplayGroups(graph).find((g) => g.kind === "depot")!;
+    const createdTs = createTrainset(graph, timetable, { dutyNumber: "99運用", cars: 6, homeNodeId: homeDepot.representativeNodeId });
+    expect(createdTs.created.dutyNumber).toBe("99運用");
+    expect(getTrainsetDuties(graph, createdTs.timetable).some((d) => d.trainsetId === createdTs.created.id)).toBe(true);
+
+    const movedTrainId = timetable.trains[0].id;
+    const reassigned = assignTrainToTrainset(graph, createdTs.timetable, movedTrainId, createdTs.created.id);
+    expect(reassigned.trains.find((t) => t.id === movedTrainId)?.trainsetId).toBe(createdTs.created.id);
+    expect(reassigned.trains.find((t) => t.id === movedTrainId)?.dutyNumber).toBe("99運用");
+
+    // 編成だけ削除すると、スジは消えず未割当スジになる
+    const afterDelTs = deleteTrainset(graph, reassigned, createdTs.created.id);
+    expect(afterDelTs.trains.some((t) => t.id === movedTrainId)).toBe(true);
+    expect(getUnassignedTrains(graph, afterDelTs).some((t) => t.id === movedTrainId)).toBe(true);
   });
 });

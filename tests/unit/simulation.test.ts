@@ -432,4 +432,73 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(collided).toBe(false);
     expect(sx.trains.every((t) => t.status === "returned")).toBe(true);
   });
+
+  it("折返し駅で到着と同時に向き反転し、最後尾＝ホーム端からワープせず出発する（2両・4両）", () => {
+    for (const cars of [2, 4]) {
+      let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+      const st1 = buildStationTopology(g, { id: "s1", name: "始発", position: { x: 0, y: 0 }, trackCount: 1, km: 0, maxSpeedKmh: 100 });
+      g = st1.graph;
+      const st2 = buildStationTopology(g, { id: "s2", name: "折返", position: { x: 2000, y: 0 }, trackCount: 1, km: 2, maxSpeedKmh: 100 });
+      g = st2.graph;
+      g = {
+        ...g,
+        edges: [
+          ...g.edges,
+          { id: "e-12", fromNodeId: st1.eastNodes[0].id, toNodeId: st2.westNodes[0].id, p0: st1.eastNodes[0].position, p1: { x: 700, y: 0 }, p2: { x: 1300, y: 0 }, p3: st2.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: st2.westNodes[0].position.x - st1.eastNodes[0].position.x, blockCount: 2, edgeRole: "mainline" },
+        ],
+      };
+      const tt: Timetable = {
+        startSec: 0,
+        endSec: 600,
+        trains: [
+          {
+            id: "t-out",
+            number: "101M",
+            name: "往路",
+            trainClass: "local",
+            direction: "outbound",
+            cars,
+            capacity: cars * 145,
+            trainsetId: "FT",
+            stops: [
+              { nodeId: st1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+              { nodeId: st2.centerNodes[0].id, arrivalSec: 120, departureSec: 120, pass: false, platform: 1 },
+            ],
+          },
+          {
+            id: "t-in",
+            number: "102M",
+            name: "復路",
+            trainClass: "local",
+            direction: "inbound",
+            cars,
+            capacity: cars * 145,
+            trainsetId: "FT",
+            stops: [
+              { nodeId: st2.centerNodes[0].id, arrivalSec: 200, departureSec: 200, pass: false, platform: 1 },
+              { nodeId: st1.centerNodes[0].id, arrivalSec: 340, departureSec: 340, pass: false, platform: 1 },
+            ],
+          },
+        ],
+      };
+
+      const trainLen = computeTrainLengthM(cars);
+      let s = createInitialSimulationState(demand, g, tt, 1);
+      // 到着後・復路発車前の折返し待機状態（arrivedEndSign=+1, facingSign=-1 に即反転！）
+      s = stepSimulation(s, g, 160);
+      expect(s.trains.find((t) => t.trainId === "t-out")?.status).toBe("returned");
+      const parked = s.parkedTrainsets?.find((p) => p.trainsetId === "FT");
+      expect(parked?.arrivedEndSign).toBe(1);
+      expect(parked?.facingSign).toBe(-1);
+
+      // 復路発車直後: 新先頭が x = 2212 - trainLen 付近（西向き・ワープなし）から出発していること
+      s = stepSimulation(s, g, 42); // timeSec = 202
+      const tIn = s.trains.find((t) => t.trainId === "t-in")!;
+      expect(tIn.status).toBe("running");
+      const expectedNoseX = 2212 - trainLen;
+      expect(tIn.position.x).toBeLessThanOrEqual(expectedNoseX + 2);
+      expect(tIn.position.x).toBeGreaterThan(expectedNoseX - 25);
+      expect(Math.cos(tIn.headingRad)).toBeLessThan(-0.9); // 確実に西向き
+    }
+  });
 });

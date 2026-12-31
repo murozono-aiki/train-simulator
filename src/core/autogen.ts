@@ -1,5 +1,6 @@
 import { curveSpeedLimitKmh, refreshEdgeGeometry, solveCubicConnection } from "./bezier";
 import { createSignalAspectConfig } from "./control";
+import { ensureTrainsets } from "./timetable";
 import {
   buildDepotTopology,
   buildStationTopology,
@@ -968,5 +969,9 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     }
   }
 
-  return { startSec, endSec, trains };
+  const baseTt: Timetable = { startSec, endSec, trains };
+  return {
+    ...baseTt,
+    trainsets: ensureTrainsets(graph, baseTt),
+  };
 }

@@ -225,10 +225,26 @@ export interface TrainSchedule {
   dutyOrder?: number;
 }
 
+/**
+ * 車両編成（物理的な車両の独立エンティティ）。
+ * 列車ダイヤ（スジ: TrainSchedule）と分離管理し、assignedTrainIds で担当スジを割り当てる。
+ */
+export interface TrainsetSpec {
+  id: string;
+  name: string;
+  dutyNumber: string;
+  cars: number;
+  capacity: number;
+  homeNodeId: string;
+  assignedTrainIds: string[];
+}
+
 export interface Timetable {
   startSec: number;
   endSec: number;
   trains: TrainSchedule[];
+  /** 独立管理する車両編成リスト（未定義時は後方互換のため trains から導出） */
+  trainsets?: TrainsetSpec[];
 }
 
 export type IncidentType =
@@ -334,6 +350,10 @@ export interface TrainRuntimeState {
   /** 同一編成チェーンの前列車・次列車ID（ワープ防止・折返し連続性管理） */
   previousTrainId?: string;
   nextTrainId?: string;
+  /** 終着駅での物理ホーム停車位置（次列車の無ワープ折返し出発に引継ぎ） */
+  arrivedPlatformEdgeId?: string;
+  arrivedPlatformReversed?: boolean;
+  arrivedPlatformProgM?: number;
 }
 
 export interface DepotRuntimeState {
@@ -352,6 +372,8 @@ export interface ParkedTrainset {
   stablingSlot?: number;
   /** 駅待機・滞泊時の先頭向き（+1: 東向き/順方向, -1: 西向き/逆方向） */
   facingSign?: 1 | -1;
+  /** 駅到着時に停車したホーム端（facingSign !== arrivedEndSign なら折返し向き反転済み） */
+  arrivedEndSign?: 1 | -1;
 }
 
 export interface BlockOccupancy {

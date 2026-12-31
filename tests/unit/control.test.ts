@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { signalAspectColor } from "../../src/client/format";
 import {
   computeEffectiveSpeedLimitKmh,
   computeSignalAspects,
@@ -304,5 +305,9 @@ describe("列車制御・速度制限モデル", () => {
     // 東西線の交差点付近(1000m)に在線中は南北線信号が確実に R
     const xOcc = computeSignalAspects(xGraph, [mkTrain("tew", "e-ew", false, 1020, 2000)], []);
     expect(xOcc["sig-ns"].aspect).toBe("R");
+
+    // 減速現示（YG）は青系色であること（進行の緑系と明確に区別）
+    expect(signalAspectColor("YG")).toBe("#2563eb");
+    expect(signalAspectColor("YG")).not.toBe(signalAspectColor("G"));
   });
 });

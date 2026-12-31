@@ -68,7 +68,18 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-add-wp").click();
     await expect(page.getByTestId("status-banner")).toContainText("経由地");
 
-    // 編成運用表（運用順・折返し・列車番号自動切替）サブタブ確認
+    // 選択対象フィルタ・文字情報表示モード・下部ペイン拡大の確認
+    await page.locator("#sel-select-filter").selectOption("signal");
+    await page.locator("#sel-select-filter").selectOption("all");
+    await page.locator("#sel-label-mode").selectOption("selected");
+    await page.locator("#sel-label-mode").selectOption("none");
+    await page.locator("#sel-label-mode").selectOption("all");
+    await page.locator("#btn-expand-bottom").click();
+    await expect(page.locator("#btn-expand-bottom")).toHaveText("標準");
+    await page.locator("#btn-expand-bottom").click();
+    await expect(page.locator("#btn-expand-bottom")).toHaveText("拡大");
+
+    // 編成運用表（車両編成・割当）サブタブ確認
     await page.locator("#btn-subtab-duties").click();
     await expect(page.getByText("運用順序:")).toBeVisible();
     await expect(page.getByText("01運用").first()).toBeVisible();

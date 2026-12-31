@@ -135,7 +135,7 @@ export function signalAspectColor(code: SignalAspectCode): string {
     case "Y":
       return "#d97706";
     case "YG":
-      return "#65a30d";
+      return "#2563eb";
     case "G":
       return "#16a34a";
   }

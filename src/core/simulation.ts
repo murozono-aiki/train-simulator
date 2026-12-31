@@ -12,7 +12,7 @@ import {
   SERVICE_ACCEL_MPS2,
   SERVICE_DECEL_MPS2,
 } from "./control";
-import { evaluateTimetableKpis } from "./timetable";
+import { ensureTrainsets, evaluateTimetableKpis } from "./timetable";
 import {
   computeRoutePathWithWaypoints,
   getEdgeBetween,
@@ -32,6 +32,7 @@ import type {
   TrackEdge,
   TrackGraph,
   TrackNode,
+  TrackSignal,
   TrainRuntimeState,
   TrainStop,
 } from "./types";
@@ -162,12 +163,14 @@ function appendLog(
 }
 
 /**
- * 各ユニーク編成（trainsetId）につき現在非稼働（車庫または折返し駅待機）なら
+ * 各ユニーク編成（TrainsetSpec / trainsetId）につき現在非稼働（車庫または折返し駅待機）なら
  * 正確な物理ノード（留置スロット・番線）へ 1 編成ずつ留置位置を算出する。
+ * 折返し待機中は到着ホーム端（arrivedEndSign）を維持したまま進行方向（facingSign）を次列車向きへ反転する。
  */
 export function computeParkedTrainsets(
   graph: TrackGraph,
   trains: TrainRuntimeState[],
+  timetable?: Timetable,
 ): ParkedTrainset[] {
   const bySet = new Map<string, TrainRuntimeState[]>();
   for (const tr of trains) {
@@ -181,7 +184,10 @@ export function computeParkedTrainsets(
   for (const n of graph.nodes) nodeById.set(n.id, n);
 
   const parked: ParkedTrainset[] = [];
+  const handledSets = new Set<string>();
+
   for (const [setId, list] of bySet.entries()) {
+    handledSets.add(setId);
     const active = list.some(
       (t) => !t.cancelled && t.status !== "scheduled" && t.status !== "returned",
     );
@@ -192,9 +198,11 @@ export function computeParkedTrainsets(
       (a, b) => (a.effectiveStops[0]?.departureSec ?? 0) - (b.effectiveStops[0]?.departureSec ?? 0),
     );
     const finished = ordered.filter((t) => t.status === "returned");
+    const nextScheduled = ordered.find((t) => !t.cancelled && t.status === "scheduled");
     let refNodeId: string | undefined;
     let cars = ordered[0].cars;
     let trainClass = ordered[0].trainClass;
+    let arrivedEndSign: 1 | -1 = 1;
     let facingSign: 1 | -1 = 1;
 
     if (finished.length > 0) {
@@ -202,10 +210,13 @@ export function computeParkedTrainsets(
       refNodeId = lastDone.effectiveStops[lastDone.effectiveStops.length - 1]?.nodeId;
       cars = lastDone.cars;
       trainClass = lastDone.trainClass;
-      facingSign = lastDone.direction === "outbound" ? 1 : -1;
+      arrivedEndSign = lastDone.direction === "outbound" ? 1 : -1;
+      // 次列車が折返し予定なら、到着した瞬間に前照灯・進行方向表示を逆方向へ反転
+      facingSign = nextScheduled ? (nextScheduled.direction === "outbound" ? 1 : -1) : arrivedEndSign;
     } else {
       refNodeId = ordered[0].effectiveStops[0]?.nodeId;
-      facingSign = ordered[0].direction === "outbound" ? 1 : -1;
+      arrivedEndSign = ordered[0].direction === "outbound" ? 1 : -1;
+      facingSign = arrivedEndSign;
     }
     if (!refNodeId) continue;
     const node = nodeById.get(refNodeId);
@@ -217,7 +228,27 @@ export function computeParkedTrainsets(
       depotGroupId: node?.depotGroupId,
       stablingSlot: node?.stablingSlot,
       facingSign,
+      arrivedEndSign,
     });
+  }
+
+  // 担当列車0本の独立車両編成（空き編成）も所属ホーム/車庫に表示
+  if (timetable?.trainsets) {
+    for (const ts of timetable.trainsets) {
+      if (handledSets.has(ts.id) || ts.assignedTrainIds.length > 0) continue;
+      const node = nodeById.get(ts.homeNodeId);
+      if (!node) continue;
+      parked.push({
+        trainsetId: ts.id,
+        nodeId: node.id,
+        cars: ts.cars,
+        trainClass: "local",
+        depotGroupId: node.depotGroupId,
+        stablingSlot: node.stablingSlot,
+        facingSign: 1,
+        arrivedEndSign: 1,
+      });
+    }
   }
 
   return parked;
@@ -359,13 +390,15 @@ export function createInitialSimulationState(
     }
   }
 
-  const parkedTrainsets = computeParkedTrainsets(graph, trains);
-  const ttEval = evaluateTimetableKpis(demandMap, graph, timetable);
+  const normalizedTrainsets = ensureTrainsets(graph, timetable);
+  const effectiveTimetable: Timetable = { ...timetable, trainsets: normalizedTrainsets };
+  const parkedTrainsets = computeParkedTrainsets(graph, trains, effectiveTimetable);
+  const ttEval = evaluateTimetableKpis(demandMap, graph, effectiveTimetable);
 
   const base: SimulationState = {
     timeSec: timetable.startSec,
     demandMap,
-    timetable,
+    timetable: effectiveTimetable,
     trains,
     depots: computeDepotsState(graph, parkedTrainsets),
     parkedTrainsets,
@@ -422,8 +455,87 @@ export function stepSimulation(
   for (const n of graph.nodes) nodeById.set(n.id, n);
   const trainById = new Map<string, TrainRuntimeState>();
   for (const t of state.trains) trainById.set(t.trainId, t);
+  const signalsByEdge = new Map<string, TrackSignal[]>();
+  if (graph.signals && graph.signals.length > 0) {
+    for (const s of graph.signals) {
+      const list = signalsByEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else signalsByEdge.set(s.edgeId, [s]);
+    }
+  }
 
   let signalAspects = state.signalAspects ?? computeSignalAspects(graph, state.trains, state.incidents);
+
+  /**
+   * 物理ホームでの折返し時、編成の占有位置（最後尾＝ホーム端28m手前）を 1mm も動かさずに
+   * 運転台・前照灯・進行方向だけを逆側へ切り替え、次の出発経路へシームレスに接続する（ワープゼロ）。
+   */
+  const applyInPlacePlatformTurnback = (
+    train: TrainRuntimeState,
+    arrivedEdge: TrackEdge,
+    arrivedReversed: boolean,
+    arrivedProgM: number,
+    legIdx: number,
+  ): boolean => {
+    const leg = train.legPaths?.[legIdx];
+    if (!leg || leg.length === 0) return false;
+    const firstStep = leg[0];
+    const nextEdge = edgeById.get(firstStep.edgeId);
+    if (!nextEdge || nextEdge.edgeRole !== "platform") return false;
+    if (
+      nextEdge.id === arrivedEdge.id ||
+      nextEdge.stationGroupId !== arrivedEdge.stationGroupId ||
+      nextEdge.platformNumber !== arrivedEdge.platformNumber
+    ) {
+      return false;
+    }
+
+    const trainLenM = computeTrainLengthM(train.cars);
+    const newHeadProgOnNext = trainLenM - arrivedProgM;
+
+    if (newHeadProgOnNext >= 0) {
+      // Case A: 4両以上等 — 逆向きの新先頭がすでに反対側ホーム半エッジ上にある
+      const clampedProg = Math.min(Math.max(0, nextEdge.lengthM - 1), newHeadProgOnNext);
+      train.edgeId = nextEdge.id;
+      train.edgeReversed = firstStep.reversed;
+      train.distanceOnEdgeM = firstStep.reversed ? nextEdge.lengthM - clampedProg : clampedProg;
+      train.currentLegStepIndex = 0;
+      train.traveledEdges = [
+        { edgeId: arrivedEdge.id, reversed: !arrivedReversed, lengthM: arrivedEdge.lengthM },
+      ];
+    } else {
+      // Case B: 2両等 — 逆向きの新先頭がまだ到着側ホーム半エッジ上にある（先頭ステップに逆向き挿入）
+      const backFromMid = -newHeadProgOnNext; // 中央ノードから到着端側への距離
+      const headProgOnArrRev = Math.max(0, Math.min(arrivedEdge.lengthM - 1, arrivedEdge.lengthM - backFromMid));
+      const arrEndNodeId = arrivedReversed ? arrivedEdge.fromNodeId : arrivedEdge.toNodeId;
+      const midNodeId = arrivedReversed ? arrivedEdge.toNodeId : arrivedEdge.fromNodeId;
+      if (train.legPaths) {
+        train.legPaths = train.legPaths.map((lg, idx) =>
+          idx === legIdx
+            ? [{ edgeId: arrivedEdge.id, reversed: !arrivedReversed, fromNodeId: arrEndNodeId, toNodeId: midNodeId }, ...lg]
+            : lg,
+        );
+      }
+      train.edgeId = arrivedEdge.id;
+      train.edgeReversed = !arrivedReversed;
+      train.distanceOnEdgeM = train.edgeReversed ? arrivedEdge.lengthM - headProgOnArrRev : headProgOnArrRev;
+      train.currentLegStepIndex = 0;
+      train.traveledEdges = [];
+    }
+
+    const activeEdge = edgeById.get(train.edgeId);
+    if (activeEdge) {
+      const lut = getCachedArcLengthTable(activeEdge);
+      const samp = sampleByDistance(lut, train.distanceOnEdgeM);
+      train.edgeT = samp.t;
+      train.position = samp.point;
+      train.headingRad = Math.atan2(
+        train.edgeReversed ? -samp.tangent.y : samp.tangent.y,
+        train.edgeReversed ? -samp.tangent.x : samp.tangent.x,
+      );
+    }
+    return true;
+  };
 
   const enterLegStart = (train: TrainRuntimeState, legIdx: number, isFreshDeparture = false): boolean => {
     const leg = train.legPaths?.[legIdx];
@@ -432,7 +544,7 @@ export function stepSimulation(
     const edge = edgeById.get(firstStep.edgeId);
     if (!edge) return false;
 
-    // 1) 直通発車: ホーム先端に停車していた同じエッジ・同じ向きからそのまま加速発車（ワープゼロ）
+    // 1) 直通発車 / 折返し反転済発車: 同じエッジ・同じ向きからそのまま加速発車（ワープゼロ）
     if (
       !isFreshDeparture &&
       train.edgeId === edge.id &&
@@ -442,8 +554,32 @@ export function stepSimulation(
       return true;
     }
 
-    // 2) 新規出立（scheduled -> running）: 駅ホームまたは車庫留置線の自然な先頭位置に配置
+    // 2) 新規出立（scheduled -> running）
     if (isFreshDeparture) {
+      // 前列車が物理ホームで折返し到着している場合は、最後尾＝ホーム端の停車位置からワープゼロ発車
+      if (train.previousTrainId) {
+        const prevTr = trainById.get(train.previousTrainId);
+        if (
+          prevTr?.arrivedPlatformEdgeId &&
+          prevTr.arrivedPlatformReversed !== undefined &&
+          prevTr.arrivedPlatformProgM !== undefined
+        ) {
+          const prevEdge = edgeById.get(prevTr.arrivedPlatformEdgeId);
+          if (
+            prevEdge &&
+            applyInPlacePlatformTurnback(
+              train,
+              prevEdge,
+              prevTr.arrivedPlatformReversed,
+              prevTr.arrivedPlatformProgM,
+              legIdx,
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+
       const trainLenM = computeTrainLengthM(train.cars);
       if (edge.edgeRole === "stabling") {
         // 車庫終端車止めから DEPOT_BUMPER_MARGIN_M 内側に後尾を合わせた先頭位置で出庫
@@ -782,21 +918,24 @@ export function stepSimulation(
       }
 
       // 信号通過ラッチ更新（同一エッジ上で信号を通過したらその現示速度を保持）
-      if (graph.signals && graph.signals.length > 0 && edge.id === startEdgeIdForLatch) {
-        const endProgForLatch = train.edgeReversed
-          ? edge.lengthM - train.distanceOnEdgeM
-          : train.distanceOnEdgeM;
-        const matchDir: "forward" | "backward" = startReversedForLatch ? "backward" : "forward";
-        for (const sig of graph.signals) {
-          if (sig.edgeId !== edge.id || sig.direction !== matchDir) continue;
-          const sigProg = startReversedForLatch
-            ? edge.lengthM - sig.t * edge.lengthM
-            : sig.t * edge.lengthM;
-          if (sigProg > startProgForLatch && sigProg <= endProgForLatch + 0.5) {
-            const asp = signalAspects[sig.id];
-            if (asp && asp.aspect !== "R") {
-              train.lastPassedSignalSpeedKmh = asp.speedLimitKmh;
-              train.lastPassedSignalAspect = asp.aspect;
+      if (edge.id === startEdgeIdForLatch) {
+        const edgeSigs = signalsByEdge.get(edge.id);
+        if (edgeSigs) {
+          const endProgForLatch = train.edgeReversed
+            ? edge.lengthM - train.distanceOnEdgeM
+            : train.distanceOnEdgeM;
+          const matchDir: "forward" | "backward" = startReversedForLatch ? "backward" : "forward";
+          for (const sig of edgeSigs) {
+            if (sig.direction !== matchDir) continue;
+            const sigProg = startReversedForLatch
+              ? edge.lengthM - sig.t * edge.lengthM
+              : sig.t * edge.lengthM;
+            if (sigProg > startProgForLatch && sigProg <= endProgForLatch + 0.5) {
+              const asp = signalAspects[sig.id];
+              if (asp && asp.aspect !== "R") {
+                train.lastPassedSignalSpeedKmh = asp.speedLimitKmh;
+                train.lastPassedSignalAspect = asp.aspect;
+              }
             }
           }
         }
@@ -844,6 +983,15 @@ export function stepSimulation(
         }
 
         if (train.currentStopIndex >= stops.length - 1) {
+          // 物理ホーム終着位置を記録（次列車への無ワープ折返し引継ぎ用）
+          if (edge.edgeRole === "platform") {
+            const arrProg = train.edgeReversed
+              ? edge.lengthM - train.distanceOnEdgeM
+              : train.distanceOnEdgeM;
+            train.arrivedPlatformEdgeId = edge.id;
+            train.arrivedPlatformReversed = train.edgeReversed;
+            train.arrivedPlatformProgM = arrProg;
+          }
           train.status = "returned";
           train.speedKmh = 0;
           train.edgeId = null;
@@ -860,6 +1008,19 @@ export function stepSimulation(
             train.status = "returned";
           }
         } else {
+          // 途中駅折返しなら到着した瞬間に前照灯・向きを反転し、最後尾＝ホーム端に据え置く
+          if (edge.edgeRole === "platform") {
+            const arrProg = train.edgeReversed
+              ? edge.lengthM - train.distanceOnEdgeM
+              : train.distanceOnEdgeM;
+            applyInPlacePlatformTurnback(
+              train,
+              edge,
+              train.edgeReversed,
+              arrProg,
+              train.currentStopIndex,
+            );
+          }
           train.status = "stopped";
           train.speedKmh = 0;
           train.lastPassedSignalSpeedKmh = undefined;
@@ -909,7 +1070,7 @@ export function stepSimulation(
   // ループ終了後に1回だけ閉塞・留置・信号・KPI を集約更新
   state.signalAspects = signalAspects;
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
-  state.parkedTrainsets = computeParkedTrainsets(graph, state.trains);
+  state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
   state.depots = computeDepotsState(graph, state.parkedTrainsets);
   state.kpi = computeFastKpis(state);
 
@@ -1236,7 +1397,7 @@ export function applyDispatchAction(
   }
 
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
-  state.parkedTrainsets = computeParkedTrainsets(graph, state.trains);
+  state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
   state.depots = computeDepotsState(graph, state.parkedTrainsets);
   state.signalAspects = computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets);
   state.kpi = computeFastKpis(state);

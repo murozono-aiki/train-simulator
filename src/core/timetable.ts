@@ -16,6 +16,7 @@ import type {
   TrackNode,
   TrainClass,
   TrainSchedule,
+  TrainsetSpec,
   TrainStop,
 } from "./types";
 
@@ -367,13 +368,239 @@ function resolveStationEndpoint(graph: TrackGraph, refId: string): TrackNode | n
 
 export interface TrainsetDutySummary {
   trainsetId: string;
+  name: string;
   dutyNumber: string;
   cars: number;
+  homeNodeId: string;
   trains: TrainSchedule[];
   startNodeId: string;
   endNodeId: string;
   isBalanced: boolean;
   hasWarp: boolean;
+}
+
+/**
+ * 既存ダイヤ（旧 .tnet 互換含む）から独立した車両編成（TrainsetSpec）配列を導出・正規化する。
+ */
+export function ensureTrainsets(graph: TrackGraph, timetable: Timetable): TrainsetSpec[] {
+  const trainById = new Map<string, TrainSchedule>();
+  for (const t of timetable.trains) {
+    if (!t.isSpare) trainById.set(t.id, t);
+  }
+
+  if (timetable.trainsets) {
+    return timetable.trainsets.map((ts) => ({
+      ...ts,
+      assignedTrainIds: ts.assignedTrainIds.filter((id) => trainById.has(id)),
+    }));
+  }
+
+  const fallbackHome =
+    graph.nodes.find((n) => n.kind === "depot")?.id ??
+    graph.nodes.find((n) => n.kind === "station")?.id ??
+    "";
+
+  const bySet = new Map<string, TrainSchedule[]>();
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    const key = tr.trainsetId?.trim();
+    if (!key) continue;
+    const list = bySet.get(key) ?? [];
+    list.push(tr);
+    bySet.set(key, list);
+  }
+
+  const out: TrainsetSpec[] = [];
+  for (const [id, list] of bySet.entries()) {
+    const ordered = [...list].sort((a, b) => {
+      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
+      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
+    });
+    const first = ordered[0];
+    const dutyNumber =
+      ordered.find((t) => t.dutyNumber)?.dutyNumber ?? `${id.replace(/^F/i, "") || id}運用`;
+    out.push({
+      id,
+      name: `${id}編成`,
+      dutyNumber,
+      cars: first.cars,
+      capacity: first.cars * 145,
+      homeNodeId: first.originDepotNodeId ?? first.stops[0]?.nodeId ?? fallbackHome,
+      assignedTrainIds: ordered.map((t) => t.id),
+    });
+  }
+
+  return out.sort((a, b) => a.dutyNumber.localeCompare(b.dutyNumber, "ja"));
+}
+
+/**
+ * 車両編成側の割当（trainsets[].assignedTrainIds）を列車（trains[]）側へ単一ソース同期する。
+ * 編成未割当の列車は削除せず trainsetId / dutyNumber / dutyOrder をクリアして保持する。
+ */
+export function syncTrainsetAssignments(
+  timetable: Timetable,
+  trainsets: TrainsetSpec[],
+): Timetable {
+  const assignMeta = new Map<string, { ts: TrainsetSpec; order: number }>();
+  const normalizedSets: TrainsetSpec[] = trainsets.map((ts) => {
+    const seen = new Set<string>();
+    const uniqueIds: string[] = [];
+    for (const id of ts.assignedTrainIds) {
+      if (seen.has(id) || assignMeta.has(id)) continue;
+      if (!timetable.trains.some((t) => t.id === id)) continue;
+      seen.add(id);
+      uniqueIds.push(id);
+      assignMeta.set(id, { ts, order: uniqueIds.length });
+    }
+    return { ...ts, capacity: ts.cars * 145, assignedTrainIds: uniqueIds };
+  });
+
+  const trains = timetable.trains.map((tr) => {
+    if (tr.isSpare) return tr;
+    const meta = assignMeta.get(tr.id);
+    if (!meta) {
+      if (!tr.trainsetId && !tr.dutyNumber && tr.dutyOrder === undefined) return tr;
+      return {
+        ...tr,
+        trainsetId: undefined,
+        dutyNumber: undefined,
+        dutyOrder: undefined,
+      };
+    }
+    const isDeadhead = Boolean(tr.isDeadhead || tr.trainClass === "deadhead");
+    return {
+      ...tr,
+      trainsetId: meta.ts.id,
+      dutyNumber: meta.ts.dutyNumber,
+      dutyOrder: meta.order,
+      cars: meta.ts.cars,
+      capacity: isDeadhead ? 0 : meta.ts.cars * 145,
+      originDepotNodeId: meta.ts.homeNodeId || tr.originDepotNodeId,
+      returnDepotNodeId: meta.ts.homeNodeId || tr.returnDepotNodeId,
+    };
+  });
+
+  return {
+    ...timetable,
+    trainsets: normalizedSets,
+    trains,
+  };
+}
+
+/**
+ * 新規車両編成を追加する（担当スジ0本から作成でき、後から既存スジを割り当て可能）。
+ */
+export function createTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  spec: { id?: string; name?: string; dutyNumber?: string; cars: number; homeNodeId: string },
+): { timetable: Timetable; created: TrainsetSpec } {
+  const trainsets = ensureTrainsets(graph, timetable);
+  const usedIds = new Set(trainsets.map((t) => t.id));
+  let id = spec.id?.trim() || "";
+  if (!id || usedIds.has(id)) {
+    for (let n = trainsets.length + 1; n < 999; n++) {
+      const cand = `F${String(n).padStart(2, "0")}`;
+      if (!usedIds.has(cand)) {
+        id = cand;
+        break;
+      }
+    }
+  }
+  const cars = Math.max(1, Math.min(12, Math.round(spec.cars)));
+  const created: TrainsetSpec = {
+    id,
+    name: spec.name?.trim() || `${id}編成`,
+    dutyNumber: spec.dutyNumber?.trim() || `${id.replace(/^F/i, "") || id}運用`,
+    cars,
+    capacity: cars * 145,
+    homeNodeId: spec.homeNodeId,
+    assignedTrainIds: [],
+  };
+  return {
+    timetable: syncTrainsetAssignments(timetable, [...trainsets, created]),
+    created,
+  };
+}
+
+/**
+ * 車両編成を削除する（担当していた片道列車ダイヤは消さず「未割当スジ」として保持）。
+ */
+export function deleteTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+): Timetable {
+  const nextSets = ensureTrainsets(graph, timetable).filter((t) => t.id !== trainsetId);
+  return syncTrainsetAssignments(timetable, nextSets);
+}
+
+/**
+ * 車両編成の属性（名称・運用番号・両数・所属車庫/駅）を更新し、割当済み列車へ反映する。
+ */
+export function updateTrainsetSpec(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+  patch: Partial<Pick<TrainsetSpec, "name" | "dutyNumber" | "cars" | "homeNodeId">>,
+): Timetable {
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) => {
+    if (ts.id !== trainsetId) return ts;
+    const cars = patch.cars !== undefined ? Math.max(1, Math.min(12, Math.round(patch.cars))) : ts.cars;
+    return {
+      ...ts,
+      name: patch.name !== undefined ? patch.name.trim() || ts.name : ts.name,
+      dutyNumber: patch.dutyNumber !== undefined ? patch.dutyNumber.trim() || ts.dutyNumber : ts.dutyNumber,
+      cars,
+      capacity: cars * 145,
+      homeNodeId: patch.homeNodeId !== undefined ? patch.homeNodeId : ts.homeNodeId,
+    };
+  });
+  return syncTrainsetAssignments(timetable, nextSets);
+}
+
+/**
+ * 既存の片道列車（スジ）を任意の車両編成へ割当・移管・割当解除（null）する。
+ */
+export function assignTrainToTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainId: string,
+  targetTrainsetId: string | null,
+): Timetable {
+  const train = timetable.trains.find((t) => t.id === trainId);
+  if (!train) return timetable;
+  const depSec = train.stops[0]?.departureSec ?? 0;
+  const trainById = new Map(timetable.trains.map((t) => [t.id, t]));
+
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) => {
+    const filtered = ts.assignedTrainIds.filter((id) => id !== trainId);
+    if (targetTrainsetId && ts.id === targetTrainsetId) {
+      // 発車時刻順に自然な位置へ挿入
+      const inserted = [...filtered, trainId].sort(
+        (a, b) => (trainById.get(a)?.stops[0]?.departureSec ?? depSec) - (trainById.get(b)?.stops[0]?.departureSec ?? depSec),
+      );
+      return { ...ts, assignedTrainIds: inserted };
+    }
+    return { ...ts, assignedTrainIds: filtered };
+  });
+
+  return syncTrainsetAssignments(timetable, nextSets);
+}
+
+/**
+ * どの車両編成にも割り当てられていない片道列車（スジ）一覧を返す。
+ */
+export function getUnassignedTrains(graph: TrackGraph, timetable: Timetable): TrainSchedule[] {
+  const assigned = new Set<string>();
+  for (const ts of ensureTrainsets(graph, timetable)) {
+    for (const id of ts.assignedTrainIds) assigned.add(id);
+  }
+  return timetable.trains
+    .filter((t) => !t.isSpare && !assigned.has(t.id))
+    .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
 }
 
 /**
@@ -407,26 +634,35 @@ export function suggestTrainNumber(
 }
 
 /**
- * 編成（trainsetId）ごとの終日運用シーケンス・始終一致・ワープ有無を集計する。
+ * 編成（TrainsetSpec）ごとの終日運用シーケンス・始終一致・ワープ有無を集計する。
+ * 担当列車 0 本の空き編成も含めて返す。
  */
 export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): TrainsetDutySummary[] {
-  const bySet = new Map<string, TrainSchedule[]>();
-  for (const tr of timetable.trains) {
-    if (tr.isSpare || tr.stops.length < 2) continue;
-    const key = tr.trainsetId?.trim() || tr.id;
-    const list = bySet.get(key) ?? [];
-    list.push(tr);
-    bySet.set(key, list);
-  }
+  const trainsets = ensureTrainsets(graph, timetable);
+  const trainById = new Map(timetable.trains.map((t) => [t.id, t]));
 
   const summaries: TrainsetDutySummary[] = [];
-  for (const [trainsetId, list] of bySet.entries()) {
-    const ordered = [...list].sort((a, b) => {
-      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
-      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
-      if (oa !== ob) return oa - ob;
-      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
-    });
+  for (const ts of trainsets) {
+    const ordered = ts.assignedTrainIds
+      .map((id) => trainById.get(id))
+      .filter((t): t is TrainSchedule => Boolean(t && !t.isSpare && t.stops.length >= 2));
+
+    if (ordered.length === 0) {
+      summaries.push({
+        trainsetId: ts.id,
+        name: ts.name,
+        dutyNumber: ts.dutyNumber,
+        cars: ts.cars,
+        homeNodeId: ts.homeNodeId,
+        trains: [],
+        startNodeId: ts.homeNodeId,
+        endNodeId: ts.homeNodeId,
+        isBalanced: true,
+        hasWarp: false,
+      });
+      continue;
+    }
+
     const first = ordered[0];
     const last = ordered[ordered.length - 1];
     const startNodeId = first.stops[0].nodeId;
@@ -448,12 +684,12 @@ export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): Trai
       }
     }
 
-    const dutyNumber =
-      ordered.find((t) => t.dutyNumber)?.dutyNumber ?? `${trainsetId.replace(/^F/i, "") || trainsetId}運用`;
     summaries.push({
-      trainsetId,
-      dutyNumber,
-      cars: first.cars,
+      trainsetId: ts.id,
+      name: ts.name,
+      dutyNumber: ts.dutyNumber,
+      cars: ts.cars,
+      homeNodeId: ts.homeNodeId,
       trains: ordered,
       startNodeId,
       endNodeId,
@@ -466,7 +702,7 @@ export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): Trai
 }
 
 /**
- * 同一編成の運用順序を入れ替え、dutyOrder を 1..N で振り直し始発時刻を相互スワップする。
+ * 同一編成の運用順序を入れ替え、dutyOrder / assignedTrainIds を振り直し始発時刻を相互スワップする。
  */
 export function reorderTrainInDuty(
   timetable: Timetable,
@@ -500,8 +736,13 @@ export function reorderTrainInDuty(
   const newOrderById = new Map<string, number>();
   reordered.forEach((t, i) => newOrderById.set(t.id, i + 1));
 
+  const nextTrainsets = timetable.trainsets?.map((ts) =>
+    ts.id === trainsetId ? { ...ts, assignedTrainIds: reordered.map((t) => t.id) } : ts,
+  );
+
   return {
     ...timetable,
+    trainsets: nextTrainsets,
     trains: timetable.trains.map((tr) => {
       const newOrder = newOrderById.get(tr.id);
       if (newOrder === undefined) return tr;
@@ -523,7 +764,7 @@ export function reorderTrainInDuty(
 }
 
 /**
- * 編成の末尾列車から連続する折返し・回送の次運用を追加し、列車番号を自動切替する。
+ * 編成の末尾（または空き編成なら所属位置）から連続する折返し・回送の次運用を追加し、列車番号を自動切替する。
  */
 export function appendDutyTrip(
   graph: TrackGraph,
@@ -538,11 +779,11 @@ export function appendDutyTrip(
   },
 ): { timetable: Timetable; created: TrainSchedule } | null {
   const duty = getTrainsetDuties(graph, timetable).find((d) => d.trainsetId === trainsetId);
-  if (!duty || duty.trains.length === 0) return null;
+  if (!duty) return null;
 
   const last = duty.trains[duty.trains.length - 1];
-  const lastEndStop = last.stops[last.stops.length - 1];
-  const startNode = resolveStationEndpoint(graph, lastEndStop.nodeId);
+  const lastEndStop = last?.stops[last.stops.length - 1];
+  const startNode = resolveStationEndpoint(graph, lastEndStop?.nodeId ?? duty.homeNodeId);
   const endNode = resolveStationEndpoint(graph, opts.endNodeId);
   if (!startNode || !endNode) return null;
 
@@ -554,7 +795,9 @@ export function appendDutyTrip(
       opts.trainClass,
       timetable.trains.map((t) => t.number),
     );
-  const departSec = lastEndStop.arrivalSec + Math.max(60, opts.turnbackDwellSec ?? 240);
+  const departSec = lastEndStop
+    ? lastEndStop.arrivalSec + Math.max(60, opts.turnbackDwellSec ?? 240)
+    : timetable.startSec + 300;
   const nextOrder = duty.trains.length + 1;
   const isDeadhead = opts.trainClass === "deadhead";
   const dirLabel = direction === "outbound" ? "下り" : "上り";
@@ -570,8 +813,8 @@ export function appendDutyTrip(
     startNodeId: startNode.id,
     endNodeId: endNode.id,
     departSec,
-    originDepotNodeId: last.originDepotNodeId,
-    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? endNode.id : last.returnDepotNodeId,
+    originDepotNodeId: duty.homeNodeId,
+    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? endNode.id : duty.homeNodeId,
     trainsetId,
     isDeadhead,
     waypoints: opts.waypoints,
@@ -580,18 +823,25 @@ export function appendDutyTrip(
   });
   if (!created) return null;
 
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) =>
+    ts.id === trainsetId
+      ? { ...ts, assignedTrainIds: [...ts.assignedTrainIds, created.id] }
+      : ts,
+  );
+  const merged: Timetable = {
+    ...timetable,
+    endSec: Math.max(timetable.endSec, created.stops[created.stops.length - 1].departureSec + 300),
+    trains: [...timetable.trains, created],
+  };
+
   return {
-    timetable: {
-      ...timetable,
-      endSec: Math.max(timetable.endSec, created.stops[created.stops.length - 1].departureSec + 300),
-      trains: [...timetable.trains, created],
-    },
+    timetable: syncTrainsetAssignments(merged, nextSets),
     created,
   };
 }
 
 /**
- * 列車番号・運用番号・編成IDを更新する（dutyNumber 変更時は同一編成の全列車へ一括反映）。
+ * 列車番号・運用番号・編成IDを更新する（dutyNumber 変更時は同一編成の全列車および TrainsetSpec へ反映）。
  */
 export function updateTrainIdentity(
   timetable: Timetable,
@@ -604,8 +854,14 @@ export function updateTrainIdentity(
   const nextSetId = patch.trainsetId !== undefined ? patch.trainsetId.trim() || undefined : target.trainsetId;
   const nextDuty = patch.dutyNumber !== undefined ? patch.dutyNumber.trim() || undefined : undefined;
 
+  const nextTrainsets =
+    nextDuty !== undefined && timetable.trainsets
+      ? timetable.trainsets.map((ts) => (ts.id === oldSetId ? { ...ts, dutyNumber: nextDuty || ts.dutyNumber } : ts))
+      : timetable.trainsets;
+
   return {
     ...timetable,
+    trainsets: nextTrainsets,
     trains: timetable.trains.map((tr) => {
       const sameSet = (tr.trainsetId?.trim() || tr.id) === oldSetId;
       if (tr.id === trainId) {

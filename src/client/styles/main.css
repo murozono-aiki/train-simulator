@@ -304,9 +304,34 @@ button.active {
   flex: 1 1 62%;
   display: flex;
   flex-direction: column;
-  min-height: 240px;
+  min-height: 90px;
   position: relative;
+}
+
+.pane-resizer {
+  flex: 0 0 6px;
+  background: var(--surface-sub);
+  border-top: 1px solid var(--border-strong);
   border-bottom: 1px solid var(--border-strong);
+  cursor: ns-resize;
+  position: relative;
+  touch-action: none;
+}
+
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 2px;
+  transform: translate(-50%, -50%);
+  background: var(--border-strong);
+}
+
+.pane-resizer:hover,
+.pane-resizer:focus-visible {
+  background: var(--accent-bg);
 }
 
 .canvas-wrap {
@@ -339,8 +364,8 @@ button.active {
 /* 下部台帳ペイン（開閉可能） */
 .bottom-pane {
   flex: 0 0 38%;
-  min-height: 190px;
-  max-height: 55%;
+  min-height: 120px;
+  max-height: 85%;
   display: flex;
   flex-direction: column;
   background: var(--surface);
