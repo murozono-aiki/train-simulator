@@ -1834,12 +1834,13 @@ export class MapCanvasRenderer {
         ctx.font = `bold ${fs}px monospace`;
         const delayMin = Math.floor(tr.delaySec / 60);
         const paceTag = tr.pacingActive ? " 調整" : "";
+        const manualTag = tr.manualReverse ? " [退行]" : tr.manualMode ? " [手動]" : "";
         const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
-        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${congTag}`;
+        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${manualTag}${congTag}`;
         const tw = ctx.measureText(label).width;
         const lx = tr.position.x - tw / 2 - 20;
         const ly = tr.position.y - Math.max(120, 14 / this.zoom);
-        ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.heldByUser ? "#b45309" : "#1f2937";
+        ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.manualReverse ? "#0f766e" : tr.heldByUser ? "#b45309" : "#1f2937";
         ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, lx + 20, ly - fs * 0.12);
@@ -2058,6 +2059,22 @@ export class MapCanvasRenderer {
 
       ctx.restore();
 
+      // 手動現示オーバーライド中の信号には「M」バッジを重ねて明示
+      if (sim?.manualSignalOverrides?.[sig.id]) {
+        ctx.fillStyle = "#f59e0b";
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(r + 2, -r - 1, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#111827";
+        ctx.font = "bold 8px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("M", r + 2, -r + 2);
+        ctx.textAlign = "left";
+      }
+
       // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示設定「信号」対応）
       const showSingleSigLabel =
         this.opts.labelSettings.signal === "always"
@@ -2078,6 +2095,37 @@ export class MapCanvasRenderer {
       }
 
       ctx.restore();
+    }
+
+    // 手動分岐器鎖錠のオーバーレイ描画（開通先方向を強調表示）
+    if (sim?.manualSwitchOverrides) {
+      for (const [nodeId, targetEdgeId] of Object.entries(sim.manualSwitchOverrides)) {
+        const nd = graph.nodes.find((n) => n.id === nodeId);
+        const edge = this.cachedEdgeById.get(targetEdgeId);
+        if (!nd || !edge) continue;
+        const screenPt = this.worldToScreen(nd.position.x, nd.position.y);
+        const rev = edge.toNodeId === nd.id;
+        const tan = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, rev ? 1 : 0).tangent;
+        const dx = rev ? -tan.x : tan.x;
+        const dy = rev ? -tan.y : tan.y;
+        const ang = Math.atan2(dy, dx);
+        ctx.save();
+        ctx.translate(screenPt.x, screenPt.y);
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.rotate(ang);
+        ctx.fillStyle = "#f59e0b";
+        ctx.beginPath();
+        ctx.moveTo(16, 0);
+        ctx.lineTo(7, -4.5);
+        ctx.lineTo(7, 4.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
     }
   }
 

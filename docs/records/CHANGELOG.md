@@ -8,6 +8,42 @@
 
 ---
 
+## [1.6.0] - 2026-12-31
+
+### 変更内容
+- **過密・多駅自動生成ダイヤの 11:30 頃途切れバグの修正**:
+  - `src/core/autogen.ts` (`autoGenerateUrbanDenseTimetable`) において、FIFO 先頭編成のみを評価し、待機中に他列車が同一ホームを予約すると全イベントが永久失敗して 11:30 頃からダイヤが途切れるデッドロックを解消。
+  - 全待機編成の優先度順評価、`getNextOtherBookingOnPlatform` によるホーム占有衝突の事前回避、日中余剰編成の車庫一時入庫→夕ラッシュ再出庫（`tryMiddayReturnToDepot`）を導入し、16〜30 駅過密設定でも始発 05 時台〜終電 22/23 時台まで連続運行（`fatal=0`）を実現。
+- **山切り時の逆走・ワープ根本防止および物理不変条件の徹底**:
+  - `src/core/simulation.ts` に `isPhysicallyConnectedTransition`・`findForwardContinuationPath`・`reconcileTrainLegPathsAfterEdit` を導入。走行中の `SHORT_TURN` / `EXTRA_STOP` / `SKIP_STOP` / `CHANGE_PLATFORM_LIVE` 時に現在エッジ・進行方向からの物理連続前方経路を検証し、すでに通過・発車済みの駅への山切りや不連続経路への変更を拒否。
+  - `stepSimulation` 内で走行中のエッジ途中での `edgeReversed` 反転・非接続エッジ遷移・駅到達時の遠距離座標スナップを禁止し、構造的に列車ワープが発生しないよう強化。
+  - `src/client/main.ts` のクイック「山切り」ボタンも必ず現在位置より先の最寄り折返し可能駅を対象とするよう修正。
+- **先の駅での抑止予約・折り返し駅指定・折り返し後の運用割当（既存運用引継ぎ／新規列車作成）**:
+  - `DispatchAction` に `HOLD_AT_STATION` / `CANCEL_HOLD_AT_STATION` / 拡張 `SHORT_TURN`（`stopIndex`・`assignment`） / `ASSIGN_TURNBACK_DUTY` を追加。
+  - 駅到着時に自動で停止・抑止する先駅抑止予約、および折り返し駅到着後の編成に「本来別編成が担う予定だった既存未発車列車を出発番線自動変更付きで引き継ぐ（`takeover`）」または「新規折返し列車を作成して充当する（`create_new`）」運用割当を実装。
+- **線区不通時などの手動特殊運転（進行方向反転・自動 25km/h 制限・無閉塞・手動信号/分岐器）**:
+  - `TOGGLE_MANUAL_MODE`・`MANUAL_REVERSE_DIRECTION`（停車中のみ同一座標・無ワープのエンド交換）・`MANUAL_DRIVE_COMMAND`（手動発車/停止）・`TOGGLE_SIGNAL_OVERRIDE`（無閉塞運転）・`SET_MANUAL_SIGNAL`（`auto` / `R` / `YY` / `G`）・`SET_MANUAL_SWITCH`（在線インターロック付き手動開通方向指定）を実装。
+  - 退行運転および信号無視（無閉塞運転）時は自動で **25 km/h** 制限（不通エッジからの退行脱出時は **15 km/h**）を適用し、退行で前駅ホームへ戻ると自動停止・帰着記録（`manualArrivedNodeId`）してそのまま折返し運用を割当可能。
+  - `src/client/canvas/mapCanvas.ts` に `[手動]` / `[退行]` 列車バッジ、手動信号 `M` バッジ、手動分岐器鎖錠の琥珀色矢印オーバーレイを追加。
+- **マップ選択連動の自動スクロールと運行整理パネルのスクロール位置維持**:
+  - マップ上で列車を選択した際に `スジ図`（対象列車スジ＋現在時刻付近）および `運行整理`（対象列車行）へ自動スクロール。
+  - `運行整理` の 350ms 再生更新を軽量インプレース更新（`updateDispatchLiveCells`）化し、ボタン操作や再生中も `.dispatch-table-wrap` のスクロール位置がトップへ戻らないよう `preservePanelScrollAndFocus`（マイクロタスク復元ガード付き）と専用スクロール領域を整備。
+- `tests/unit/phase5.test.ts`（30 駅過密 06〜21 時台連続運行検証）・`tests/unit/dispatch-ops.test.ts`（新規: ワープ防止・先駅抑止・折返し引継ぎ/新規作成・手動退行 25km/h・手動信号/分岐器）・`tests/e2e/sujimia.spec.ts`（詳細整理カード・スクロール保持 E2E）を追加。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.6.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-031: 構造的ワープ防止不変条件・折返し運用再割当・手動特殊運転（退行 25km/h 制限）の設計
+- **背景**:
+  - 従来の「山切り」はグラフ先頭の折返し駅を機械的に選択し、走行中の列車でも `effectiveStops` を切り詰めて経路を最初から引き直していたため、現在エッジ上で突然逆向きになり別線路へワープする非現実的な挙動が発生していた。
+  - また、実運転整理では「先の駅で抑止する」「折返し駅で別編成予定の列車を番線変更して引き継ぐ／臨時折返し列車を作る」「駅間進出後に前方不通となった際、手動で信号・分岐・エンド交換を行い 25km/h 以下の退行運転で前駅へ戻る」といった柔軟な指令操作が求められる。
+- **決定**:
+  - 全経路遷移に `isPhysicallyConnectedTransition` と `findForwardContinuationPath` を強制し、物理的に前方から連続到達できないライブ編集は必ず拒否する。
+  - 逆走が必要な異常時は自動運行のワープではなく、停車確認→無ワープのエンド交換（`reverseTrainInPlace`）→自動 25km/h 速度制限付き手動運転＋手動信号/分岐鎖錠（在線インターロック付き）という現実の鉄道手順として明示的にモデル化する。
+  - 運行整理パネルの再生更新は構造変化がない限りセル値のみを書き換え、詳細操作カード＋独立スクロールテーブルにより操作時のスクロール戻りを根本解消する。
+
+---
+
 ## [1.5.0] - 2026-12-31
 
 ### 変更内容

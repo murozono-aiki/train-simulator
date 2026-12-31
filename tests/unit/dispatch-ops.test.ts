@@ -1,0 +1,314 @@
+import { describe, expect, it } from "vitest";
+import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
+import { computeTrainLengthM } from "../../src/core/control";
+import { generateProceduralDemandMap } from "../../src/core/demand";
+import {
+  applyDispatchAction,
+  createInitialSimulationState,
+  fastForwardSimulationTo,
+  getSwitchBranchOptions,
+  getTurnbackDestinationCandidates,
+  getTurnbackTakeoverCandidates,
+  stepSimulation,
+} from "../../src/core/simulation";
+import { getNodeGroupId } from "../../src/core/topology";
+
+describe("v1.6.0: anti-warp, future-station hold, turnback duty assignment, and manual special ops", () => {
+  it("prevents reverse/warp on SHORT_TURN (rejects passed stops, maintains zero-warp continuity to turnback station)", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 7 * 3600 + 15 * 60);
+
+    // 走行中で途中駅をまだ2駅以上残す列車を探す
+    let runner = sim.trains.find(
+      (t) =>
+        t.status === "running" &&
+        !t.cancelled &&
+        t.currentStopIndex >= 1 &&
+        t.currentStopIndex + 2 < t.effectiveStops.length,
+    );
+    for (let s = 0; !runner && s < 240; s++) {
+      sim = stepSimulation(sim, graph, 2);
+      runner = sim.trains.find(
+        (t) =>
+          t.status === "running" &&
+          !t.cancelled &&
+          t.currentStopIndex >= 1 &&
+          t.currentStopIndex + 2 < t.effectiveStops.length,
+      );
+    }
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+
+    const beforeLen = runner.effectiveStops.length;
+    // 1) すでに発車・通過済みの過去駅を指定した山切りは拒否され、駅リストが壊れない
+    const passedNodeId = runner.effectiveStops[0].nodeId;
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: runner.trainId,
+      stopIndex: 0,
+      turnbackNodeId: passedNodeId,
+    });
+    expect(sim.trains.find((t) => t.trainId === runner.trainId)!.effectiveStops.length).toBe(beforeLen);
+
+    // 2) 先の途中駅で山切りすると、現在エッジ・進行方向を維持したままワープせず到着する
+    const targetIdx = runner.currentStopIndex + 1;
+    const targetNodeId = runner.effectiveStops[targetIdx].nodeId;
+    const prevEdgeId = runner.edgeId;
+    const prevReversed = runner.edgeReversed;
+    let prevPos = { ...runner.position };
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: runner.trainId,
+      stopIndex: targetIdx,
+      turnbackNodeId: targetNodeId,
+    });
+    const afterCmd = sim.trains.find((t) => t.trainId === runner.trainId)!;
+    expect(afterCmd.effectiveStops.length).toBe(targetIdx + 1);
+    expect(afterCmd.edgeId).toBe(prevEdgeId);
+    expect(afterCmd.edgeReversed).toBe(prevReversed);
+
+    // 1秒刻みで進めて、毎ステップの移動距離が物理上限（<= 60m/s）を超えない（ワープゼロ）ことを確認
+    let reachedShortTurn = false;
+    for (let s = 0; s < 480; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      const cur = sim.trains.find((t) => t.trainId === runner.trainId)!;
+      if (cur.status === "returned") {
+        reachedShortTurn = true;
+        break;
+      }
+      const stepDist = Math.hypot(cur.position.x - prevPos.x, cur.position.y - prevPos.y);
+      expect(stepDist).toBeLessThan(65);
+      prevPos = { ...cur.position };
+    }
+    expect(reachedShortTurn).toBe(true);
+  }, 20000);
+
+  it("holds a train automatically upon arriving at a specified future station (HOLD_AT_STATION / CANCEL_HOLD_AT_STATION)", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 6 * 3600 + 30 * 60);
+
+    const runner = sim.trains.find(
+      (t) =>
+        t.status === "running" &&
+        !t.cancelled &&
+        t.currentStopIndex + 2 < t.effectiveStops.length &&
+        !t.effectiveStops[t.currentStopIndex + 1].pass,
+    );
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+
+    const targetIdx = runner.currentStopIndex + 1;
+    // 予約→解除→再予約が正しく反映される
+    sim = applyDispatchAction(sim, graph, {
+      type: "HOLD_AT_STATION",
+      trainId: runner.trainId,
+      stopIndex: targetIdx,
+    });
+    expect(sim.trains.find((t) => t.trainId === runner.trainId)!.effectiveStops[targetIdx].holdOnArrival).toBe(true);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "CANCEL_HOLD_AT_STATION",
+      trainId: runner.trainId,
+      stopIndex: targetIdx,
+    });
+    expect(sim.trains.find((t) => t.trainId === runner.trainId)!.effectiveStops[targetIdx].holdOnArrival).toBe(false);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "HOLD_AT_STATION",
+      trainId: runner.trainId,
+      stopIndex: targetIdx,
+    });
+
+    // 到着するまで進めると自動で抑止（heldByUser=true, 速度0）になる
+    let heldAtTarget = false;
+    for (let s = 0; s < 420; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      const cur = sim.trains.find((t) => t.trainId === runner.trainId)!;
+      if (cur.currentStopIndex === targetIdx && cur.heldByUser) {
+        heldAtTarget = true;
+        expect(cur.speedKmh).toBe(0);
+        break;
+      }
+    }
+    expect(heldAtTarget).toBe(true);
+  }, 20000);
+
+  it("assigns a newly created return train or takes over an existing scheduled train after turnback without warping", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 7 * 3600 + 10 * 60);
+
+    // 1) 新規折返し列車作成（create_new）の検証
+    const runner = sim.trains.find(
+      (t) =>
+        t.status === "running" &&
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.currentStopIndex + 2 < t.effectiveStops.length,
+    );
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+
+    const tbIdx = runner.currentStopIndex + 1;
+    const tbNodeId = runner.effectiveStops[tbIdx].nodeId;
+    const destCands = getTurnbackDestinationCandidates(graph, tbNodeId);
+    expect(destCands.length).toBeGreaterThan(0);
+
+    const prevCount = sim.trains.length;
+    const depSec = Math.max(sim.timeSec + 180, runner.effectiveStops[tbIdx].arrivalSec + 90);
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: runner.trainId,
+      stopIndex: tbIdx,
+      turnbackNodeId: tbNodeId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: destCands[0].nodeId,
+        departureSec: depSec,
+        trainClass: "local",
+      },
+    });
+    expect(sim.trains.length).toBe(prevCount + 1);
+    const newTrain = sim.trains[sim.trains.length - 1];
+    expect(newTrain.trainsetId).toBe(runner.trainsetId);
+    expect(newTrain.effectiveStops[0].nodeId).toBe(tbNodeId);
+    expect(newTrain.effectiveStops[newTrain.effectiveStops.length - 1].nodeId).toBe(destCands[0].nodeId);
+
+    // 2) 既存運用引継ぎ（takeover・出発番線自動変更含む）の検証
+    const secondRunner = sim.trains.find(
+      (t) =>
+        t.trainId !== runner.trainId &&
+        t.status === "running" &&
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.currentStopIndex + 1 < t.effectiveStops.length,
+    );
+    if (secondRunner) {
+      const tbIdx2 = secondRunner.currentStopIndex + 1;
+      const tbNodeId2 = secondRunner.effectiveStops[tbIdx2].nodeId;
+      const takeCands = getTurnbackTakeoverCandidates(sim, graph, secondRunner.trainId, tbNodeId2);
+      if (takeCands.length > 0) {
+        const picked = takeCands[0];
+        sim = applyDispatchAction(sim, graph, {
+          type: "SHORT_TURN",
+          trainId: secondRunner.trainId,
+          stopIndex: tbIdx2,
+          turnbackNodeId: tbNodeId2,
+          assignment: {
+            mode: "takeover",
+            targetTrainId: picked.trainId,
+            overrideDeparturePlatform: true,
+          },
+        });
+        const taken = sim.trains.find((t) => t.trainId === picked.trainId)!;
+        expect(taken.trainsetId).toBe(secondRunner.trainsetId);
+        // 引継ぎ列車の発駅ノードが到着番線（tbNodeId2）と物理一致していること（ワープゼロ保証）
+        expect(taken.effectiveStops[0].nodeId).toBe(tbNodeId2);
+        expect(getNodeGroupId(graph, taken.effectiveStops[0].nodeId)).toBe(getNodeGroupId(graph, tbNodeId2));
+      }
+    }
+  }, 20000);
+
+  it("supports manual special ops: signal/switch overrides with interlocking, in-place reverse with 25km/h limit, and docking back at station", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 6 * 3600 + 45 * 60);
+
+    // 走行中（速度 > 10km/h）の列車を選ぶ
+    const runner = sim.trains.find(
+      (t) => t.status === "running" && !t.cancelled && t.speedKmh > 10 && t.edgeId,
+    );
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+
+    // 1) 走行中の進行方向反転は拒否される
+    const revBefore = Boolean(runner.manualReverse);
+    sim = applyDispatchAction(sim, graph, { type: "MANUAL_REVERSE_DIRECTION", trainId: runner.trainId });
+    expect(Boolean(sim.trains.find((t) => t.trainId === runner.trainId)!.manualReverse)).toBe(revBefore);
+
+    // 2) 手動運転ON → 停止させる
+    sim = applyDispatchAction(sim, graph, { type: "TOGGLE_MANUAL_MODE", trainId: runner.trainId, enabled: true });
+    for (let s = 0; s < 40; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      if (sim.trains.find((t) => t.trainId === runner.trainId)!.speedKmh <= 0.1) break;
+    }
+    const stoppedTr = sim.trains.find((t) => t.trainId === runner.trainId)!;
+    expect(stoppedTr.speedKmh).toBeLessThanOrEqual(0.5);
+    const posBeforeRev = { ...stoppedTr.position };
+    const edgeBeforeRev = stoppedTr.edgeId;
+
+    // 3) 停車中に進行方向を反転 → 車体は動かず後尾運転台へ正確にエンド交換（直線距離 ≒ 編成全長、再反転で元の先頭座標へ完全一致）
+    sim = applyDispatchAction(sim, graph, { type: "MANUAL_REVERSE_DIRECTION", trainId: runner.trainId });
+    const afterRev = sim.trains.find((t) => t.trainId === runner.trainId)!;
+    expect(afterRev.manualReverse).toBe(true);
+    const trainLenM = computeTrainLengthM(stoppedTr.cars);
+    const cabSwapDist = Math.hypot(afterRev.position.x - posBeforeRev.x, afterRev.position.y - posBeforeRev.y);
+    expect(cabSwapDist).toBeLessThanOrEqual(trainLenM + 5);
+
+    // 一度順方向へ戻すと先頭座標が元の位置近傍へ戻る（同一エッジ収容時）
+    if (afterRev.edgeId === edgeBeforeRev) {
+      expect(Math.abs(cabSwapDist - trainLenM)).toBeLessThan(15);
+    }
+
+    // 4) 信号無視（無閉塞）ON＋手動発車 → 自動で 25km/h 上限が適用されつつワープなく退行する
+    sim = applyDispatchAction(sim, graph, { type: "TOGGLE_SIGNAL_OVERRIDE", trainId: runner.trainId, enabled: true });
+    sim = applyDispatchAction(sim, graph, { type: "MANUAL_DRIVE_COMMAND", trainId: runner.trainId, command: "proceed" });
+
+    let maxReverseSpeed = 0;
+    let movedDistance = 0;
+    let prevPos = { ...afterRev.position };
+    for (let s = 0; s < 35; s++) {
+      sim = stepSimulation(sim, graph, 1);
+      const cur = sim.trains.find((t) => t.trainId === runner.trainId)!;
+      maxReverseSpeed = Math.max(maxReverseSpeed, cur.speedKmh);
+      const stepD = Math.hypot(cur.position.x - prevPos.x, cur.position.y - prevPos.y);
+      expect(stepD).toBeLessThan(20); // 25km/h (~6.94m/s) 以下なので 1s で絶対に飛ばない
+      movedDistance += stepD;
+      prevPos = { ...cur.position };
+      if (cur.manualArrivedNodeId) break;
+    }
+    expect(maxReverseSpeed).toBeGreaterThan(2);
+    expect(maxReverseSpeed).toBeLessThanOrEqual(25.2);
+    expect(movedDistance).toBeGreaterThan(15);
+
+    // 5) 手動信号オーバーライド（R / YY / G / auto）の動作確認
+    const anySignal = (graph.signals ?? [])[0];
+    expect(anySignal).toBeTruthy();
+    if (anySignal) {
+      sim = applyDispatchAction(sim, graph, { type: "SET_MANUAL_SIGNAL", signalId: anySignal.id, mode: "R" });
+      expect(sim.manualSignalOverrides?.[anySignal.id]).toBe("R");
+      sim = stepSimulation(sim, graph, 1);
+      expect(sim.signalAspects?.[anySignal.id]?.aspect).toBe("R");
+
+      sim = applyDispatchAction(sim, graph, { type: "SET_MANUAL_SIGNAL", signalId: anySignal.id, mode: "auto" });
+      expect(sim.manualSignalOverrides?.[anySignal.id]).toBeUndefined();
+    }
+
+    // 6) 手動分岐器オーバーライドの動作確認
+    const swNode = graph.nodes.find((n) => getSwitchBranchOptions(graph, n.id).length >= 2);
+    expect(swNode).toBeTruthy();
+    if (swNode) {
+      const opts = getSwitchBranchOptions(graph, swNode.id);
+      sim = applyDispatchAction(sim, graph, {
+        type: "SET_MANUAL_SWITCH",
+        nodeId: swNode.id,
+        targetEdgeId: opts[0].edgeId,
+      });
+      // 在線していなければ手動鎖錠される（在線中ならインターロックログが記録される）
+      const locked = sim.manualSwitchOverrides?.[swNode.id];
+      const interlockWarn = sim.logs[sim.logs.length - 1]?.message.includes("転換不可");
+      expect(locked === opts[0].edgeId || interlockWarn).toBe(true);
+    }
+  }, 20000);
+});

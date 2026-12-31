@@ -1,6 +1,7 @@
-import { getCachedArcLengthTable, sampleByDistance } from "./bezier";
+import { curvatureAt, getCachedArcLengthTable, sampleByDistance } from "./bezier";
 import {
   computeDynamicBoardingDwellSec,
+  computePhysicsLegTravelSec,
   getTimeOfDayDemandFactor,
   TIMETABLE_MIN_SEC,
 } from "./scheduleModel";
@@ -12,6 +13,8 @@ import {
   computeTrainLengthM,
   EMERGENCY_DECEL_MPS2,
   evaluateControlAuthority,
+  getEdgeAllowedDirections,
+  getIncidentAffectedEdgeIds,
   kmhToMps,
   mpsToKmh,
   SERVICE_ACCEL_MPS2,
@@ -33,6 +36,7 @@ import type {
   Incident,
   IncidentType,
   ParkedTrainset,
+  Point2D,
   RouteWaypoint,
   SimulationState,
   Timetable,
@@ -40,8 +44,11 @@ import type {
   TrackGraph,
   TrackNode,
   TrackSignal,
+  TrainClass,
   TrainRuntimeState,
+  TrainSchedule,
   TrainStop,
+  TurnbackAssignmentOption,
 } from "./types";
 
 const ON_TIME_THRESHOLD_SEC = 120;
@@ -51,6 +58,574 @@ const RECOVERY_HOLD_REQUIRED_SEC = 120;
 
 const PLATFORM_STOP_MARGIN_M = 28;
 const DEPOT_BUMPER_MARGIN_M = 30;
+const MANUAL_REVERSE_SPEED_LIMIT_KMH = 25;
+const MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH = 25;
+const MANUAL_SUSPENDED_EVAC_SPEED_LIMIT_KMH = 15;
+
+function getEdgeExitNodeId(edge: TrackEdge, reversed: boolean): string {
+  return reversed ? edge.fromNodeId : edge.toNodeId;
+}
+
+function getEdgeEntryNodeId(edge: TrackEdge, reversed: boolean): string {
+  return reversed ? edge.toNodeId : edge.fromNodeId;
+}
+
+/**
+ * 列車が prevEdge から nextEdge へワープせずに物理連続遷移できるか検証する。
+ */
+export function isPhysicallyConnectedTransition(
+  prevEdge: TrackEdge,
+  prevReversed: boolean,
+  nextEdge: TrackEdge,
+  nextReversed: boolean,
+): boolean {
+  if (prevEdge.id === nextEdge.id) return false;
+  return getEdgeExitNodeId(prevEdge, prevReversed) === getEdgeEntryNodeId(nextEdge, nextReversed);
+}
+
+function edgeUnitTangentAtNode(edge: TrackEdge, nodeId: string, incoming: boolean): Point2D {
+  if (incoming) {
+    if (edge.toNodeId === nodeId) {
+      return curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, 1).tangent;
+    }
+    const t0 = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, 0).tangent;
+    return { x: -t0.x, y: -t0.y };
+  }
+  if (edge.fromNodeId === nodeId) {
+    return curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, 0).tangent;
+  }
+  const t1 = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, 1).tangent;
+  return { x: -t1.x, y: -t1.y };
+}
+
+/**
+ * 現在走行中のエッジ (curEdge, curReversed) の進行方向そのままから、
+ * 逆走・急折返し・ワープを一切起こさずに targetNodeId へ到達する前方連続経路を探索する。
+ */
+function findForwardContinuationPath(
+  graph: TrackGraph,
+  curEdge: TrackEdge,
+  curReversed: boolean,
+  targetNodeId: string,
+  stopAtTarget: boolean,
+): LegStep[] | null {
+  const curEntry = getEdgeEntryNodeId(curEdge, curReversed);
+  const curExit = getEdgeExitNodeId(curEdge, curReversed);
+  const firstStep: LegStep = {
+    edgeId: curEdge.id,
+    reversed: curReversed,
+    fromNodeId: curEntry,
+    toNodeId: curExit,
+  };
+
+  // すでに目標ホームの進行側半エッジ上に在線中
+  if (curEntry === targetNodeId && curEdge.edgeRole === "platform") {
+    if (stopAtTarget) {
+      return [
+        {
+          ...firstStep,
+          stopAtProgressM: computePlatformStopProgressM(graph, curEdge, curReversed),
+        },
+      ];
+    }
+    return [firstStep];
+  }
+
+  // 現在エッジの終端がそのまま目標ノード
+  if (curExit === targetNodeId) {
+    const steps: LegStep[] = [firstStep];
+    if (stopAtTarget) {
+      const cont = findPlatformContinuation(graph, targetNodeId, curEdge.id);
+      if (cont) {
+        steps.push({
+          edgeId: cont.edge.id,
+          reversed: cont.reversed,
+          fromNodeId: targetNodeId,
+          toNodeId: cont.toNodeId,
+          stopAtProgressM: cont.stopAtProgressM,
+        });
+      }
+    }
+    return steps;
+  }
+
+  const edgesByNode = new Map<string, TrackEdge[]>();
+  const allowedDirByEdge = new Map<string, { forward: boolean; backward: boolean }>();
+  const signalsByEdge = new Map<string, TrackSignal[]>();
+  for (const s of graph.signals ?? []) {
+    const l = signalsByEdge.get(s.edgeId);
+    if (l) l.push(s);
+    else signalsByEdge.set(s.edgeId, [s]);
+  }
+  for (const e of graph.edges) {
+    const fl = edgesByNode.get(e.fromNodeId);
+    if (fl) fl.push(e);
+    else edgesByNode.set(e.fromNodeId, [e]);
+    const tl = edgesByNode.get(e.toNodeId);
+    if (tl) tl.push(e);
+    else edgesByNode.set(e.toNodeId, [e]);
+    allowedDirByEdge.set(e.id, getEdgeAllowedDirections(e, signalsByEdge.get(e.id)));
+  }
+
+  type StateKey = string; // `${nodeId}|${prevEdgeId}`
+  const startKey: StateKey = `${curExit}|${curEdge.id}`;
+  const dist = new Map<StateKey, number>([[startKey, 0]]);
+  const prevMap = new Map<StateKey, { prevKey: StateKey; step: LegStep }>();
+  const queue: Array<{ key: StateKey; nodeId: string; prevEdge: TrackEdge; cost: number }> = [
+    { key: startKey, nodeId: curExit, prevEdge: curEdge, cost: 0 },
+  ];
+  const visited = new Set<StateKey>();
+  let foundKey: StateKey | null = null;
+
+  while (queue.length > 0) {
+    queue.sort((a, b) => a.cost - b.cost);
+    const cur = queue.shift()!;
+    if (visited.has(cur.key)) continue;
+    visited.add(cur.key);
+
+    if (cur.nodeId === targetNodeId) {
+      foundKey = cur.key;
+      break;
+    }
+
+    const inTan = edgeUnitTangentAtNode(cur.prevEdge, cur.nodeId, true);
+    const inc = edgesByNode.get(cur.nodeId) ?? [];
+    for (const ne of inc) {
+      if (ne.id === cur.prevEdge.id) continue;
+      const canFwd = ne.fromNodeId === cur.nodeId;
+      const canBwd = ne.toNodeId === cur.nodeId;
+      if (!canFwd && !canBwd) continue;
+      const reversed = !canFwd;
+      const al = allowedDirByEdge.get(ne.id) ?? { forward: true, backward: true };
+      if (reversed ? !al.backward : !al.forward) continue;
+      const outTan = edgeUnitTangentAtNode(ne, cur.nodeId, false);
+      if (inTan.x * outTan.x + inTan.y * outTan.y < -0.15) continue;
+
+      const nextNodeId = reversed ? ne.fromNodeId : ne.toNodeId;
+      const nextKey: StateKey = `${nextNodeId}|${ne.id}`;
+      const nextCost = cur.cost + Math.max(1, ne.lengthM);
+      if (nextCost < (dist.get(nextKey) ?? Number.POSITIVE_INFINITY)) {
+        dist.set(nextKey, nextCost);
+        prevMap.set(nextKey, {
+          prevKey: cur.key,
+          step: {
+            edgeId: ne.id,
+            reversed,
+            fromNodeId: cur.nodeId,
+            toNodeId: nextNodeId,
+          },
+        });
+        queue.push({ key: nextKey, nodeId: nextNodeId, prevEdge: ne, cost: nextCost });
+      }
+    }
+  }
+
+  if (!foundKey) return null;
+  const tailSteps: LegStep[] = [];
+  let cursor: StateKey | undefined = foundKey;
+  while (cursor && cursor !== startKey) {
+    const rec = prevMap.get(cursor);
+    if (!rec) break;
+    tailSteps.push(rec.step);
+    cursor = rec.prevKey;
+  }
+  tailSteps.reverse();
+
+  const steps: LegStep[] = [firstStep, ...tailSteps];
+  if (stopAtTarget && steps.length > 0) {
+    const last = steps[steps.length - 1];
+    const cont = findPlatformContinuation(graph, targetNodeId, last.edgeId);
+    if (cont) {
+      steps.push({
+        edgeId: cont.edge.id,
+        reversed: cont.reversed,
+        fromNodeId: targetNodeId,
+        toNodeId: cont.toNodeId,
+        stopAtProgressM: cont.stopAtProgressM,
+      });
+    }
+  }
+  return steps;
+}
+
+/**
+ * 運行中に effectiveStops を編集した際、現在走行中のエッジ・進行方向を維持したまま
+ * ワープ・急逆走なしで新経路へ安全に接続できるか検証・再構築する。
+ */
+function reconcileTrainLegPathsAfterEdit(
+  train: TrainRuntimeState,
+  graph: TrackGraph,
+): { ok: true; legPaths: LegStep[][]; currentLegStepIndex: number } | { ok: false; reason: string } {
+  const newLegPaths = resolveTrainLegPaths(graph, train.effectiveStops);
+  for (let i = 0; i < newLegPaths.length; i++) {
+    if (newLegPaths[i].length === 0) {
+      return { ok: false, reason: "変更後の停車駅間に開通経路が存在しません。" };
+    }
+  }
+
+  if (
+    train.cancelled ||
+    train.status === "scheduled" ||
+    train.status === "returned" ||
+    !train.edgeId
+  ) {
+    return { ok: true, legPaths: newLegPaths, currentLegStepIndex: 0 };
+  }
+
+  const curEdge = graph.edges.find((e) => e.id === train.edgeId);
+  if (!curEdge) {
+    return { ok: false, reason: "現在在線エッジが見つかりません。" };
+  }
+
+  if (train.status === "stopped") {
+    return { ok: true, legPaths: newLegPaths, currentLegStepIndex: 0 };
+  }
+
+  // 走行中・抑止中・故障中: 現在の (edgeId, edgeReversed) から次停車駅への物理連続経路を必須検証
+  const nextStopIdx = train.currentStopIndex + 1;
+  const nextStop = train.effectiveStops[nextStopIdx];
+  if (!nextStop) {
+    return { ok: false, reason: "現在走行区間の前方駅が失われるため変更できません（ワープ防止）。" };
+  }
+
+  const activeLeg = findForwardContinuationPath(
+    graph,
+    curEdge,
+    train.edgeReversed,
+    nextStop.nodeId,
+    !nextStop.pass,
+  );
+  if (!activeLeg || activeLeg.length === 0) {
+    return {
+      ok: false,
+      reason: "現在の走行位置・進行方向から指定駅/番線への分岐を通過済みのため変更できません（ワープ防止）。",
+    };
+  }
+
+  // すでに目標ホームの停止目標を通過していないかチェック
+  if (activeLeg.length === 1 && activeLeg[0].stopAtProgressM !== undefined) {
+    const curProg = train.edgeReversed
+      ? curEdge.lengthM - train.distanceOnEdgeM
+      : train.distanceOnEdgeM;
+    if (curProg > activeLeg[0].stopAtProgressM + 10) {
+      return { ok: false, reason: "すでに停止目標位置を通過しているため停車・山切りできません。" };
+    }
+  }
+
+  newLegPaths[train.currentStopIndex] = activeLeg;
+  return { ok: true, legPaths: newLegPaths, currentLegStepIndex: 0 };
+}
+
+/**
+ * 停止中の列車を 1mm もワープさせず、編成後尾の物理位置へ運転台（先頭）を切り替える（エンド交換）。
+ */
+function reverseTrainInPlace(
+  train: TrainRuntimeState,
+  graph: TrackGraph,
+): { ok: true } | { ok: false; reason: string } {
+  if (!train.edgeId) return { ok: false, reason: "線路上へ出庫していない列車は方向転換できません。" };
+  if (train.speedKmh > 0.5) return { ok: false, reason: "走行中は進行方向を変更できません。先に停止させてください。" };
+
+  const edgeById = new Map(graph.edges.map((e) => [e.id, e]));
+  const curEdge = edgeById.get(train.edgeId);
+  if (!curEdge) return { ok: false, reason: "在線エッジが見つかりません。" };
+
+  const trainLenM = computeTrainLengthM(train.cars);
+  const headProg = train.edgeReversed
+    ? curEdge.lengthM - train.distanceOnEdgeM
+    : train.distanceOnEdgeM;
+
+  // 編成全長が現在エッジ内に収まっている場合
+  if (headProg >= trainLenM) {
+    const tailProg = Math.max(0, headProg - trainLenM);
+    const newReversed = !train.edgeReversed;
+    // tailProg は旧進行方向での原点側からの距離なので、距離座標 (0..lengthM) 自体は共通
+    const tailDistM = train.edgeReversed ? curEdge.lengthM - tailProg : tailProg;
+    train.edgeId = curEdge.id;
+    train.edgeReversed = newReversed;
+    train.distanceOnEdgeM = Math.max(0, Math.min(curEdge.lengthM, tailDistM));
+    train.traveledEdges = [];
+  } else {
+    // 編成後尾が traveledEdges に跨がっている場合、そのまま正確に後尾エッジへ先頭を移す
+    let rem = trainLenM - headProg;
+    const prevList = train.traveledEdges ?? [];
+    let tailEdge: TrackEdge = curEdge;
+    let tailOrigReversed = train.edgeReversed;
+    let tailDistFromOrigExitM = headProg;
+    const betweenFromOldHead: Array<{ edgeId: string; reversed: boolean; lengthM: number }> = [
+      { edgeId: curEdge.id, reversed: !train.edgeReversed, lengthM: curEdge.lengthM },
+    ];
+    let foundOnPrev = false;
+
+    for (let i = 0; i < prevList.length; i++) {
+      const pe = edgeById.get(prevList[i].edgeId);
+      if (!pe) break;
+      if (rem <= pe.lengthM) {
+        tailEdge = pe;
+        tailOrigReversed = prevList[i].reversed;
+        tailDistFromOrigExitM = rem;
+        foundOnPrev = true;
+        break;
+      }
+      betweenFromOldHead.push({
+        edgeId: pe.id,
+        reversed: !prevList[i].reversed,
+        lengthM: pe.lengthM,
+      });
+      rem -= pe.lengthM;
+    }
+
+    if (foundOnPrev) {
+      const newReversed = !tailOrigReversed;
+      const tailDistM = tailOrigReversed
+        ? Math.min(tailEdge.lengthM, tailDistFromOrigExitM)
+        : Math.max(0, tailEdge.lengthM - tailDistFromOrigExitM);
+      train.edgeId = tailEdge.id;
+      train.edgeReversed = newReversed;
+      train.distanceOnEdgeM = Math.max(0, Math.min(tailEdge.lengthM, tailDistM));
+      // 新先頭のすぐ後ろから旧先頭方向へ並ぶように反転
+      train.traveledEdges = betweenFromOldHead.reverse().slice(0, 6);
+    } else {
+      // 履歴が足りない場合（出庫直後等）はエッジ端へクランプして反転（同一エッジ内・ワープなし）
+      const newReversed = !train.edgeReversed;
+      train.edgeId = curEdge.id;
+      train.edgeReversed = newReversed;
+      train.distanceOnEdgeM = train.edgeReversed ? curEdge.lengthM : 0;
+      train.traveledEdges = [];
+    }
+  }
+
+  const nextEdge = edgeById.get(train.edgeId);
+  if (nextEdge) {
+    const lut = getCachedArcLengthTable(nextEdge);
+    const samp = sampleByDistance(lut, train.distanceOnEdgeM);
+    train.edgeT = samp.t;
+    train.position = samp.point;
+    train.headingRad = Math.atan2(
+      train.edgeReversed ? -samp.tangent.y : samp.tangent.y,
+      train.edgeReversed ? -samp.tangent.x : samp.tangent.x,
+    );
+  }
+  return { ok: true };
+}
+
+/**
+ * 分岐ノード（次数3以上）に接続する全エッジ選択肢を返す（手動分岐器操作UI用）。
+ */
+export function getSwitchBranchOptions(
+  graph: TrackGraph,
+  nodeId: string,
+): Array<{ edgeId: string; label: string; targetNodeId: string }> {
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const edges = graph.edges.filter((e) => e.fromNodeId === nodeId || e.toNodeId === nodeId);
+  if (edges.length < 3) return [];
+  return edges.map((e) => {
+    const otherId = e.fromNodeId === nodeId ? e.toNodeId : e.fromNodeId;
+    const other = nodeById.get(otherId);
+    const roleLabel =
+      e.edgeRole === "crossover"
+        ? "渡り線"
+        : e.edgeRole === "turnout"
+          ? "分岐"
+          : e.edgeRole === "platform"
+            ? `${e.platformNumber ?? 1}番線`
+            : e.edgeRole === "depot_lead"
+              ? "入出庫線"
+              : "本線";
+    const destLabel = other ? formatNodeDisplayName(graph, other.id) : otherId;
+    return {
+      edgeId: e.id,
+      targetNodeId: otherId,
+      label: `${roleLabel} → ${destLabel} (${e.id})`,
+    };
+  });
+}
+
+/**
+ * 分岐ノード上に列車が在線・占有しているか判定（転換鎖錠インターロック）。
+ */
+function findTrainOccupyingSwitchNode(
+  graph: TrackGraph,
+  trains: TrainRuntimeState[],
+  nodeId: string,
+): TrainRuntimeState | null {
+  const edgeById = new Map(graph.edges.map((e) => [e.id, e]));
+  for (const tr of trains) {
+    if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) continue;
+    const edge = edgeById.get(tr.edgeId);
+    if (!edge) continue;
+    const trainLenM = computeTrainLengthM(tr.cars);
+    const headProg = tr.edgeReversed ? edge.lengthM - tr.distanceOnEdgeM : tr.distanceOnEdgeM;
+    const tailProg = Math.max(0, headProg - trainLenM);
+    const minD = tr.edgeReversed ? edge.lengthM - headProg : tailProg;
+    const maxD = tr.edgeReversed ? edge.lengthM - tailProg : headProg;
+
+    if (edge.fromNodeId === nodeId && minD <= 35) return tr;
+    if (edge.toNodeId === nodeId && maxD >= edge.lengthM - 35) return tr;
+
+    let rem = trainLenM - headProg;
+    if (rem > 0 && tr.traveledEdges) {
+      for (const prev of tr.traveledEdges) {
+        if (rem <= 0) break;
+        const pe = edgeById.get(prev.edgeId);
+        if (!pe) break;
+        const occLen = Math.min(pe.lengthM, rem);
+        const pMin = prev.reversed ? 0 : pe.lengthM - occLen;
+        const pMax = prev.reversed ? occLen : pe.lengthM;
+        if (pe.fromNodeId === nodeId && pMin <= 35) return tr;
+        if (pe.toNodeId === nodeId && pMax >= pe.lengthM - 35) return tr;
+        rem -= occLen;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 手動運転時に現在エッジの出口ノードから次に進む物理連続エッジを選ぶ。
+ */
+function chooseManualNextEdge(
+  graph: TrackGraph,
+  curEdge: TrackEdge,
+  curReversed: boolean,
+  manualSwitchOverrides?: Record<string, string>,
+  traveledEdges?: Array<{ edgeId: string; reversed: boolean; lengthM: number }>,
+  isReversing = false,
+): { edge: TrackEdge; reversed: boolean } | null {
+  const exitNodeId = getEdgeExitNodeId(curEdge, curReversed);
+  const inTan = edgeUnitTangentAtNode(curEdge, exitNodeId, true);
+  const smoothCands: Array<{ edge: TrackEdge; reversed: boolean; dot: number }> = [];
+
+  for (const ne of graph.edges) {
+    if (ne.id === curEdge.id) continue;
+    if (ne.fromNodeId !== exitNodeId && ne.toNodeId !== exitNodeId) continue;
+    const reversed = ne.toNodeId === exitNodeId;
+    const outTan = edgeUnitTangentAtNode(ne, exitNodeId, false);
+    const dot = inTan.x * outTan.x + inTan.y * outTan.y;
+    if (dot < -0.15) continue;
+    smoothCands.push({ edge: ne, reversed, dot });
+  }
+  if (smoothCands.length === 0) return null;
+
+  // 1) 指令の手動分岐器指定があれば最優先
+  const manualTargetEdgeId = manualSwitchOverrides?.[exitNodeId];
+  if (manualTargetEdgeId) {
+    const picked = smoothCands.find((c) => c.edge.id === manualTargetEdgeId);
+    if (picked) return { edge: picked.edge, reversed: picked.reversed };
+  }
+
+  // 2) 退行時はホームまたは直近通過エッジを優先して前駅へ自然に戻す
+  if (isReversing) {
+    const platCand = smoothCands.find((c) => c.edge.edgeRole === "platform");
+    if (platCand) return { edge: platCand.edge, reversed: platCand.reversed };
+    if (traveledEdges && traveledEdges.length > 0) {
+      const prevIds = new Set(traveledEdges.map((te) => te.edgeId));
+      const histCand = smoothCands.find((c) => prevIds.has(c.edge.id));
+      if (histCand) return { edge: histCand.edge, reversed: histCand.reversed };
+    }
+  }
+
+  // 3) それ以外は最も直線的な開通方向
+  smoothCands.sort((a, b) => b.dot - a.dot);
+  return { edge: smoothCands[0].edge, reversed: smoothCands[0].reversed };
+}
+
+export interface TurnbackTakeoverCandidate {
+  trainId: string;
+  number: string;
+  trainClass: TrainClass;
+  direction: "outbound" | "inbound";
+  departureSec: number;
+  originalPlatform: number;
+  willChangePlatform: boolean;
+  fromStopIndex: number;
+  destinationName: string;
+  originalTrainsetId?: string;
+  originalDutyNumber?: string;
+}
+
+/**
+ * 指定駅（到着番線 arrivalPlatformNodeId）で折返す際に引き継ぎ可能な既存未発車列車候補を返す。
+ */
+export function getTurnbackTakeoverCandidates(
+  sim: SimulationState,
+  graph: TrackGraph,
+  trainId: string,
+  arrivalPlatformNodeId: string,
+): TurnbackTakeoverCandidate[] {
+  const srcTr = sim.trains.find((t) => t.trainId === trainId);
+  const arrNode = getNodeById(graph, arrivalPlatformNodeId);
+  if (!srcTr || !arrNode) return [];
+  const arrGroupId = getNodeGroupId(graph, arrivalPlatformNodeId);
+  const arrPlat = arrNode.platformNumber ?? 1;
+  const out: TurnbackTakeoverCandidate[] = [];
+
+  for (const cand of sim.trains) {
+    if (cand.trainId === trainId || cand.cancelled || cand.status !== "scheduled") continue;
+    if (cand.isDeadhead) continue;
+    const stopIdx = cand.effectiveStops.findIndex(
+      (s, idx) => idx < cand.effectiveStops.length - 1 && getNodeGroupId(graph, s.nodeId) === arrGroupId,
+    );
+    if (stopIdx < 0) continue;
+    const nextStop = cand.effectiveStops[stopIdx + 1];
+    if (!nextStop) continue;
+    // 到着番線から次駅へ物理到達できる列車のみ候補に含める（ワープ防止）
+    const routeCheck = computeRoutePathWithWaypoints(graph, arrivalPlatformNodeId, nextStop.nodeId, [], {
+      allowSwitchback: false,
+    });
+    if (!routeCheck || routeCheck.length === 0) continue;
+    const st = cand.effectiveStops[stopIdx];
+    const destStop = cand.effectiveStops[cand.effectiveStops.length - 1];
+    const destNode = getNodeById(graph, destStop.nodeId);
+    out.push({
+      trainId: cand.trainId,
+      number: cand.number,
+      trainClass: cand.trainClass,
+      direction: cand.direction,
+      departureSec: st.departureSec,
+      originalPlatform: st.platform,
+      willChangePlatform: st.nodeId !== arrivalPlatformNodeId || st.platform !== arrPlat,
+      fromStopIndex: stopIdx,
+      destinationName: destNode?.name ?? destStop.nodeId,
+      originalTrainsetId: cand.trainsetId,
+      originalDutyNumber: cand.dutyNumber,
+    });
+  }
+
+  out.sort((a, b) => {
+    const aOpp = a.direction !== srcTr.direction ? 0 : 1;
+    const bOpp = b.direction !== srcTr.direction ? 0 : 1;
+    if (aOpp !== bOpp) return aOpp - bOpp;
+    return a.departureSec - b.departureSec;
+  });
+  return out;
+}
+
+/**
+ * 指定の物理ホームノードから新規折返し列車で到達可能な終着駅候補を返す。
+ */
+export function getTurnbackDestinationCandidates(
+  graph: TrackGraph,
+  fromNodeId: string,
+): Array<{ groupId: string; name: string; nodeId: string; km: number }> {
+  const fromGroupId = getNodeGroupId(graph, fromNodeId);
+  const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station" && g.id !== fromGroupId);
+  const out: Array<{ groupId: string; name: string; nodeId: string; km: number }> = [];
+  for (const g of groups) {
+    let bestNodeId: string | null = null;
+    for (const nid of g.nodeIds) {
+      const p = computeRoutePathWithWaypoints(graph, fromNodeId, nid, [], { allowSwitchback: false });
+      if (p && p.length > 0) {
+        bestNodeId = nid;
+        break;
+      }
+    }
+    if (bestNodeId) {
+      out.push({ groupId: g.id, name: g.name, nodeId: bestNodeId, km: g.km });
+    }
+  }
+  return out;
+}
 
 /**
  * 物理ホームエッジ上での停止目標進行距離 [m] を算出する。
@@ -600,7 +1175,9 @@ export function stepSimulation(
   const workingInitialStatuses = workingTrains.map((wt) => wt.status);
   const substepPrevStatuses = [...workingInitialStatuses];
 
-  let signalAspects = state.signalAspects ?? computeSignalAspects(graph, state.trains, state.incidents);
+  let signalAspects =
+    state.signalAspects ??
+    computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets, undefined, state.manualSignalOverrides);
 
   /**
    * 物理ホームでの折返し時、編成の占有位置（最後尾＝ホーム端28m手前）を 1mm も動かさずに
@@ -852,7 +1429,29 @@ export function stepSimulation(
       }
     }
 
-    // 3) 通常遷移 / 折返し発車
+    // 3) 通常遷移 / 折返し発車（物理連続性チェックによりワープを完全禁止）
+    if (!isFreshDeparture && train.edgeId) {
+      const curEdge = edgeById.get(train.edgeId);
+      if (curEdge) {
+        const sameEdgeSameDir = curEdge.id === edge.id && train.edgeReversed === firstStep.reversed;
+        const connected = isPhysicallyConnectedTransition(
+          curEdge,
+          train.edgeReversed,
+          edge,
+          firstStep.reversed,
+        );
+        if (!sameEdgeSameDir && !connected) {
+          const curProg = train.edgeReversed
+            ? curEdge.lengthM - train.distanceOnEdgeM
+            : train.distanceOnEdgeM;
+          if (applyInPlacePlatformTurnback(train, curEdge, train.edgeReversed, curProg, legIdx)) {
+            return true;
+          }
+          train.limitReason = "経路不連続（ワープ防止抑止）";
+          return false;
+        }
+      }
+    }
     train.edgeId = edge.id;
     train.edgeReversed = firstStep.reversed;
     train.distanceOnEdgeM = firstStep.reversed ? edge.lengthM : 0;
@@ -973,6 +1572,7 @@ export function stepSimulation(
       state.incidents,
       state.parkedTrainsets,
       activeForSignal,
+      state.manualSignalOverrides,
     );
 
     const emgActive = state.incidents.some((inc) => !inc.resolved && inc.type === "EMERGENCY_STOP");
@@ -1027,6 +1627,273 @@ export function stepSimulation(
         train.limitReason = train.faulted ? "車両故障抑止" : "指令抑止中";
         const refStop = stops[Math.min(train.currentStopIndex, stops.length - 1)];
         train.delaySec = Math.max(train.delaySec, state.timeSec - refStop.departureSec);
+        continue;
+      }
+
+      // 手動特殊運転モード（退行運転・無閉塞運転・手動進路制御・自動速度制限）
+      if (train.manualMode && train.edgeId) {
+        let mEdge = edgeById.get(train.edgeId);
+        if (!mEdge) continue;
+        train.pacingActive = false;
+
+        const wantProceed = train.manualCommand === "proceed" && !emgActive;
+        if (!wantProceed) {
+          train.speedKmh = Math.max(0, train.speedKmh - mpsToKmh(SERVICE_DECEL_MPS2 * step));
+          train.targetSpeedKmh = 0;
+          train.status = train.speedKmh <= 0.1 ? "stopped" : "running";
+          train.limitReason = emgActive
+            ? "防護無線抑止（手動）"
+            : train.manualReverse
+              ? "退行停止中（手動発車待ち）"
+              : "手動停止中";
+          continue;
+        }
+
+        const mLut = getCachedArcLengthTable(mEdge);
+        const mSample = sampleByDistance(mLut, train.distanceOnEdgeM);
+        const curProg = train.edgeReversed
+          ? mEdge.lengthM - train.distanceOnEdgeM
+          : train.distanceOnEdgeM;
+
+        // 不通区間内からの退行退避は 15km/h 許可、通常の退行/信号無視は自動 25km/h 制限
+        const onSuspendedEdge = state.incidents.some(
+          (inc) =>
+            !inc.resolved &&
+            inc.type === "LINE_SUSPENSION" &&
+            (inc.slowLimitKmh ?? 0) === 0 &&
+            getIncidentAffectedEdgeIds(inc).includes(mEdge!.id),
+        );
+        let manualCapKmh = mEdge.maxSpeedKmh;
+        let manualReason = "手動運転";
+        if (onSuspendedEdge && !train.manualReverse) {
+          manualCapKmh = 0;
+          manualReason = "不通区間進入不可";
+        } else if (onSuspendedEdge && train.manualReverse) {
+          manualCapKmh = Math.min(manualCapKmh, MANUAL_SUSPENDED_EVAC_SPEED_LIMIT_KMH);
+          manualReason = `不通区間退避（退行 ${MANUAL_SUSPENDED_EVAC_SPEED_LIMIT_KMH}k）`;
+        } else if (train.manualReverse) {
+          manualCapKmh = Math.min(manualCapKmh, MANUAL_REVERSE_SPEED_LIMIT_KMH);
+          manualReason = `退行運転 自動制限(${MANUAL_REVERSE_SPEED_LIMIT_KMH}k)`;
+        } else if (train.manualSignalOverride) {
+          manualCapKmh = Math.min(manualCapKmh, MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH);
+          manualReason = `無閉塞・信号無視 自動制限(${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}k)`;
+        } else {
+          manualCapKmh = Math.min(manualCapKmh, 45);
+          manualReason = "手動運転(45k)";
+        }
+
+        const curveEff = computeEffectiveSpeedLimitKmh({
+          edge: mEdge,
+          radiusM: mSample.radiusM,
+          signalAspectKmh: manualCapKmh,
+        });
+        let targetKmh = Math.min(manualCapKmh, curveEff.limitKmh);
+        let mLimitReason = manualCapKmh <= curveEff.limitKmh ? manualReason : curveEff.reason;
+
+        // 物理衝突防止（同一エッジ前方の他列車手前で必ず停止）
+        let nearestSameEdgeM = Number.POSITIVE_INFINITY;
+        for (const other of state.trains) {
+          if (other.trainId === train.trainId || other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+          if (other.edgeId !== mEdge.id) continue;
+          const delta = !train.edgeReversed
+            ? other.distanceOnEdgeM - train.distanceOnEdgeM
+            : train.distanceOnEdgeM - other.distanceOnEdgeM;
+          if (delta > 0) {
+            const otherLen = other.edgeReversed === train.edgeReversed ? computeTrainLengthM(other.cars) : 0;
+            nearestSameEdgeM = Math.min(nearestSameEdgeM, Math.max(0, delta - otherLen));
+          }
+        }
+        let hardStopDistM: number | undefined;
+        if (nearestSameEdgeM < 300) {
+          hardStopDistM = Math.max(0, nearestSameEdgeM - 15);
+          const obsCap = hardStopDistM <= 6 ? 0 : computeSafeTargetSpeedKmh(hardStopDistM, SERVICE_DECEL_MPS2);
+          if (obsCap < targetKmh) {
+            targetKmh = obsCap;
+            mLimitReason = "前方在線停止（手動保護）";
+          }
+        }
+
+        // 信号無視 OFF 時は現在エッジ前方の赤信号(R)を遵守
+        if (!train.manualSignalOverride) {
+          const matchDir: "forward" | "backward" = train.edgeReversed ? "backward" : "forward";
+          const eSigs = signalsByEdge.get(mEdge.id) ?? [];
+          for (const sig of eSigs) {
+            if (sig.direction !== matchDir) continue;
+            const sProg = train.edgeReversed ? mEdge.lengthM - sig.t * mEdge.lengthM : sig.t * mEdge.lengthM;
+            if (sProg <= curProg + 1.5) continue;
+            const asp = signalAspects[sig.id];
+            if (asp && asp.aspect === "R") {
+              const d = Math.max(0, sProg - curProg - 6);
+              if (hardStopDistM === undefined || d < hardStopDistM) hardStopDistM = d;
+              const sCap = d <= 6 ? 0 : computeSafeTargetSpeedKmh(d, SERVICE_DECEL_MPS2);
+              if (sCap < targetKmh) {
+                targetKmh = sCap;
+                mLimitReason = "停止現示(R) 手動停止（信号無視OFF）";
+                train.activeSignalAspect = "R";
+              }
+              break;
+            }
+          }
+        }
+
+        // 退行運転で駅ホームエッジ（進行側半エッジ）へ進入したら、ホーム停止目標へ自動減速・帰着停車
+        let dockingPlatformNodeId: string | null = null;
+        let dockingStopProgM: number | undefined;
+        if (train.manualReverse && mEdge.edgeRole === "platform") {
+          const entryNode = nodeById.get(getEdgeEntryNodeId(mEdge, train.edgeReversed));
+          if (entryNode?.kind === "station") {
+            const stopP = computePlatformStopProgressM(graph, mEdge, train.edgeReversed);
+            if (curProg <= stopP + 6) {
+              dockingPlatformNodeId = entryNode.id;
+              dockingStopProgM = stopP;
+              const remDock = Math.max(0, stopP - curProg);
+              const dockCap = remDock <= 3 ? 0 : computeSafeTargetSpeedKmh(remDock, SERVICE_DECEL_MPS2 * 0.9);
+              if (dockCap < targetKmh) {
+                targetKmh = dockCap;
+                mLimitReason = `退行帰着減速（${entryNode.name}）`;
+              }
+            }
+          }
+        }
+
+        train.signalLimitKmh = manualCapKmh;
+        train.targetSpeedKmh = targetKmh;
+        train.limitReason = mLimitReason;
+        if (train.speedKmh < targetKmh) {
+          train.speedKmh = Math.min(targetKmh, train.speedKmh + mpsToKmh(SERVICE_ACCEL_MPS2 * step));
+        } else if (train.speedKmh > targetKmh) {
+          train.speedKmh = Math.max(targetKmh, train.speedKmh - mpsToKmh(SERVICE_DECEL_MPS2 * step));
+        }
+
+        let moveLeftM = kmhToMps(train.speedKmh) * step;
+        if (hardStopDistM !== undefined && moveLeftM >= hardStopDistM) {
+          moveLeftM = Math.max(0, hardStopDistM);
+          train.speedKmh = 0;
+        }
+
+        let dockedAtStation = false;
+        while (moveLeftM > 0.01) {
+          const stepProg = train.edgeReversed
+            ? mEdge.lengthM - train.distanceOnEdgeM
+            : train.distanceOnEdgeM;
+          const stepLimitProg =
+            dockingStopProgM !== undefined ? Math.min(mEdge.lengthM, dockingStopProgM) : mEdge.lengthM;
+          const curRem = Math.max(0, stepLimitProg - stepProg);
+
+          if (moveLeftM < curRem - 0.5) {
+            train.distanceOnEdgeM = train.edgeReversed
+              ? Math.max(0, train.distanceOnEdgeM - moveLeftM)
+              : Math.min(mEdge.lengthM, train.distanceOnEdgeM + moveLeftM);
+            moveLeftM = 0;
+            break;
+          }
+
+          if (dockingPlatformNodeId && dockingStopProgM !== undefined) {
+            train.distanceOnEdgeM = train.edgeReversed
+              ? Math.max(0, mEdge.lengthM - dockingStopProgM)
+              : Math.min(mEdge.lengthM, dockingStopProgM);
+            dockedAtStation = true;
+            moveLeftM = 0;
+            break;
+          }
+
+          moveLeftM = Math.max(0, moveLeftM - curRem);
+          const nextChoice = chooseManualNextEdge(
+            graph,
+            mEdge,
+            train.edgeReversed,
+            state.manualSwitchOverrides,
+            train.traveledEdges,
+            Boolean(train.manualReverse),
+          );
+          if (!nextChoice || !isPhysicallyConnectedTransition(mEdge, train.edgeReversed, nextChoice.edge, nextChoice.reversed)) {
+            train.distanceOnEdgeM = train.edgeReversed ? Math.min(mEdge.lengthM, 15) : Math.max(0, mEdge.lengthM - 15);
+            train.speedKmh = 0;
+            train.manualCommand = "stop";
+            train.status = "stopped";
+            train.limitReason = "線路終端停止（手動・方向転換可）";
+            moveLeftM = 0;
+            break;
+          }
+          // 進路先の不通エッジへ前進（非退行）進入は防止
+          const nextSuspended =
+            !train.manualReverse &&
+            state.incidents.some(
+              (inc) =>
+                !inc.resolved &&
+                inc.type === "LINE_SUSPENSION" &&
+                (inc.slowLimitKmh ?? 0) === 0 &&
+                getIncidentAffectedEdgeIds(inc).includes(nextChoice.edge.id),
+            );
+          if (nextSuspended) {
+            train.distanceOnEdgeM = train.edgeReversed ? Math.min(mEdge.lengthM, 10) : Math.max(0, mEdge.lengthM - 10);
+            train.speedKmh = 0;
+            train.manualCommand = "stop";
+            train.status = "stopped";
+            train.limitReason = "前方不通区間手前停止（手動）";
+            moveLeftM = 0;
+            break;
+          }
+
+          train.traveledEdges = [
+            { edgeId: mEdge.id, reversed: train.edgeReversed, lengthM: mEdge.lengthM },
+            ...(train.traveledEdges ?? []),
+          ].slice(0, 6);
+          mEdge = nextChoice.edge;
+          train.edgeId = mEdge.id;
+          train.edgeReversed = nextChoice.reversed;
+          train.distanceOnEdgeM = nextChoice.reversed ? mEdge.lengthM : 0;
+
+          // 新エッジが駅ホーム（進行側半エッジ）なら次イテレーションで停止目標を計算
+          if (train.manualReverse && mEdge.edgeRole === "platform") {
+            const enNode = nodeById.get(getEdgeEntryNodeId(mEdge, train.edgeReversed));
+            if (enNode?.kind === "station") {
+              dockingPlatformNodeId = enNode.id;
+              dockingStopProgM = computePlatformStopProgressM(graph, mEdge, train.edgeReversed);
+            }
+          }
+        }
+
+        const fLut = getCachedArcLengthTable(mEdge);
+        const fSamp = sampleByDistance(fLut, train.distanceOnEdgeM);
+        train.edgeT = fSamp.t;
+        train.position = fSamp.point;
+        train.headingRad = Math.atan2(
+          train.edgeReversed ? -fSamp.tangent.y : fSamp.tangent.y,
+          train.edgeReversed ? -fSamp.tangent.x : fSamp.tangent.x,
+        );
+        const fFrom = nodeById.get(mEdge.fromNodeId);
+        const fTo = nodeById.get(mEdge.toNodeId);
+        if (fFrom && fTo) {
+          const frac = mEdge.lengthM > 0 ? train.distanceOnEdgeM / mEdge.lengthM : 0;
+          train.km = Number((fFrom.km + (fTo.km - fFrom.km) * frac).toFixed(2));
+        }
+        train.status = train.speedKmh > 0.1 ? "running" : "stopped";
+
+        if (dockedAtStation && dockingPlatformNodeId) {
+          const arrProg = train.edgeReversed
+            ? mEdge.lengthM - train.distanceOnEdgeM
+            : train.distanceOnEdgeM;
+          train.speedKmh = 0;
+          train.manualCommand = "stop";
+          train.status = "stopped";
+          train.arrivedAtSec = state.timeSec;
+          train.arrivedPlatformEdgeId = mEdge.id;
+          train.arrivedPlatformReversed = train.edgeReversed;
+          train.arrivedPlatformProgM = arrProg;
+          train.manualArrivedNodeId = dockingPlatformNodeId;
+          train.limitReason = `退行帰着停車（${formatNodeDisplayName(graph, dockingPlatformNodeId)}）`;
+          train.actualTrail = [
+            ...train.actualTrail,
+            { timeSec: state.timeSec, km: train.km, nodeId: dockingPlatformNodeId },
+          ];
+          state.logs = appendLog(
+            state.logs,
+            state.timeSec,
+            "ok",
+            `列車 ${train.number} が退行運転により「${formatNodeDisplayName(graph, dockingPlatformNodeId)}」へ帰着停車しました（折返し運用割当が可能）。`,
+          );
+        }
         continue;
       }
 
@@ -1145,8 +2012,22 @@ export function stepSimulation(
       let leg = train.legPaths?.[train.currentStopIndex] ?? [];
       let legStepIdx = train.currentLegStepIndex ?? 0;
       const curLegStep = leg[legStepIdx];
-      if (curLegStep) {
-        train.edgeReversed = curLegStep.reversed;
+      // ワープ・途中逆走防止: 現在エッジと一致しない legStep による強制方向反転を厳禁
+      if (!curLegStep || curLegStep.edgeId !== train.edgeId) {
+        train.speedKmh = Math.max(0, train.speedKmh - mpsToKmh(EMERGENCY_DECEL_MPS2 * step));
+        train.targetSpeedKmh = 0;
+        train.limitReason = "経路不連続（ワープ防止停止）";
+        continue;
+      }
+      if (curLegStep.reversed !== train.edgeReversed) {
+        if (train.speedKmh <= 0.1) {
+          train.edgeReversed = curLegStep.reversed;
+        } else {
+          train.speedKmh = Math.max(0, train.speedKmh - mpsToKmh(EMERGENCY_DECEL_MPS2 * step));
+          train.targetSpeedKmh = 0;
+          train.limitReason = "進行方向不一致（ワープ防止停止）";
+          continue;
+        }
       }
       const nextStop = stops[Math.min(train.currentStopIndex + 1, stops.length - 1)];
 
@@ -1371,18 +2252,40 @@ export function stepSimulation(
         latchSignalsOnEdge(edge, train.edgeReversed, curProg, stepEndProg);
         moveLeftM = Math.max(0, moveLeftM - curRem);
         if (legStepIdx < leg.length - 1) {
+          const nextStep = leg[legStepIdx + 1];
+          const nextEdge = edgeById.get(nextStep.edgeId);
+          if (!nextEdge) {
+            reachedStation = true;
+            break;
+          }
+          // ワープ防止不変条件: 出口ノードと次エッジ入口ノードが厳密一致すること
+          if (!isPhysicallyConnectedTransition(edge, train.edgeReversed, nextEdge, nextStep.reversed)) {
+            train.distanceOnEdgeM = train.edgeReversed ? 0 : edge.lengthM;
+            train.speedKmh = 0;
+            train.targetSpeedKmh = 0;
+            train.limitReason = "経路不連続（ワープ防止停止）";
+            moveLeftM = 0;
+            break;
+          }
+          // 手動分岐器鎖錠チェック: 開通方向が手動で別線にロックされていれば分岐手前で安全停止
+          const exitJctId = getEdgeExitNodeId(edge, train.edgeReversed);
+          const forcedBranch = state.manualSwitchOverrides?.[exitJctId];
+          if (forcedBranch && forcedBranch !== nextEdge.id) {
+            train.distanceOnEdgeM = train.edgeReversed
+              ? Math.min(edge.lengthM, 12)
+              : Math.max(0, edge.lengthM - 12);
+            train.speedKmh = 0;
+            train.targetSpeedKmh = 0;
+            train.limitReason = "分岐器手動鎖錠（進路不一致）";
+            moveLeftM = 0;
+            break;
+          }
           train.traveledEdges = [
             { edgeId: edge.id, reversed: train.edgeReversed, lengthM: edge.lengthM },
             ...(train.traveledEdges ?? []),
           ].slice(0, 6);
           legStepIdx++;
           train.currentLegStepIndex = legStepIdx;
-          const nextStep = leg[legStepIdx];
-          const nextEdge = edgeById.get(nextStep.edgeId);
-          if (!nextEdge) {
-            reachedStation = true;
-            break;
-          }
           edge = nextEdge;
           train.edgeId = nextEdge.id;
           train.edgeReversed = nextStep.reversed;
@@ -1391,9 +2294,26 @@ export function stepSimulation(
           const targetStopIdx = train.currentStopIndex + 1;
           const targetStop = stops[targetStopIdx];
           const isIntermediatePass =
-            targetStopIdx < stops.length - 1 && Boolean(targetStop?.pass) && !targetStop?.switchback;
+            targetStopIdx < stops.length - 1 &&
+            Boolean(targetStop?.pass) &&
+            !targetStop?.switchback &&
+            !targetStop?.holdOnArrival;
           if (isIntermediatePass && targetStop) {
-            // 通過駅は停止・座標スナップ・残り距離破棄を行わず、そのまま次区間の走行へシームレスに接続する
+            // 通過駅は停止・座標スナップ・残り距離破棄を行わず、物理連続性を検証した上で次区間へ接続
+            const nextLeg = train.legPaths?.[targetStopIdx] ?? [];
+            const nextFirstStep = nextLeg[0];
+            const nextEdge = nextFirstStep ? edgeById.get(nextFirstStep.edgeId) : undefined;
+            if (
+              !nextFirstStep ||
+              !nextEdge ||
+              !isPhysicallyConnectedTransition(edge, train.edgeReversed, nextEdge, nextFirstStep.reversed)
+            ) {
+              passLegMissing = !nextFirstStep || !nextEdge;
+              train.speedKmh = 0;
+              train.limitReason = "経路不連続（ワープ防止停止）";
+              moveLeftM = 0;
+              break;
+            }
             train.traveledEdges = [
               { edgeId: edge.id, reversed: train.edgeReversed, lengthM: edge.lengthM },
               ...(train.traveledEdges ?? []),
@@ -1414,14 +2334,6 @@ export function stepSimulation(
                   { timeSec: state.timeSec, km: passNode.km, nodeId: targetStop.nodeId },
                 ];
               }
-            }
-            const nextLeg = train.legPaths?.[train.currentStopIndex] ?? [];
-            const nextFirstStep = nextLeg[0];
-            const nextEdge = nextFirstStep ? edgeById.get(nextFirstStep.edgeId) : undefined;
-            if (!nextFirstStep || !nextEdge) {
-              passLegMissing = true;
-              moveLeftM = 0;
-              break;
             }
             leg = nextLeg;
             legStepIdx = 0;
@@ -1471,10 +2383,16 @@ export function stepSimulation(
         train.currentStopIndex = Math.min(train.currentStopIndex + 1, stops.length - 1);
         const arrivedStop = stops[train.currentStopIndex];
         const arrivedNode = nodeById.get(arrivedStop.nodeId);
-        // 物理ホーム先端停車（stopAtProgressM 付き）の場合は先端座標をそのまま維持し、中央へ巻き戻さない
+        // 物理ホーム先端停車（stopAtProgressM 付き）や離れた座標への無理なスナップを禁止（ワープ防止）
         const stoppedAtPlatformEnd = leg[legStepIdx]?.stopAtProgressM !== undefined;
         if (arrivedNode) {
-          if (!stoppedAtPlatformEnd) {
+          if (
+            !stoppedAtPlatformEnd &&
+            Math.hypot(
+              train.position.x - arrivedNode.position.x,
+              train.position.y - arrivedNode.position.y,
+            ) <= 15
+          ) {
             train.position = { ...arrivedNode.position };
           }
           train.km = arrivedNode.km;
@@ -1490,6 +2408,11 @@ export function stepSimulation(
             ...train.actualTrail,
             { timeSec: state.timeSec, km: train.km, nodeId: arrivedStop.nodeId },
           ];
+        }
+
+        const triggeredStationHold = Boolean(arrivedStop.holdOnArrival);
+        if (triggeredStationHold) {
+          arrivedStop.holdOnArrival = false;
         }
 
         if (train.currentStopIndex >= stops.length - 1) {
@@ -1511,9 +2434,11 @@ export function stepSimulation(
             state.logs,
             state.timeSec,
             "info",
-            `列車 ${train.number} が終点到着・入庫完了。`,
+            train.shortTurnNodeId
+              ? `列車 ${train.number} が山切り終着「${formatNodeDisplayName(graph, arrivedStop.nodeId)}」に到着しました。`
+              : `列車 ${train.number} が終点到着・入庫完了。`,
           );
-        } else if (arrivedStop.pass) {
+        } else if (arrivedStop.pass && !triggeredStationHold) {
           train.traveledEdges = [
             { edgeId: edge.id, reversed: train.edgeReversed, lengthM: edge.lengthM },
             ...(train.traveledEdges ?? []),
@@ -1547,8 +2472,21 @@ export function stepSimulation(
               train.currentLegStepIndex = 0;
             }
           }
-          train.status = "stopped";
-          train.speedKmh = 0;
+          if (triggeredStationHold) {
+            train.heldByUser = true;
+            train.status = "held";
+            train.speedKmh = 0;
+            train.limitReason = "指定駅抑止中";
+            state.logs = appendLog(
+              state.logs,
+              state.timeSec,
+              "warn",
+              `列車 ${train.number} が指定駅「${formatNodeDisplayName(graph, arrivedStop.nodeId)}」に到着・抑止しました。`,
+            );
+          } else {
+            train.status = "stopped";
+            train.speedKmh = 0;
+          }
           if (!train.isDeadhead && arrivedNode?.kind === "station") {
             const gId = arrivedNode.stationGroupId ?? arrivedNode.id;
             const prevDepSec = state.lastStationDepartureSec?.[`${gId}:${train.direction}`];
@@ -1835,6 +2773,307 @@ export function triggerRandomIncident(
 }
 
 /**
+ * 山切り・折返し・退行帰着した列車に対し、既存運用の引き継ぎ（出発番線変更対応）
+ * または新規折返し列車の作成・割当をワープゼロの物理検証付きで適用する。
+ */
+function applyTurnbackAssignment(
+  state: SimulationState,
+  graph: TrackGraph,
+  tr: TrainRuntimeState,
+  assignment: Exclude<TurnbackAssignmentOption, { mode: "none" }>,
+): { ok: boolean; message: string } {
+  const arrNodeId =
+    tr.manualArrivedNodeId ??
+    tr.shortTurnNodeId ??
+    tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId;
+  const arrNode = arrNodeId ? getNodeById(graph, arrNodeId) : undefined;
+  if (!arrNodeId || !arrNode) {
+    return { ok: false, message: "折返し先の物理ホームが特定できません。" };
+  }
+  const arrGroupId = getNodeGroupId(graph, arrNodeId);
+  const arrPlat = arrNode.platformNumber ?? 1;
+
+  // 退行帰着または停車中の列車へ直接割当する場合、現在ホーム位置をそのまま終着記録して無ワープ引継ぎ可能にする
+  if (
+    tr.status === "stopped" &&
+    tr.edgeId &&
+    (tr.manualArrivedNodeId === arrNodeId ||
+      tr.effectiveStops[tr.currentStopIndex]?.nodeId === arrNodeId)
+  ) {
+    const curEdge = graph.edges.find((e) => e.id === tr.edgeId);
+    if (curEdge && curEdge.edgeRole === "platform") {
+      const arrProg = tr.edgeReversed
+        ? curEdge.lengthM - tr.distanceOnEdgeM
+        : tr.distanceOnEdgeM;
+      tr.arrivedPlatformEdgeId = curEdge.id;
+      tr.arrivedPlatformReversed = tr.edgeReversed;
+      tr.arrivedPlatformProgM = arrProg;
+    }
+    tr.effectiveStops = tr.effectiveStops.slice(0, Math.max(1, tr.currentStopIndex + 1));
+    if (tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId !== arrNodeId) {
+      tr.effectiveStops.push({
+        nodeId: arrNodeId,
+        arrivalSec: Math.round(state.timeSec),
+        departureSec: Math.round(state.timeSec),
+        pass: false,
+        platform: arrPlat,
+        turnback: true,
+      });
+    }
+    tr.shortTurnNodeId = arrNodeId;
+    tr.status = "returned";
+    tr.speedKmh = 0;
+    tr.edgeId = null;
+    tr.manualMode = false;
+    tr.manualReverse = false;
+    tr.manualCommand = undefined;
+    tr.arrivedAtSec = tr.arrivedAtSec ?? state.timeSec;
+  }
+
+  // 元々紐付いていた旧次列車が他駅出発なら、無編成ワープを防ぐため抑止・手配待ちへ切り離す
+  const detachOldNextTrain = (newNextTrainId: string) => {
+    if (!tr.nextTrainId || tr.nextTrainId === newNextTrainId) return;
+    const oldNext = state.trains.find((t) => t.trainId === tr.nextTrainId);
+    if (oldNext && oldNext.status === "scheduled" && !oldNext.cancelled) {
+      oldNext.previousTrainId = undefined;
+      oldNext.heldByUser = true;
+      oldNext.limitReason = "充当編成振替済（手配待ち）";
+    }
+  };
+
+  if (assignment.mode === "takeover") {
+    const target = state.trains.find((t) => t.trainId === assignment.targetTrainId);
+    if (!target || target.cancelled || target.status !== "scheduled") {
+      return { ok: false, message: "引き継ぎ対象の未発車列車が見つかりません。" };
+    }
+    const stopIdx = target.effectiveStops.findIndex(
+      (s, idx) => idx < target.effectiveStops.length - 1 && getNodeGroupId(graph, s.nodeId) === arrGroupId,
+    );
+    if (stopIdx < 0) {
+      return {
+        ok: false,
+        message: `列車 ${target.number} は「${arrNode.name}」を通らないため引き継げません。`,
+      };
+    }
+
+    const slicedStops = target.effectiveStops.slice(stopIdx).map((s) => ({ ...s }));
+    const overridePlat = assignment.overrideDeparturePlatform !== false;
+    const origPlat = slicedStops[0].platform;
+    if (overridePlat) {
+      slicedStops[0].nodeId = arrNodeId;
+      slicedStops[0].platform = arrPlat;
+      slicedStops[0].pass = false;
+    }
+
+    const startNodeId = slicedStops[0].nodeId;
+    if (startNodeId !== arrNodeId) {
+      return {
+        ok: false,
+        message: `出発番線（${formatNodeDisplayName(graph, startNodeId)}）が到着番線（${formatNodeDisplayName(graph, arrNodeId)}）と一致しません（ワープ防止）。`,
+      };
+    }
+
+    const nextStop = slicedStops[1];
+    if (!nextStop) {
+      return { ok: false, message: "折返し先の次駅が存在しません。" };
+    }
+    const checkPath = computeRoutePathWithWaypoints(graph, arrNodeId, nextStop.nodeId, [], {
+      allowSwitchback: false,
+    });
+    if (!checkPath || checkPath.length === 0) {
+      return {
+        ok: false,
+        message: `${formatNodeDisplayName(graph, arrNodeId)} から ${formatNodeDisplayName(graph, nextStop.nodeId)} への開通経路がありません（ワープ防止）。`,
+      };
+    }
+
+    const nextLegPaths = resolveTrainLegPaths(graph, slicedStops);
+    if (nextLegPaths.some((lp) => lp.length === 0)) {
+      return { ok: false, message: "引き継ぎ後の停車駅間に開通経路がありません。" };
+    }
+
+    // ターゲット列車の旧前列車リンクを解除
+    if (target.previousTrainId && target.previousTrainId !== tr.trainId) {
+      const oldPrev = state.trains.find((t) => t.trainId === target.previousTrainId);
+      if (oldPrev && oldPrev.nextTrainId === target.trainId) {
+        oldPrev.nextTrainId = undefined;
+      }
+    }
+
+    detachOldNextTrain(target.trainId);
+
+    target.effectiveStops = slicedStops;
+    target.legPaths = nextLegPaths;
+    target.currentStopIndex = 0;
+    target.currentLegStepIndex = 0;
+    target.previousTrainId = tr.trainId;
+    target.trainsetId = tr.trainsetId;
+    target.dutyNumber = tr.dutyNumber;
+    target.cars = tr.cars;
+    target.heldByUser = false;
+    target.position = { ...arrNode.position };
+    target.km = arrNode.km;
+    tr.nextTrainId = target.trainId;
+
+    const platNote = origPlat !== arrPlat ? `（出発番線 ${origPlat}→${arrPlat}番線へ変更）` : "";
+    return {
+      ok: true,
+      message: `運用振替: ${tr.number} 折返し編成へ ${target.number}（${formatNodeDisplayName(graph, arrNodeId)}発）を割当しました${platNote}。`,
+    };
+  }
+
+  // mode === "create_new": 新規折返し列車を物理経路から自動生成して割当
+  const destNode = getNodeById(graph, assignment.destinationNodeId);
+  if (!destNode) {
+    return { ok: false, message: "折返し先の終着駅が見つかりません。" };
+  }
+  const fullPath = computeRoutePathWithWaypoints(graph, arrNodeId, destNode.id, [], {
+    allowSwitchback: false,
+  });
+  if (!fullPath || fullPath.length === 0) {
+    return {
+      ok: false,
+      message: `${formatNodeDisplayName(graph, arrNodeId)} から ${formatNodeDisplayName(graph, destNode.id)} への開通経路がありません（ワープ防止）。`,
+    };
+  }
+
+  // 経路上の全駅ノード（始発・途中駅・終着）を抽出して停車駅列を構築
+  const seqNodes: TrackNode[] = [arrNode];
+  const seenGroups = new Set<string>([arrGroupId]);
+  for (const step of fullPath) {
+    const nd = getNodeById(graph, step.toNodeId);
+    if (!nd || nd.kind !== "station") continue;
+    const gId = getNodeGroupId(graph, nd.id);
+    if (seenGroups.has(gId)) continue;
+    seenGroups.add(gId);
+    seqNodes.push(nd);
+  }
+  if (seqNodes[seqNodes.length - 1].id !== destNode.id) {
+    const destGId = getNodeGroupId(graph, destNode.id);
+    if (getNodeGroupId(graph, seqNodes[seqNodes.length - 1].id) === destGId) {
+      seqNodes[seqNodes.length - 1] = destNode;
+    } else {
+      seqNodes.push(destNode);
+    }
+  }
+  if (seqNodes.length < 2) {
+    return { ok: false, message: "折返し列車の停車駅が不足しています。" };
+  }
+
+  const cls: TrainClass = assignment.trainClass ?? (tr.trainClass === "deadhead" ? "local" : tr.trainClass);
+  const direction: "outbound" | "inbound" = destNode.km >= arrNode.km ? "outbound" : "inbound";
+  const baseDep = Math.max(
+    Math.round(assignment.departureSec),
+    Math.round((tr.arrivedAtSec ?? tr.effectiveStops[tr.effectiveStops.length - 1]?.arrivalSec ?? state.timeSec) + 60),
+  );
+
+  const stops: TrainStop[] = [];
+  let cursor = baseDep;
+  for (let i = 0; i < seqNodes.length; i++) {
+    const nd = seqNodes[i];
+    const isEnd = i === 0 || i === seqNodes.length - 1;
+    if (i > 0) {
+      const segPath = computeRoutePathWithWaypoints(graph, seqNodes[i - 1].id, nd.id, [], {
+        allowSwitchback: false,
+      });
+      if (!segPath || segPath.length === 0) {
+        return { ok: false, message: "折返し経路の途中駅間が接続できません。" };
+      }
+      cursor += computePhysicsLegTravelSec(segPath, cls, true, true, cursor);
+    }
+    const arrSec = cursor;
+    const dwell = isEnd ? 30 : 25;
+    const depSec = i === 0 ? arrSec : arrSec + dwell;
+    cursor = depSec;
+    stops.push({
+      nodeId: nd.id,
+      arrivalSec: arrSec,
+      departureSec: depSec,
+      pass: false,
+      platform: nd.platformNumber ?? 1,
+      turnback: i === seqNodes.length - 1,
+    });
+  }
+
+  const legPaths = resolveTrainLegPaths(graph, stops);
+  if (legPaths.some((lp) => lp.length === 0)) {
+    return { ok: false, message: "新規折返し列車の物理経路生成に失敗しました。" };
+  }
+
+  const extraSeq = state.trains.length + 1;
+  const newTrainId = `tr-turnback-${extraSeq}-${Math.round(state.timeSec)}`;
+  const newNumber = assignment.number?.trim() || `臨${900 + extraSeq}M`;
+
+  detachOldNextTrain(newTrainId);
+
+  const newRuntime: TrainRuntimeState = {
+    trainId: newTrainId,
+    number: newNumber,
+    trainClass: cls,
+    direction,
+    cars: tr.cars,
+    trainsetId: tr.trainsetId,
+    dutyNumber: tr.dutyNumber,
+    isDeadhead: cls === "deadhead",
+    originDepotNodeId: tr.originDepotNodeId,
+    returnDepotNodeId: tr.returnDepotNodeId,
+    status: "scheduled",
+    edgeId: null,
+    edgeReversed: false,
+    edgeT: 0,
+    distanceOnEdgeM: 0,
+    km: arrNode.km,
+    speedKmh: 0,
+    targetSpeedKmh: 0,
+    delaySec: 0,
+    currentStopIndex: 0,
+    dwellRemainingSec: 0,
+    pacingActive: false,
+    heldByUser: false,
+    faulted: false,
+    cancelled: false,
+    effectiveStops: stops,
+    actualTrail: [],
+    signalLimitKmh: 0,
+    limitReason: "折返し発車待機",
+    position: { ...arrNode.position },
+    headingRad: arrNode.orientationRad ?? (direction === "outbound" ? 0 : Math.PI),
+    passengers: cls === "deadhead" ? 0 : Math.round(tr.cars * 145 * 0.5),
+    legPaths,
+    currentLegStepIndex: 0,
+    traveledEdges: [],
+    passedSignalSinceStation: false,
+    previousTrainId: tr.trainId,
+  };
+
+  const newSched: TrainSchedule = {
+    id: newTrainId,
+    number: newNumber,
+    name: `臨時折返し（${arrNode.name}→${destNode.name}）`,
+    trainClass: cls,
+    direction,
+    cars: tr.cars,
+    capacity: cls === "deadhead" ? 0 : tr.cars * 145,
+    trainsetId: tr.trainsetId,
+    dutyNumber: tr.dutyNumber,
+    isDeadhead: cls === "deadhead",
+    stops: stops.map((s) => ({ ...s })),
+  };
+
+  tr.nextTrainId = newTrainId;
+  state.trains.push(newRuntime);
+  state.timetable = {
+    ...state.timetable,
+    trains: [...state.timetable.trains, newSched],
+  };
+
+  return {
+    ok: true,
+    message: `臨時折返し作成: ${newNumber}（${formatNodeDisplayName(graph, arrNodeId)} → ${formatNodeDisplayName(graph, destNode.id)}）を ${tr.number} の次運用へ割当しました。`,
+  };
+}
+
+/**
  * 運行整理コマンドを純粋関数で適用する。
  */
 export function applyDispatchAction(
@@ -1845,9 +3084,12 @@ export function applyDispatchAction(
   const state: SimulationState = {
     ...prev,
     lastStationDepartureSec: { ...(prev.lastStationDepartureSec ?? {}) },
+    manualSignalOverrides: prev.manualSignalOverrides ? { ...prev.manualSignalOverrides } : undefined,
+    manualSwitchOverrides: prev.manualSwitchOverrides ? { ...prev.manualSwitchOverrides } : undefined,
     trains: prev.trains.map((t) => ({
       ...t,
       effectiveStops: t.effectiveStops.map((s) => ({ ...s })),
+      traveledEdges: t.traveledEdges ? [...t.traveledEdges] : [],
     })),
     incidents: prev.incidents.map((i) => ({ ...i })),
     logs: prev.logs,
@@ -1883,12 +3125,85 @@ export function applyDispatchAction(
       break;
     }
 
+    case "HOLD_AT_STATION": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "returned") break;
+      const stop = tr.effectiveStops[action.stopIndex];
+      if (!stop) {
+        state.logs = appendLog(state.logs, state.timeSec, "warn", "指定した抑止駅が見つかりません。");
+        break;
+      }
+      if (action.stopIndex < tr.currentStopIndex) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `列車 ${tr.number}: 指定駅はすでに通過・発車済みです。`,
+        );
+        break;
+      }
+      if (action.stopIndex === tr.currentStopIndex && tr.status === "stopped") {
+        tr.heldByUser = true;
+        tr.status = "held";
+        tr.speedKmh = 0;
+        tr.limitReason = "指定駅抑止中";
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `列車 ${tr.number} を現在停車中の「${formatNodeDisplayName(graph, stop.nodeId)}」で抑止しました。`,
+        );
+        break;
+      }
+      const prevPass = stop.pass;
+      const prevDep = stop.departureSec;
+      stop.holdOnArrival = true;
+      if (stop.pass) {
+        stop.pass = false;
+        stop.departureSec = Math.max(stop.departureSec, stop.arrivalSec + 30);
+      }
+      const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+      if (!rec.ok) {
+        stop.holdOnArrival = false;
+        stop.pass = prevPass;
+        stop.departureSec = prevDep;
+        state.logs = appendLog(state.logs, state.timeSec, "warn", `指定駅抑止不可: ${rec.reason}`);
+        break;
+      }
+      tr.legPaths = rec.legPaths;
+      tr.currentLegStepIndex = rec.currentLegStepIndex;
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "info",
+        `列車 ${tr.number} に「${formatNodeDisplayName(graph, stop.nodeId)}」での到着抑止を予約しました。`,
+      );
+      break;
+    }
+
+    case "CANCEL_HOLD_AT_STATION": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      const stop = tr?.effectiveStops[action.stopIndex];
+      if (tr && stop && stop.holdOnArrival) {
+        stop.holdOnArrival = false;
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "ok",
+          `列車 ${tr.number} の「${formatNodeDisplayName(graph, stop.nodeId)}」抑止予約を解除しました。`,
+        );
+      }
+      break;
+    }
+
     case "CHANGE_PASSING_STATION": {
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       const st = getNodeById(graph, action.stationNodeId);
       if (tr && st && st.hasPassingSiding) {
         const targetGroupId = st.stationGroupId ?? st.depotGroupId ?? st.id;
-        tr.effectiveStops = tr.effectiveStops.map((s) => {
+        const backupStops = tr.effectiveStops.map((s) => ({ ...s }));
+        tr.effectiveStops = tr.effectiveStops.map((s, idx) => {
+          if (idx <= tr.currentStopIndex) return s;
           const sn = getNodeById(graph, s.nodeId);
           const sg = sn?.stationGroupId ?? sn?.depotGroupId ?? s.nodeId;
           if (sg === targetGroupId) {
@@ -1901,7 +3216,14 @@ export function applyDispatchAction(
           }
           return { ...s, overtakeWait: false };
         });
-        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+        if (!rec.ok) {
+          tr.effectiveStops = backupStops;
+          state.logs = appendLog(state.logs, state.timeSec, "warn", `待避変更不可: ${rec.reason}`);
+          break;
+        }
+        tr.legPaths = rec.legPaths;
+        tr.currentLegStepIndex = rec.currentLegStepIndex;
         state.logs = appendLog(
           state.logs,
           state.timeSec,
@@ -1936,29 +3258,105 @@ export function applyDispatchAction(
     case "SHORT_TURN": {
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       const st = getNodeById(graph, action.turnbackNodeId);
-      if (tr && st) {
-        const targetGroupId = st.stationGroupId ?? st.depotGroupId ?? st.id;
-        const idx = tr.effectiveStops.findIndex((s) => {
+      if (!tr || !st || tr.cancelled || tr.status === "returned") break;
+
+      const targetGroupId = st.stationGroupId ?? st.depotGroupId ?? st.id;
+      const minAllowedIdx =
+        tr.status === "scheduled"
+          ? 1
+          : tr.status === "stopped"
+            ? Math.max(1, tr.currentStopIndex)
+            : Math.max(1, tr.currentStopIndex + 1);
+
+      let idx =
+        action.stopIndex !== undefined &&
+        action.stopIndex >= minAllowedIdx &&
+        action.stopIndex < tr.effectiveStops.length
+          ? action.stopIndex
+          : -1;
+      if (idx < 0) {
+        idx = tr.effectiveStops.findIndex((s, i) => {
+          if (i < minAllowedIdx) return false;
           const sn = getNodeById(graph, s.nodeId);
           return (sn?.stationGroupId ?? sn?.depotGroupId ?? s.nodeId) === targetGroupId;
         });
-        if (idx >= 1) {
-          tr.effectiveStops = tr.effectiveStops.slice(0, idx + 1).map((s, i, arr) => ({
-            ...s,
-            pass: i === arr.length - 1 ? false : s.pass,
-            turnback: i === arr.length - 1,
-          }));
-          tr.shortTurnNodeId = tr.effectiveStops[idx].nodeId;
-          tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
-          tr.delaySec = Math.max(0, tr.delaySec - 60);
-          state.logs = appendLog(
-            state.logs,
-            state.timeSec,
-            "info",
-            `列車 ${tr.number} を「${st.name}」で山切り（途中折返し）に設定。`,
-          );
-        }
       }
+      if (idx < minAllowedIdx) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `山切り不可: 列車 ${tr.number} は「${st.name}」をすでに通過・発車済み、または経路上にありません（逆走・ワープ防止）。`,
+        );
+        break;
+      }
+
+      const backupStops = tr.effectiveStops.map((s) => ({ ...s }));
+      const nextStops = tr.effectiveStops.slice(0, idx + 1).map((s, i, arr) => ({
+        ...s,
+        pass: i === arr.length - 1 ? false : s.pass,
+        turnback: i === arr.length - 1,
+      }));
+      // 具体的な物理番線ノードが指定され、かつ同駅グループ内ならその番線へ変更も検証する
+      if (
+        st.kind === "station" &&
+        st.platformNumber !== undefined &&
+        nextStops[idx].nodeId !== st.id &&
+        getNodeGroupId(graph, nextStops[idx].nodeId) === targetGroupId &&
+        !(tr.status === "stopped" && idx === tr.currentStopIndex)
+      ) {
+        nextStops[idx].nodeId = st.id;
+        nextStops[idx].platform = st.platformNumber;
+      }
+
+      tr.effectiveStops = nextStops;
+      const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+      if (!rec.ok) {
+        tr.effectiveStops = backupStops;
+        state.logs = appendLog(state.logs, state.timeSec, "warn", `山切り不可: ${rec.reason}`);
+        break;
+      }
+      tr.legPaths = rec.legPaths;
+      tr.currentLegStepIndex = rec.currentLegStepIndex;
+      tr.shortTurnNodeId = tr.effectiveStops[idx].nodeId;
+      tr.delaySec = Math.max(0, tr.delaySec - 60);
+
+      // 現在すでにその駅に停車中の場合は即座に終着扱いとして無ワープ引継ぎ可能にする
+      if (tr.status === "stopped" && idx === tr.currentStopIndex) {
+        const curEdge = tr.edgeId ? graph.edges.find((e) => e.id === tr.edgeId) : undefined;
+        if (curEdge && curEdge.edgeRole === "platform") {
+          const arrProg = tr.edgeReversed
+            ? curEdge.lengthM - tr.distanceOnEdgeM
+            : tr.distanceOnEdgeM;
+          tr.arrivedPlatformEdgeId = curEdge.id;
+          tr.arrivedPlatformReversed = tr.edgeReversed;
+          tr.arrivedPlatformProgM = arrProg;
+        }
+        tr.status = "returned";
+        tr.speedKmh = 0;
+        tr.edgeId = null;
+        tr.arrivedAtSec = tr.arrivedAtSec ?? state.timeSec;
+      }
+
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "info",
+        `列車 ${tr.number} を「${formatNodeDisplayName(graph, tr.shortTurnNodeId)}」で山切り（途中折返し）に設定。`,
+      );
+
+      if (action.assignment && action.assignment.mode !== "none") {
+        const asgn = applyTurnbackAssignment(state, graph, tr, action.assignment);
+        state.logs = appendLog(state.logs, state.timeSec, asgn.ok ? "ok" : "warn", asgn.message);
+      }
+      break;
+    }
+
+    case "ASSIGN_TURNBACK_DUTY": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled) break;
+      const asgn = applyTurnbackAssignment(state, graph, tr, action.assignment);
+      state.logs = appendLog(state.logs, state.timeSec, asgn.ok ? "ok" : "warn", asgn.message);
       break;
     }
 
@@ -1970,6 +3368,9 @@ export function applyDispatchAction(
         tr.speedKmh = 0;
         tr.edgeId = null;
         tr.faulted = false;
+        tr.manualMode = false;
+        tr.manualReverse = false;
+        tr.manualCommand = undefined;
         for (const inc of state.incidents) {
           if (inc.targetTrainId === tr.trainId && !inc.resolved) {
             inc.resolved = true;
@@ -2044,10 +3445,19 @@ export function applyDispatchAction(
     case "EXTRA_STOP": {
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       const st = tr?.effectiveStops[action.stopIndex];
-      if (tr && st && st.pass) {
+      if (tr && !tr.cancelled && tr.status !== "returned" && st && st.pass && action.stopIndex > tr.currentStopIndex) {
+        const prevDep = st.departureSec;
         st.pass = false;
         st.departureSec = Math.max(st.arrivalSec + (action.dwellSec ?? 35), st.departureSec);
-        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+        if (!rec.ok) {
+          st.pass = true;
+          st.departureSec = prevDep;
+          state.logs = appendLog(state.logs, state.timeSec, "warn", `臨時停車不可: ${rec.reason}`);
+          break;
+        }
+        tr.legPaths = rec.legPaths;
+        tr.currentLegStepIndex = rec.currentLegStepIndex;
         const nm = getNodeById(graph, st.nodeId)?.name ?? st.nodeId;
         state.logs = appendLog(state.logs, state.timeSec, "info", `臨時停車指令: ${tr.number} を「${nm}」に停車。`);
       }
@@ -2059,15 +3469,26 @@ export function applyDispatchAction(
       const st = tr?.effectiveStops[action.stopIndex];
       if (
         tr &&
+        !tr.cancelled &&
+        tr.status !== "returned" &&
         st &&
         !st.pass &&
         !st.switchback &&
-        action.stopIndex > 0 &&
+        action.stopIndex > tr.currentStopIndex &&
         action.stopIndex < tr.effectiveStops.length - 1
       ) {
+        const prevDep = st.departureSec;
         st.pass = true;
         st.departureSec = st.arrivalSec;
-        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+        if (!rec.ok) {
+          st.pass = false;
+          st.departureSec = prevDep;
+          state.logs = appendLog(state.logs, state.timeSec, "warn", `臨時通過不可: ${rec.reason}`);
+          break;
+        }
+        tr.legPaths = rec.legPaths;
+        tr.currentLegStepIndex = rec.currentLegStepIndex;
         const nm = getNodeById(graph, st.nodeId)?.name ?? st.nodeId;
         state.logs = appendLog(state.logs, state.timeSec, "info", `臨時通過指令: ${tr.number} が「${nm}」を通過。`);
       }
@@ -2104,11 +3525,182 @@ export function applyDispatchAction(
         (n) => (n.stationGroupId === gId || n.depotGroupId === gId) && (n.platformNumber === action.platform || n.stablingSlot === action.platform),
       );
       if (targetNode) {
+        const prevNodeId = curStop.nodeId;
+        const prevPlat = curStop.platform;
         curStop.nodeId = targetNode.id;
         curStop.platform = action.platform;
-        tr.legPaths = resolveTrainLegPaths(graph, tr.effectiveStops);
+        const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+        if (!rec.ok) {
+          curStop.nodeId = prevNodeId;
+          curStop.platform = prevPlat;
+          state.logs = appendLog(state.logs, state.timeSec, "warn", `番線変更不可: ${rec.reason}`);
+          break;
+        }
+        tr.legPaths = rec.legPaths;
+        tr.currentLegStepIndex = rec.currentLegStepIndex;
         state.logs = appendLog(state.logs, state.timeSec, "info", `番線変更: ${tr.number} を ${targetNode.name} ${action.platform}番線 へ変更。`);
       }
+      break;
+    }
+
+    case "TOGGLE_MANUAL_MODE": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) {
+        state.logs = appendLog(state.logs, state.timeSec, "warn", "在線中（出庫済み）の列車のみ手動運転モードへ切替できます。");
+        break;
+      }
+      if (action.enabled) {
+        tr.manualMode = true;
+        tr.manualCommand = "stop";
+        tr.heldByUser = false;
+        tr.limitReason = "手動運転モード（停止・指示待ち）";
+        state.logs = appendLog(state.logs, state.timeSec, "info", `列車 ${tr.number} を手動特殊運転モードへ切替しました。`);
+      } else {
+        if (tr.manualReverse) {
+          state.logs = appendLog(
+            state.logs,
+            state.timeSec,
+            "warn",
+            `列車 ${tr.number} は退行向きのまま自動復帰できません。進行方向を元に戻すか、駅帰着後に折返し運用を割当してください。`,
+          );
+          break;
+        }
+        const rec = reconcileTrainLegPathsAfterEdit(tr, graph);
+        if (!rec.ok) {
+          state.logs = appendLog(
+            state.logs,
+            state.timeSec,
+            "warn",
+            `自動運転復帰不可: ${rec.reason}（駅へ戻して折返し割当してください）`,
+          );
+          break;
+        }
+        tr.manualMode = false;
+        tr.manualCommand = undefined;
+        tr.manualSignalOverride = false;
+        tr.legPaths = rec.legPaths;
+        tr.currentLegStepIndex = rec.currentLegStepIndex;
+        tr.status = "running";
+        tr.limitReason = "自動運転復帰";
+        state.logs = appendLog(state.logs, state.timeSec, "ok", `列車 ${tr.number} を自動運転モードへ復帰しました。`);
+      }
+      break;
+    }
+
+    case "MANUAL_REVERSE_DIRECTION": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned") break;
+      const rev = reverseTrainInPlace(tr, graph);
+      if (!rev.ok) {
+        state.logs = appendLog(state.logs, state.timeSec, "warn", `進行方向反転不可: ${rev.reason}`);
+        break;
+      }
+      tr.manualMode = true;
+      tr.manualReverse = !tr.manualReverse;
+      tr.manualCommand = "stop";
+      tr.heldByUser = false;
+      tr.status = "stopped";
+      tr.speedKmh = 0;
+      tr.limitReason = tr.manualReverse
+        ? `退行方向へ反転完了（手動発車待ち・自動${MANUAL_REVERSE_SPEED_LIMIT_KMH}k制限）`
+        : "順方向へ反転完了（手動発車待ち）";
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "info",
+        `列車 ${tr.number} の進行方向を${tr.manualReverse ? `退行（逆走・自動${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限）` : "順方向"}へ反転しました（エンド交換・ワープなし）。`,
+      );
+      break;
+    }
+
+    case "MANUAL_DRIVE_COMMAND": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) break;
+      tr.manualMode = true;
+      tr.manualCommand = action.command;
+      tr.heldByUser = false;
+      if (action.command === "proceed" && !tr.faulted) {
+        tr.status = "running";
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "info",
+          `列車 ${tr.number} に手動発車（${tr.manualReverse ? `退行 ${MANUAL_REVERSE_SPEED_LIMIT_KMH}km/h制限` : tr.manualSignalOverride ? `無閉塞 ${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限` : "手動運転"}）を指令しました。`,
+        );
+      } else {
+        tr.limitReason = "手動停止指令";
+        state.logs = appendLog(state.logs, state.timeSec, "info", `列車 ${tr.number} に手動停止を指令しました。`);
+      }
+      break;
+    }
+
+    case "TOGGLE_SIGNAL_OVERRIDE": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned") break;
+      tr.manualMode = true;
+      tr.manualSignalOverride = action.enabled;
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        action.enabled ? "warn" : "ok",
+        action.enabled
+          ? `列車 ${tr.number} に信号無視（無閉塞運転・自動${MANUAL_SIGNAL_OVERRIDE_SPEED_LIMIT_KMH}km/h制限）を許可しました。`
+          : `列車 ${tr.number} の信号無視許可を解除しました。`,
+      );
+      break;
+    }
+
+    case "SET_MANUAL_SIGNAL": {
+      const sig = graph.signals?.find((s) => s.id === action.signalId);
+      if (!sig) break;
+      const nextMap = { ...(state.manualSignalOverrides ?? {}) };
+      if (action.mode === "auto") {
+        delete nextMap[sig.id];
+        state.logs = appendLog(state.logs, state.timeSec, "ok", `信号機「${sig.name}」を自動連動へ戻しました。`);
+      } else {
+        nextMap[sig.id] = action.mode;
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          action.mode === "R" ? "warn" : "info",
+          `信号機「${sig.name}」を手動現示（${action.mode}）へ切替しました。`,
+        );
+      }
+      state.manualSignalOverrides = Object.keys(nextMap).length > 0 ? nextMap : undefined;
+      break;
+    }
+
+    case "SET_MANUAL_SWITCH": {
+      const nd = getNodeById(graph, action.nodeId);
+      if (!nd) break;
+      const occupant = findTrainOccupyingSwitchNode(graph, state.trains, nd.id);
+      if (occupant) {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `分岐器転換不可: 列車 ${occupant.number} が分岐器「${nd.name}」上に在線中のため鎖錠されています。`,
+        );
+        break;
+      }
+      const nextMap = { ...(state.manualSwitchOverrides ?? {}) };
+      if (!action.targetEdgeId) {
+        delete nextMap[nd.id];
+        state.logs = appendLog(state.logs, state.timeSec, "ok", `分岐器「${nd.name}」を自動進路制御へ戻しました。`);
+      } else {
+        const edgeExists = graph.edges.some(
+          (e) => e.id === action.targetEdgeId && (e.fromNodeId === nd.id || e.toNodeId === nd.id),
+        );
+        if (!edgeExists) break;
+        nextMap[nd.id] = action.targetEdgeId;
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "info",
+          `分岐器「${nd.name}」を手動で進路 ${action.targetEdgeId} へ転換・鎖錠しました。`,
+        );
+      }
+      state.manualSwitchOverrides = Object.keys(nextMap).length > 0 ? nextMap : undefined;
       break;
     }
   }
@@ -2116,7 +3708,14 @@ export function applyDispatchAction(
   state.blocks = buildBlockOccupancies(graph.edges, state.trains);
   state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
   state.depots = computeDepotsState(graph, state.parkedTrainsets);
-  state.signalAspects = computeSignalAspects(graph, state.trains, state.incidents, state.parkedTrainsets);
+  state.signalAspects = computeSignalAspects(
+    graph,
+    state.trains,
+    state.incidents,
+    state.parkedTrainsets,
+    undefined,
+    state.manualSignalOverrides,
+  );
   state.kpi = computeFastKpis(state);
 
   if (state.incidents.length > 0 && !state.phase2Complete) {
@@ -2165,6 +3764,20 @@ export function canChangePlatformLive(
     const prevNodeId = tr.effectiveStops[stopIndex - 1].nodeId;
     const p = computeRoutePathWithWaypoints(graph, prevNodeId, targetNode.id, []);
     if (!p || p.length === 0) return { ok: false, reason: `直前駅から ${platform}番線 への開通経路がありません。` };
+  }
+  // 走行中で次駅（stopIndex === currentStopIndex + 1）を変更する場合は、現在エッジから分岐通過済みでないか検証
+  if (
+    tr.edgeId &&
+    (tr.status === "running" || tr.status === "held" || tr.status === "faulted") &&
+    stopIndex === tr.currentStopIndex + 1
+  ) {
+    const curEdge = graph.edges.find((e) => e.id === tr.edgeId);
+    if (curEdge) {
+      const fwd = findForwardContinuationPath(graph, curEdge, tr.edgeReversed, targetNode.id, !stop.pass);
+      if (!fwd || fwd.length === 0) {
+        return { ok: false, reason: `すでに ${platform}番線 への分岐を通過済みです（ワープ防止）。` };
+      }
+    }
   }
   return { ok: true };
 }

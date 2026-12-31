@@ -22,10 +22,13 @@ describe("Phase 6: dispatch extensions, prediction trails, reports, crew, and Ou
     let sim = createInitialSimulationState(dm, graph, tt, 20261230);
     sim = fastForwardSimulationTo(sim, graph, 7 * 3600 + 20 * 60);
 
-    // 快速または特急で通過駅のある列車を探す
-    const rapid = sim.trains.find((t) => t.effectiveStops.some((s) => s.pass));
+    // 快速または特急で今後の通過駅のある列車を探す（すでに通過済み・運行終了列車は対象外）
+    const rapid = sim.trains.find(
+      (t) => !t.cancelled && t.status !== "returned" && t.effectiveStops.some((s, idx) => idx > t.currentStopIndex && s.pass),
+    );
+    expect(rapid).toBeTruthy();
     if (rapid) {
-      const passIdx = rapid.effectiveStops.findIndex((s) => s.pass);
+      const passIdx = rapid.effectiveStops.findIndex((s, idx) => idx > rapid.currentStopIndex && s.pass);
       sim = applyDispatchAction(sim, graph, { type: "EXTRA_STOP", trainId: rapid.trainId, stopIndex: passIdx });
       expect(sim.trains.find((t) => t.trainId === rapid.trainId)!.effectiveStops[passIdx].pass).toBe(false);
 

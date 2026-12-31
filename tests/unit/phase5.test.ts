@@ -85,6 +85,15 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
       return h >= 10 && h < 16;
     });
     expect(daytimeTrains.length).toBeGreaterThanOrEqual(40);
+    // 11:30頃で途切れず、06時台〜21時台の全時間帯にわたり継続運行されること（v1.6.0）
+    for (let h = 6; h <= 21; h++) {
+      const cnt = tt.trains.filter((t) => {
+        if (t.isDeadhead) return false;
+        const depH = Math.floor((t.stops[0]?.departureSec ?? -1) / 3600);
+        return depH === h;
+      }).length;
+      expect(cnt, `${h}時台の運行本数`).toBeGreaterThanOrEqual(6);
+    }
     // 車庫からの出庫回送・入庫回送が実際に生成され、ターミナル同一番線への重複滞泊がないこと
     expect(tt.trains.some((t) => t.isDeadhead && t.originDepotNodeId)).toBe(true);
     const startNodes = new Set<string>();

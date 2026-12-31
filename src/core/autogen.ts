@@ -2781,6 +2781,7 @@ function autoGenerateUrbanDenseTimetable(
     readySec: number;
     currentNode: TrackNode | null;
     order: number;
+    depotCycle: number;
     trips: TrainSchedule[];
   }
 
@@ -2797,6 +2798,7 @@ function autoGenerateUrbanDenseTimetable(
       readySec: 0,
       currentNode: null,
       order: 1,
+      depotCycle: 1,
       trips: [],
     });
     setSeq++;
@@ -2812,6 +2814,7 @@ function autoGenerateUrbanDenseTimetable(
       readySec: 0,
       currentNode: null,
       order: 1,
+      depotCycle: 1,
       trips: [],
     });
     setSeq++;
@@ -2823,14 +2826,15 @@ function autoGenerateUrbanDenseTimetable(
   interface DispatchEvent {
     timeSec: number;
     dir: "outbound" | "inbound";
+    headwaySec: number;
   }
   const events: DispatchEvent[] = [];
   for (let t = 5 * 3600; t <= 22 * 3600 + 15 * 60; ) {
     const h = t / 3600;
     const isRush = (h >= 7 && h < 9.5) || (h >= 17 && h < 20);
     const hw = isRush ? rushHw : h >= 9.5 && h < 17 ? daytimeHw : 1080;
-    events.push({ timeSec: t, dir: "outbound" });
-    events.push({ timeSec: t + Math.round(hw * 0.5), dir: "inbound" });
+    events.push({ timeSec: t, dir: "outbound", headwaySec: hw });
+    events.push({ timeSec: t + Math.round(hw * 0.5), dir: "inbound", headwaySec: hw });
     t += hw;
   }
   events.sort((a, b) => a.timeSec - b.timeSec);
@@ -2840,6 +2844,59 @@ function autoGenerateUrbanDenseTimetable(
   let dhNumSeq = 1;
   let westPlatRot = 0;
   let eastPlatRot = 0;
+
+  // 指定番線に unit 到着後（readySec 以降）に他編成の予約が入っている最初時刻を返す
+  const getNextOtherBookingOnPlatform = (node: TrackNode, afterSec: number, selfSetId: string): number => {
+    const key = `${getNodeGroupId(graph, node.id)}:${node.platformNumber ?? 1}`;
+    const list = timeline.platforms.get(key);
+    if (!list) return Number.POSITIVE_INFINITY;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < list.length; i++) {
+      const iv = list[i];
+      if (iv.trainsetId === selfSetId) continue;
+      if (iv.start >= afterSec - 10 && iv.start < earliest) {
+        earliest = iv.start;
+      }
+    }
+    return earliest;
+  };
+
+  // 日中閑散期等でホームに余剰待機する自車庫側編成を途中入庫し、ホーム詰まり・再出庫不能を防ぐ
+  const tryMiddayReturnToDepot = (unit: FleetUnit): boolean => {
+    if (!unit.currentNode) return false;
+    const atHome =
+      (unit.home === "west" && unit.state === "at_west") ||
+      (unit.home === "east" && unit.state === "at_east");
+    if (!atHome) return false;
+    const dhInRes = buildUrbanLeg({
+      id: `tr-${unit.setId}-dhin-${unit.depotCycle}`,
+      number: `回${800 + dhNumSeq * 2 + (unit.home === "west" ? 0 : 1)}M`,
+      name: `${(unit.home === "west" ? westGroup : eastGroup).name}→${(unit.home === "west" ? westDepot : eastDepot)?.name ?? "車庫"} 入庫回送`,
+      trainClass: "deadhead",
+      direction: unit.home === "west" ? "inbound" : "outbound",
+      seqNodes: [unit.currentNode, unit.slotNode],
+      departSec: unit.readySec + 90,
+      cars: 6,
+      trainsetId: unit.setId,
+      dutyNumber: unit.dutyNumber,
+      dutyOrder: unit.order,
+      originDepotNodeId: unit.slotNode.id,
+      returnDepotNodeId: unit.slotNode.id,
+      isDeadhead: true,
+      prevArrSec: unit.readySec,
+      maxShiftSteps: 12,
+      shiftStepSec: 30,
+    });
+    if (!dhInRes) return false;
+    dhNumSeq++;
+    unit.trips.push(dhInRes.leg);
+    unit.order++;
+    unit.state = "in_depot";
+    unit.currentNode = null;
+    unit.readySec = dhInRes.leg.stops[dhInRes.leg.stops.length - 1].arrivalSec + 300;
+    unit.depotCycle++;
+    return true;
+  };
 
   const pickBestEndPlatform = (
     cands: TrackNode[],
@@ -2866,90 +2923,142 @@ function autoGenerateUrbanDenseTimetable(
     const startPlats = isOut ? usableWestPlats : usableEastPlats;
     const endPlats = isOut ? usableEastPlats : usableWestPlats;
 
-    // 1) すでに該当ターミナルに待機中の編成（折返し最小 240 秒確保）を FIFO で再利用
-    let unit = fleet
-      .filter((u) => u.state === neededState && u.readySec <= ev.timeSec - 240 && u.currentNode)
-      .sort((a, b) => a.readySec - b.readySec)[0];
+    // 0) すでにホーム上で長時間余剰待機している自車庫側編成があれば途中入庫してホームを解放する
+    const allReadyHere = fleet
+      .filter((u) => u.state === neededState && u.readySec <= ev.timeSec - 210 && u.currentNode)
+      .sort((a, b) => a.readySec - b.readySec);
+    if (allReadyHere.length >= Math.max(2, startPlats.length)) {
+      for (const surplus of allReadyHere) {
+        if (surplus.home !== homeSide) continue;
+        const nextOther = getNextOtherBookingOnPlatform(surplus.currentNode!, surplus.readySec, surplus.setId);
+        if (ev.timeSec - surplus.readySec >= 420 || nextOther <= ev.timeSec + 180) {
+          tryMiddayReturnToDepot(surplus);
+        }
+      }
+    }
 
-    // 2) 待機中編成がなければ、該当ターミナル側車庫から新規編成を出庫回送
-    if (!unit) {
-      const fresh = fleet.find((u) => u.state === "in_depot" && u.home === homeSide);
-      if (!fresh) continue;
+    // 1) 待機中編成を優先度順（他編成の次到着が迫っている編成 → 待機時間が長い編成）で全候補試行し、1編成詰まりによるデッドロックを防止
+    const readyCandidates = fleet
+      .filter((u) => u.state === neededState && u.readySec <= ev.timeSec - 210 && u.currentNode)
+      .map((u) => ({
+        unit: u,
+        nextOther: getNextOtherBookingOnPlatform(u.currentNode!, u.readySec, u.setId),
+      }))
+      .sort((a, b) => {
+        const aUrgent = a.nextOther <= ev.timeSec + 600 ? 0 : 1;
+        const bUrgent = b.nextOther <= ev.timeSec + 600 ? 0 : 1;
+        if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+        return a.unit.readySec - b.unit.readySec;
+      });
 
-      const rot = isOut ? westPlatRot++ : eastPlatRot++;
-      let pulledOut = false;
-      for (let k = 0; k < startPlats.length; k++) {
-        const startPlat = startPlats[(rot + k) % startPlats.length];
-        const dhRunSec = getLegSec(fresh.slotNode.id, startPlat.id, "deadhead");
-        const dhDep = Math.max(TIMETABLE_MIN_SEC, ev.timeSec - dhRunSec - 180);
-        const dhRes = buildUrbanLeg({
-          id: `tr-${fresh.setId}-dhout`,
-          number: `回${800 + dhNumSeq * 2 + (isOut ? 1 : 0)}M`,
-          name: `${(isOut ? westDepot : eastDepot)?.name ?? "車庫"}→${(isOut ? westGroup : eastGroup).name} 出庫回送`,
-          trainClass: "deadhead",
+    let dispatched = false;
+    const tryDispatchUnit = (candidate: FleetUnit, targetDepSec: number): boolean => {
+      const startNode = candidate.currentNode!;
+      const minTurnSec = candidate.trips.length === 1 ? 120 : 210;
+      const departTarget = Math.max(targetDepSec, candidate.readySec + minTurnSec);
+      const nextOther = getNextOtherBookingOnPlatform(startNode, candidate.readySec, candidate.setId);
+      // すでに同一ホームへ後続他編成が割り当て済みの時刻を超過している場合は、割り込み前時刻で発車を試みる
+      const effectiveDep =
+        departTarget >= nextOther - 60 && candidate.readySec + minTurnSec < nextOther - 60
+          ? candidate.readySec + minTurnSec
+          : departTarget;
+      const endRot = isOut ? eastPlatRot : westPlatRot;
+      const layoverReserve = Math.max(300, Math.min(600, Math.round(ev.headwaySec * 0.9)));
+      const picked = pickBestEndPlatform(endPlats, endRot, (endPlat) =>
+        buildUrbanLeg({
+          id: `tr-${candidate.setId}-${isOut ? "o" : "i"}-${candidate.order}`,
+          number: isOut ? `${1000 + outNumSeq * 2 - 1}M` : `${1000 + inNumSeq * 2}M`,
+          name: `普通 ${isOut ? "下り" : "上り"}（${candidate.dutyNumber}）`,
+          trainClass: "local",
           direction: ev.dir,
-          seqNodes: [fresh.slotNode, startPlat],
-          departSec: dhDep,
+          seqNodes: isOut ? [startNode, ...midOutNodes, endPlat] : [startNode, ...midInNodes, endPlat],
+          departSec: effectiveDep,
           cars: 6,
-          trainsetId: fresh.setId,
-          dutyNumber: fresh.dutyNumber,
-          dutyOrder: fresh.order,
-          originDepotNodeId: fresh.slotNode.id,
-          returnDepotNodeId: fresh.slotNode.id,
-          isDeadhead: true,
-          tailLayoverSec: 180,
-          maxShiftSteps: 6,
-          shiftStepSec: 30,
-        });
-        if (dhRes) {
-          dhNumSeq++;
-          fresh.trips.push(dhRes.leg);
-          fresh.order++;
-          fresh.state = neededState;
-          fresh.currentNode = startPlat;
-          fresh.readySec = dhRes.leg.stops[dhRes.leg.stops.length - 1].arrivalSec;
-          unit = fresh;
-          pulledOut = true;
+          trainsetId: candidate.setId,
+          dutyNumber: candidate.dutyNumber,
+          dutyOrder: candidate.order,
+          originDepotNodeId: candidate.slotNode.id,
+          returnDepotNodeId: candidate.slotNode.id,
+          prevArrSec: candidate.readySec,
+          tailLayoverSec: layoverReserve,
+          maxShiftSteps: 12,
+          shiftStepSec: 45,
+          dryRun: true,
+        }),
+      );
+      if (!picked) return false;
+      if (isOut) eastPlatRot++;
+      else westPlatRot++;
+      commitUrbanBookings(picked.res.bookings);
+      if (isOut) outNumSeq++;
+      else inNumSeq++;
+      candidate.trips.push(picked.res.leg);
+      candidate.order++;
+      candidate.state = isOut ? "at_east" : "at_west";
+      candidate.currentNode = picked.plat;
+      candidate.readySec = picked.res.leg.stops[picked.res.leg.stops.length - 1].arrivalSec;
+      return true;
+    };
+
+    for (const item of readyCandidates) {
+      if (tryDispatchUnit(item.unit, ev.timeSec)) {
+        dispatched = true;
+        break;
+      }
+      // 発車不能かつ自車庫側なら即座に途中入庫を試みてホームを開放
+      if (item.unit.home === homeSide && item.nextOther <= ev.timeSec + 60) {
+        tryMiddayReturnToDepot(item.unit);
+      }
+    }
+
+    // 2) 待機中編成で発車できなければ、車庫待機中（再出庫含む）の新規編成を出庫回送して充当
+    if (!dispatched) {
+      const freshCandidates = fleet
+        .filter((u) => u.state === "in_depot" && u.home === homeSide && u.readySec <= ev.timeSec - 240)
+        .sort((a, b) => a.trips.length - b.trips.length);
+      for (const fresh of freshCandidates) {
+        const rot = isOut ? westPlatRot++ : eastPlatRot++;
+        let pulledOut = false;
+        for (let k = 0; k < startPlats.length; k++) {
+          const startPlat = startPlats[(rot + k) % startPlats.length];
+          const dhRunSec = getLegSec(fresh.slotNode.id, startPlat.id, "deadhead");
+          const dhDep = Math.max(TIMETABLE_MIN_SEC, fresh.readySec, ev.timeSec - dhRunSec - 180);
+          const dhRes = buildUrbanLeg({
+            id: `tr-${fresh.setId}-dhout-${fresh.depotCycle}`,
+            number: `回${800 + dhNumSeq * 2 + (isOut ? 1 : 0)}M`,
+            name: `${(isOut ? westDepot : eastDepot)?.name ?? "車庫"}→${(isOut ? westGroup : eastGroup).name} 出庫回送`,
+            trainClass: "deadhead",
+            direction: ev.dir,
+            seqNodes: [fresh.slotNode, startPlat],
+            departSec: dhDep,
+            cars: 6,
+            trainsetId: fresh.setId,
+            dutyNumber: fresh.dutyNumber,
+            dutyOrder: fresh.order,
+            originDepotNodeId: fresh.slotNode.id,
+            returnDepotNodeId: fresh.slotNode.id,
+            isDeadhead: true,
+            tailLayoverSec: 210,
+            maxShiftSteps: 10,
+            shiftStepSec: 30,
+          });
+          if (dhRes) {
+            dhNumSeq++;
+            fresh.trips.push(dhRes.leg);
+            fresh.order++;
+            fresh.state = neededState;
+            fresh.currentNode = startPlat;
+            fresh.readySec = dhRes.leg.stops[dhRes.leg.stops.length - 1].arrivalSec;
+            pulledOut = true;
+            break;
+          }
+        }
+        if (pulledOut && tryDispatchUnit(fresh, ev.timeSec)) {
+          dispatched = true;
           break;
         }
       }
-      if (!pulledOut || !unit) continue;
     }
-
-    const startNode = unit.currentNode!;
-    const departTarget = Math.max(ev.timeSec, unit.readySec + (unit.trips.length === 1 ? 120 : 240));
-    const endRot = isOut ? eastPlatRot++ : westPlatRot++;
-    const picked = pickBestEndPlatform(endPlats, endRot, (endPlat) =>
-      buildUrbanLeg({
-        id: `tr-${unit!.setId}-${isOut ? "o" : "i"}-${unit!.order}`,
-        number: isOut ? `${1000 + outNumSeq * 2 - 1}M` : `${1000 + inNumSeq * 2}M`,
-        name: `普通 ${isOut ? "下り" : "上り"}（${unit!.dutyNumber}）`,
-        trainClass: "local",
-        direction: ev.dir,
-        seqNodes: isOut ? [startNode, ...midOutNodes, endPlat] : [startNode, ...midInNodes, endPlat],
-        departSec: departTarget,
-        cars: 6,
-        trainsetId: unit!.setId,
-        dutyNumber: unit!.dutyNumber,
-        dutyOrder: unit!.order,
-        originDepotNodeId: unit!.slotNode.id,
-        returnDepotNodeId: unit!.slotNode.id,
-        prevArrSec: unit!.readySec,
-        tailLayoverSec: 260,
-        maxShiftSteps: 6,
-        shiftStepSec: 45,
-        dryRun: true,
-      }),
-    );
-    if (!picked) continue;
-    commitUrbanBookings(picked.res.bookings);
-    if (isOut) outNumSeq++;
-    else inNumSeq++;
-    unit.trips.push(picked.res.leg);
-    unit.order++;
-    unit.state = isOut ? "at_east" : "at_west";
-    unit.currentNode = picked.plat;
-    unit.readySec = picked.res.leg.stops[picked.res.leg.stops.length - 1].arrivalSec;
   }
 
   // 3) 終電後の帰庫処理: 相手側ターミナルにいる編成はホーム側へ1本戻してから全編成を入庫回送
@@ -3006,7 +3115,7 @@ function autoGenerateUrbanDenseTimetable(
       (unit.home === "east" && unit.state === "at_east");
     if (nowAtHome && unit.currentNode) {
       const dhInRes = buildUrbanLeg({
-        id: `tr-${unit.setId}-dhin`,
+        id: `tr-${unit.setId}-dhin-${unit.depotCycle}`,
         number: `回${800 + dhNumSeq * 2 + (unit.home === "west" ? 0 : 1)}M`,
         name: `${(unit.home === "west" ? westGroup : eastGroup).name}→${(unit.home === "west" ? westDepot : eastDepot)?.name ?? "車庫"} 入庫回送`,
         trainClass: "deadhead",

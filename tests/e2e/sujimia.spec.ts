@@ -538,6 +538,47 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     expect(oudDl.suggestedFilename()).toContain(".oud");
   });
 
+  test("v1.6.0: 先駅抑止・折返し運用割当UI・手動特殊運転UI・運行整理操作後のスクロール維持", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 運行整理タブへ切替し 07:10 へ早送り
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 1) 先駅抑止予約・折返し割当モード切替・手動特殊運転UIが操作できること
+    await expect(page.locator("#sel-dispatch-hold-stop")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-hold-at-station")).toBeVisible();
+    await page.locator("#sel-dispatch-tb-mode").selectOption("takeover");
+    await expect(page.locator("#sel-dispatch-tb-takeover")).toBeVisible();
+    await page.locator("#sel-dispatch-tb-mode").selectOption("create_new");
+    await expect(page.locator("#sel-dispatch-tb-dest")).toBeVisible();
+    await expect(page.locator("#inp-dispatch-tb-dep")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-manual-mode")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-manual-reverse")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-signal-override")).toBeVisible();
+
+    // 2) 運行整理テーブルを下にスクロールした状態で抑止ボタンを押してもトップ（scrollTop=0）へ戻らないこと
+    const holdBtn = page.locator('.dispatch-table-wrap button[data-dispatch="toggle-hold"]').nth(10);
+    await holdBtn.scrollIntoViewIfNeeded();
+    const scrollBefore = await page.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>(".dispatch-table-wrap");
+      return wrap ? wrap.scrollTop : 0;
+    });
+    expect(scrollBefore).toBeGreaterThan(40);
+
+    await holdBtn.click();
+    await page.waitForTimeout(120);
+
+    const scrollAfter = await page.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>(".dispatch-table-wrap");
+      return wrap ? wrap.scrollTop : -1;
+    });
+    expect(scrollAfter).toBeGreaterThanOrEqual(scrollBefore - 20);
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
