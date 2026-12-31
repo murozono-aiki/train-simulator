@@ -132,10 +132,16 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     });
 
     // 両端シーサス渡り線の外側に信号を置く（スロート区間を双方向フリーにして折返し進入を可能にする）
-    const tFwd1 = opts.leaveTerminalThroatFree === "start" ? 0.34 : 0.30;
-    const tFwd2 = opts.leaveTerminalThroatFree === "end" ? 0.62 : 0.68;
-    const tBwd1 = opts.leaveTerminalThroatFree === "end" ? 0.62 : 0.68;
-    const tBwd2 = opts.leaveTerminalThroatFree === "start" ? 0.34 : 0.30;
+    const isLongCore = edge.lengthM > 2600 && opts.leaveTerminalThroatFree === "none";
+    const tFwdStarter = opts.leaveTerminalThroatFree === "start" ? 0.34 : 0.16;
+    const tFwdBlock = 0.46;
+    const tFwdHome1 = isLongCore ? 0.74 : 0.70;
+    const tFwdHome2 = 0.90;
+
+    const tBwdStarter = opts.leaveTerminalThroatFree === "end" ? 0.62 : 0.84;
+    const tBwdBlock = 0.54;
+    const tBwdHome1 = isLongCore ? 0.26 : 0.30;
+    const tBwdHome2 = 0.10;
 
     const newSigs: TrackSignal[] = [];
     if (opts.dir === "forward" || opts.dir === "both") {
@@ -143,7 +149,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
         id: `sig-${sigSeq++}`,
         name: `S${sigSeq - 1}`,
         edgeId: eid,
-        t: tFwd1,
+        t: tFwdStarter,
         direction: "forward",
         aspectConfig: createSignalAspectConfig(opts.preset),
         kind: "starter",
@@ -153,10 +159,41 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
           id: `sig-${sigSeq++}`,
           name: `S${sigSeq - 1}`,
           edgeId: eid,
-          t: tFwd2,
+          t: tFwdBlock,
           direction: "forward",
           aspectConfig: createSignalAspectConfig(opts.preset),
           kind: "block",
+        });
+      }
+      if (isLongCore) {
+        // 第1場内（5現示: R/YY/Y/YG/G）→ 第2場内（短閉塞で YY 警戒を現示）
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `1場${sigSeq - 1}`,
+          edgeId: eid,
+          t: tFwdHome1,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("5-aspect"),
+          kind: "home",
+        });
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `2場${sigSeq - 1}`,
+          edgeId: eid,
+          t: tFwdHome2,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      } else if (edge.lengthM > 1800 && opts.leaveTerminalThroatFree !== "end") {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `場${sigSeq - 1}`,
+          edgeId: eid,
+          t: opts.leaveTerminalThroatFree === "start" ? 0.86 : tFwdHome1,
+          direction: "forward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
         });
       }
     }
@@ -165,7 +202,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
         id: `sig-${sigSeq++}`,
         name: `S${sigSeq - 1}`,
         edgeId: eid,
-        t: tBwd1,
+        t: tBwdStarter,
         direction: "backward",
         aspectConfig: createSignalAspectConfig(opts.preset),
         kind: "starter",
@@ -175,10 +212,40 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
           id: `sig-${sigSeq++}`,
           name: `S${sigSeq - 1}`,
           edgeId: eid,
-          t: tBwd2,
+          t: tBwdBlock,
           direction: "backward",
           aspectConfig: createSignalAspectConfig(opts.preset),
           kind: "block",
+        });
+      }
+      if (isLongCore) {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `1場${sigSeq - 1}`,
+          edgeId: eid,
+          t: tBwdHome1,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("5-aspect"),
+          kind: "home",
+        });
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `2場${sigSeq - 1}`,
+          edgeId: eid,
+          t: tBwdHome2,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
+        });
+      } else if (edge.lengthM > 1800 && opts.leaveTerminalThroatFree !== "start") {
+        newSigs.push({
+          id: `sig-${sigSeq++}`,
+          name: `場${sigSeq - 1}`,
+          edgeId: eid,
+          t: opts.leaveTerminalThroatFree === "end" ? 0.14 : tBwdHome1,
+          direction: "backward",
+          aspectConfig: createSignalAspectConfig("4-aspect"),
+          kind: "home",
         });
       }
     }
@@ -556,6 +623,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     departSec: number;
     cars: number;
     trainsetId: string;
+    dutyNumber: string;
+    dutyOrder: number;
     originDepotNodeId?: string;
     returnDepotNodeId?: string;
     isDeadhead?: boolean;
@@ -605,6 +674,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       trainsetId: params.trainsetId,
       isDeadhead: params.isDeadhead,
       stops,
+      dutyNumber: params.dutyNumber,
+      dutyOrder: params.dutyOrder,
     };
   };
 
@@ -639,11 +710,11 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     for (const c of valid) trains.push(c);
   };
 
-  // 1) 西車両基地発着 3編成（各編成は固有の留置スロット s1, s2, s3 から出庫し同じスロットへ帰着！）
+  // 1) 西車両基地発着 3編成（下り=奇数, 上り=偶数, 回送=回 接頭辞, 運用番号=01/02/03運用）
   const westSpecs = [
-    { setId: "F01", slotIdx: 0, baseDep: startSec - 360, cls: "local" as TrainClass, cars: 4, outNum: "101M", inNum: "111M", dhOut: "回801M", dhIn: "回811M" },
-    { setId: "F02", slotIdx: 1, baseDep: startSec + 600, cls: "rapid" as TrainClass, cars: 6, outNum: "302M", inNum: "312M", dhOut: "回802M", dhIn: "回812M" },
-    { setId: "F03", slotIdx: 2, baseDep: startSec + 1560, cls: "local" as TrainClass, cars: 4, outNum: "103M", inNum: "113M", dhOut: "回803M", dhIn: "回813M" },
+    { setId: "F01", dutyNumber: "01運用", slotIdx: 0, baseDep: startSec - 360, cls: "local" as TrainClass, cars: 4, outNum: "101M", inNum: "102M", dhOut: "回801M", dhIn: "回802M" },
+    { setId: "F02", dutyNumber: "02運用", slotIdx: 1, baseDep: startSec + 600, cls: "rapid" as TrainClass, cars: 6, outNum: "303M", inNum: "304M", dhOut: "回803M", dhIn: "回804M" },
+    { setId: "F03", dutyNumber: "03運用", slotIdx: 2, baseDep: startSec + 1560, cls: "local" as TrainClass, cars: 4, outNum: "105M", inNum: "106M", dhOut: "回805M", dhIn: "回806M" },
   ];
 
   for (const sp of westSpecs) {
@@ -662,6 +733,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       departSec: sp.baseDep,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 1,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
       isDeadhead: true,
@@ -671,13 +744,15 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg2 = buildLeg({
       id: `tr-${sp.setId}-out`,
       number: sp.outNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.setId}）`,
+      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
       seqNodes: outChainSeq,
       departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 2,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
     });
@@ -686,13 +761,15 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg3 = buildLeg({
       id: `tr-${sp.setId}-in`,
       number: sp.inNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.setId}）`,
+      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
       seqNodes: inChainSeq,
       departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 3,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
     });
@@ -708,6 +785,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 4,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
       isDeadhead: true,
@@ -715,10 +794,10 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     if (leg4) appendChain([leg1, leg2, leg3, leg4]);
   }
 
-  // 2) 東電留線発着 2編成（固有スロット s1, s2 から出庫→折返し→同じスロットへ帰着！）
+  // 2) 東電留線発着 2編成（上り=偶数, 下り=奇数, 回送=回 接頭辞, 運用番号=11/12運用）
   const eastSpecs = [
-    { setId: "F11", slotIdx: 0, baseDep: startSec + 120, cls: "local" as TrainClass, cars: 4, inNum: "114M", outNum: "104M", dhOut: "回821M", dhIn: "回831M" },
-    { setId: "F12", slotIdx: 1, baseDep: startSec + 1080, cls: "rapid" as TrainClass, cars: 6, inNum: "315M", outNum: "305M", dhOut: "回822M", dhIn: "回832M" },
+    { setId: "F11", dutyNumber: "11運用", slotIdx: 0, baseDep: startSec + 120, cls: "local" as TrainClass, cars: 4, inNum: "112M", outNum: "111M", dhOut: "回822M", dhIn: "回821M" },
+    { setId: "F12", dutyNumber: "12運用", slotIdx: 1, baseDep: startSec + 1080, cls: "rapid" as TrainClass, cars: 6, inNum: "314M", outNum: "313M", dhOut: "回824M", dhIn: "回823M" },
   ];
 
   for (const sp of eastSpecs) {
@@ -736,6 +815,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       departSec: sp.baseDep,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 1,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
       isDeadhead: true,
@@ -745,13 +826,15 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg2 = buildLeg({
       id: `tr-${sp.setId}-in`,
       number: sp.inNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.setId}）`,
+      name: `${sp.cls === "rapid" ? "快速" : "普通"} 上り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "inbound",
       seqNodes: inChainSeq,
       departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 2,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
     });
@@ -760,13 +843,15 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     const leg3 = buildLeg({
       id: `tr-${sp.setId}-out`,
       number: sp.outNum,
-      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.setId}）`,
+      name: `${sp.cls === "rapid" ? "快速" : "普通"} 下り（${sp.dutyNumber}）`,
       trainClass: sp.cls,
       direction: "outbound",
       seqNodes: outChainSeq,
       departSec: leg2.stops[leg2.stops.length - 1].arrivalSec + 240,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 3,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
     });
@@ -782,6 +867,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
       departSec: leg3.stops[leg3.stops.length - 1].arrivalSec + 180,
       cars: sp.cars,
       trainsetId: sp.setId,
+      dutyNumber: sp.dutyNumber,
+      dutyOrder: 4,
       originDepotNodeId: slotNode.id,
       returnDepotNodeId: slotNode.id,
       isDeadhead: true,
@@ -789,7 +876,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     if (leg4) appendChain([leg1, leg2, leg3, leg4]);
   }
 
-  // 3) 支線駅夜間滞泊 1編成（駅ホーム発 → 分岐駅 → 元の駅ホーム着）
+  // 3) 支線駅夜間滞泊 1編成（上り偶数 502M → 下り奇数 501M, 21運用）
   if (branchGroups.length > 0 && mainGroups.length >= 2) {
     const hub = mainGroups[1];
     const br = branchGroups[0];
@@ -803,7 +890,7 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
     if (brHome && hubPort) {
       const leg1 = buildLeg({
         id: "tr-F21-1",
-        number: "501M",
+        number: "502M",
         name: `支線普通（${br.name}→${hub.name}）`,
         trainClass: "local",
         direction: "inbound",
@@ -811,11 +898,13 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
         departSec: startSec + 300,
         cars: 2,
         trainsetId: "F21",
+        dutyNumber: "21運用",
+        dutyOrder: 1,
       });
       if (leg1) {
         const leg2 = buildLeg({
           id: "tr-F21-2",
-          number: "502M",
+          number: "501M",
           name: `支線普通（${hub.name}→${br.name}）`,
           trainClass: "local",
           direction: "outbound",
@@ -823,6 +912,8 @@ export function autoGenerateTimetable(_demandMap: DemandMap, graph: TrackGraph):
           departSec: leg1.stops[leg1.stops.length - 1].arrivalSec + 240,
           cars: 2,
           trainsetId: "F21",
+          dutyNumber: "21運用",
+          dutyOrder: 2,
         });
         if (leg2) appendChain([leg1, leg2]);
       }

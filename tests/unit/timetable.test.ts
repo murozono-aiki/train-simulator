@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
 import { generateProceduralDemandMap, sampleDemandField } from "../../src/core/demand";
 import {
+  appendDutyTrip,
   createCustomTrainSchedule,
   evaluateTimetableKpis,
+  getTrainsetDuties,
+  reorderTrainInDuty,
   updateTrainStopTimes,
 } from "../../src/core/timetable";
+import { extractDiagramLines, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
 import { getStationDisplayGroups } from "../../src/core/topology";
 
 describe("広域連続需要マップ・物理1線自動生成・経由地ダイヤ", () => {
@@ -77,5 +81,72 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
       true,
     );
     expect(updated.trains[0].stops[1].arrivalSec).toBe(oldNextArr + 120);
+  });
+
+  it("編成運用表・下り奇数/上り偶数/回送番号切替・運用順序入替・OuDia方式支線スジ図が機能する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const timetable = autoGenerateTimetable(demand, graph);
+
+    // 1) 下り=奇数, 上り=偶数, 回送=回 接頭辞, dutyNumber / dutyOrder 検証
+    for (const tr of timetable.trains) {
+      expect(tr.dutyNumber).toBeTruthy();
+      expect(tr.dutyOrder).toBeGreaterThanOrEqual(1);
+      if (tr.isDeadhead) {
+        expect(tr.number.startsWith("回")).toBe(true);
+      }
+      const digits = Number(tr.number.replace(/\D/g, ""));
+      if (tr.direction === "outbound") {
+        expect(digits % 2).toBe(1);
+      } else {
+        expect(digits % 2).toBe(0);
+      }
+    }
+
+    // 2) appendDutyTrip による折返し追加（偶数↔奇数自動切替・ワープゼロ）
+    const duties = getTrainsetDuties(graph, timetable);
+    const f01 = duties.find((d) => d.trainsetId === "F01")!;
+    expect(f01.isBalanced).toBe(true);
+    expect(f01.hasWarp).toBe(false);
+
+    const eastSt = getStationDisplayGroups(graph)
+      .filter((g) => g.kind === "station" && !g.id.startsWith("st-branch"))
+      .sort((a, b) => b.km - a.km)[0];
+    const westDepot = getStationDisplayGroups(graph).find((g) => g.id === "depot-west")!;
+    const appended = appendDutyTrip(graph, timetable, "F01", {
+      endNodeId: eastSt.representativeNodeId,
+      trainClass: "local",
+    });
+    expect(appended).not.toBeNull();
+    // 西車庫→東終端は outbound（下り奇数）
+    const appDigits = Number(appended!.created.number.replace(/\D/g, ""));
+    expect(appended!.created.direction).toBe("outbound");
+    expect(appDigits % 2).toBe(1);
+    expect(appended!.created.dutyNumber).toBe("01運用");
+    expect(appended!.created.dutyOrder).toBe(f01.trains.length + 1);
+    void westDepot;
+
+    // 3) reorderTrainInDuty による運用順入替
+    const reordered = reorderTrainInDuty(timetable, "F01", f01.trains[1].id, 1);
+    const f01After = getTrainsetDuties(graph, reordered).find((d) => d.trainsetId === "F01")!;
+    expect(f01After.trains[1].id).toBe(f01.trains[2].id);
+    expect(f01After.trains[2].id).toBe(f01.trains[1].id);
+
+    // 4) OuDia 方式の支線自動抽出と本線/支線/全線切替 SVG
+    const plan = extractDiagramLines(graph);
+    expect(plan.mainline.rows.length).toBeGreaterThanOrEqual(4);
+    expect(plan.branches.length).toBeGreaterThanOrEqual(1);
+    expect(plan.branches[0].junctionName).toBeTruthy();
+
+    const svgAll = renderDiagramSvg({ graph, timetable, sim: null, conflicts: [], selectedTrainId: null, lineMode: "all" });
+    expect(svgAll).toContain("支線分岐:");
+    expect(svgAll).toContain('data-line-mode="all"');
+
+    const svgMain = renderDiagramSvg({ graph, timetable, sim: null, conflicts: [], selectedTrainId: null, lineMode: "mainline" });
+    expect(svgMain).toContain('data-line-mode="mainline"');
+    expect(svgMain).not.toContain("支線分岐:");
+
+    const svgBranch = renderDiagramSvg({ graph, timetable, sim: null, conflicts: [], selectedTrainId: null, lineMode: plan.branches[0].id });
+    expect(svgBranch).toContain(`data-line-mode="${plan.branches[0].id}"`);
   });
 });

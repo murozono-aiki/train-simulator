@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
 import { generateProceduralDemandMap } from "../../src/core/demand";
-import { createSignalAspectConfig } from "../../src/core/control";
+import { createSignalAspectConfig, computeTrainLengthM } from "../../src/core/control";
+import { buildStationTopology } from "../../src/core/topology";
 import {
   applyDispatchAction,
   createInitialSimulationState,
@@ -192,5 +193,156 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     // 編成チェーンがリンクされていること
     const chained = after.trains.find((t) => t.previousTrainId);
     expect(chained).toBeDefined();
+  });
+
+  it("赤信号（R）の手前で確実に停止し、信号位置を越えて冒進（SPAD）しない", () => {
+    const g: TrackGraph = {
+      nodes: [
+        { id: "a", name: "甲", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "b", name: "乙", kind: "station", position: { x: 3000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 3 },
+      ],
+      edges: [
+        {
+          id: "e1",
+          fromNodeId: "a",
+          toNodeId: "b",
+          p0: { x: 0, y: 0 },
+          p1: { x: 1000, y: 0 },
+          p2: { x: 2000, y: 0 },
+          p3: { x: 3000, y: 0 },
+          tracks: 1,
+          gradePermille: 0,
+          controlSystem: "ATS",
+          maxSpeedKmh: 120,
+          minCurveRadiusM: 999999,
+          lengthM: 3000,
+          blockCount: 3,
+        },
+      ],
+      crossovers: [],
+      signals: [
+        // 1500m 地点の閉塞信号（ahead 列車が 2400m に停止しているので R になる）
+        { id: "sig-red", name: "閉塞1", edgeId: "e1", t: 0.5, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("4-aspect") },
+      ],
+    };
+
+    const tt: Timetable = {
+      startSec: 0,
+      endSec: 900,
+      trains: [
+        {
+          id: "t-ahead",
+          number: "101M",
+          name: "先行",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 4,
+          capacity: 500,
+          stops: [
+            { nodeId: "a", arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: "b", arrivalSec: 120, departureSec: 900, pass: false, platform: 1 },
+          ],
+        },
+        {
+          id: "t-follow",
+          number: "103M",
+          name: "後続",
+          trainClass: "express",
+          direction: "outbound",
+          cars: 4,
+          capacity: 500,
+          stops: [
+            { nodeId: "a", arrivalSec: 100, departureSec: 100, pass: false, platform: 1 },
+            { nodeId: "b", arrivalSec: 220, departureSec: 900, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+
+    let s = createInitialSimulationState(demand, g, tt, 1);
+    // 先行列車を途中(2400m)で抑止し、後続列車を赤信号へ向かって走らせる
+    s = stepSimulation(s, g, 95);
+    s = applyDispatchAction(s, g, { type: "HOLD_TRAIN", trainId: "t-ahead" });
+    s = stepSimulation(s, g, 140);
+
+    const ahead = s.trains.find((t) => t.trainId === "t-ahead")!;
+    const follow = s.trains.find((t) => t.trainId === "t-follow")!;
+    expect(ahead.distanceOnEdgeM).toBeGreaterThan(1500);
+    expect(s.signalAspects?.["sig-red"]?.aspect).toBe("R");
+    // SPAD ゼロ: 赤信号 1500m を絶対に越えないこと
+    expect(follow.distanceOnEdgeM).toBeLessThan(1500);
+    expect(follow.speedKmh).toBe(0);
+  });
+
+  it("物理ホーム駅で先頭がホーム進行方向先端に揃って停車し、6両編成がはみ出さない", () => {
+    let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const st1 = buildStationTopology(g, {
+      id: "s1",
+      name: "始発",
+      position: { x: 0, y: 0 },
+      trackCount: 1,
+      km: 0,
+      maxSpeedKmh: 100,
+    });
+    g = st1.graph;
+    const st2 = buildStationTopology(g, {
+      id: "s2",
+      name: "到着",
+      position: { x: 2000, y: 0 },
+      trackCount: 1,
+      km: 2,
+      maxSpeedKmh: 100,
+    });
+    g = st2.graph;
+    const st3 = buildStationTopology(g, {
+      id: "s3",
+      name: "終点",
+      position: { x: 4000, y: 0 },
+      trackCount: 1,
+      km: 4,
+      maxSpeedKmh: 100,
+    });
+    g = st3.graph;
+
+    g = {
+      ...g,
+      edges: [
+        ...g.edges,
+        { id: "e-12", fromNodeId: st1.eastNodes[0].id, toNodeId: st2.westNodes[0].id, p0: st1.eastNodes[0].position, p1: { x: 700, y: 0 }, p2: { x: 1300, y: 0 }, p3: st2.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: st2.westNodes[0].position.x - st1.eastNodes[0].position.x, blockCount: 2, edgeRole: "mainline" },
+        { id: "e-23", fromNodeId: st2.eastNodes[0].id, toNodeId: st3.westNodes[0].id, p0: st2.eastNodes[0].position, p1: { x: 2700, y: 0 }, p2: { x: 3300, y: 0 }, p3: st3.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: st3.westNodes[0].position.x - st2.eastNodes[0].position.x, blockCount: 2, edgeRole: "mainline" },
+      ],
+    };
+
+    const tt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "t-plat",
+          number: "101M",
+          name: "ホーム検証",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 6,
+          capacity: 800,
+          stops: [
+            { nodeId: st1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: st2.centerNodes[0].id, arrivalSec: 90, departureSec: 260, pass: false, platform: 1 },
+            { nodeId: st3.centerNodes[0].id, arrivalSec: 360, departureSec: 400, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+
+    let s = createInitialSimulationState(demand, g, tt, 1);
+    s = stepSimulation(s, g, 180);
+    const tr = s.trains[0];
+    expect(tr.status).toBe("stopped");
+    expect(tr.currentStopIndex).toBe(1);
+    // st2 のホームは x in [1760, 2240] (480m)。先頭は 2212m (e端から28m手前)、後尾は 2212 - 325 = 1887m > 1760m！
+    const trainLen = computeTrainLengthM(6);
+    expect(tr.position.x).toBeGreaterThan(2180);
+    expect(tr.position.x).toBeLessThan(2240);
+    expect(tr.position.x - trainLen).toBeGreaterThan(1760);
   });
 });

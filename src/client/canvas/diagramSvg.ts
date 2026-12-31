@@ -1,6 +1,129 @@
-import { getNodeGroupId, getStationDisplayGroups } from "../../core/topology";
+import {
+  getNodeGroupId,
+  getStationDisplayGroups,
+} from "../../core/topology";
 import type { NetworkConflict, SimulationState, Timetable, TrackGraph } from "../../core/types";
 import { escapeHtml, formatHm, trainClassColor } from "../format";
+
+export type StationDisplayGroup = ReturnType<typeof getStationDisplayGroups>[number];
+
+export interface DiagramLineSection {
+  id: string;
+  name: string;
+  kind: "mainline" | "branch";
+  junctionGroupId?: string;
+  junctionName?: string;
+  rows: StationDisplayGroup[];
+}
+
+export interface DiagramLinePlan {
+  mainline: DiagramLineSection;
+  branches: DiagramLineSection[];
+}
+
+/**
+ * TrackGraph から本線と支線（および各支線の分岐駅）を自動抽出する。
+ * OuDia / OuDiaSecond 方式の「系統別」「全線（分岐駅重複・経由なし）」描画に利用する。
+ */
+export function extractDiagramLines(graph: TrackGraph): DiagramLinePlan {
+  const allGroups = getStationDisplayGroups(graph);
+  const groupById = new Map<string, StationDisplayGroup>();
+  for (const g of allGroups) groupById.set(g.id, g);
+
+  // グループ間の無向隣接リストをグラフエッジから構築
+  const adj = new Map<string, Set<string>>();
+  for (const g of allGroups) adj.set(g.id, new Set());
+  for (const e of graph.edges) {
+    const ga = getNodeGroupId(graph, e.fromNodeId);
+    const gb = getNodeGroupId(graph, e.toNodeId);
+    if (ga === gb) continue;
+    if (adj.has(ga) && adj.has(gb)) {
+      adj.get(ga)!.add(gb);
+      adj.get(gb)!.add(ga);
+    }
+  }
+
+  const isBranchId = (g: StationDisplayGroup) => g.id.startsWith("st-branch");
+  const mainGroups = allGroups
+    .filter((g) => !isBranchId(g))
+    .sort((a, b) => a.km - b.km);
+  const mainIds = new Set(mainGroups.map((g) => g.id));
+
+  // もし手動作成で branch 接頭辞が無い場合は、最長経路上のグループではなく次数の小さい孤立支線を検出
+  const explicitBranches = allGroups.filter((g) => isBranchId(g));
+  const branchPool = new Set<string>(explicitBranches.map((g) => g.id));
+
+  // 自動生成支線以外の支線候補（本線駅から接続する行き止まり枝）も考慮
+  if (explicitBranches.length === 0 && mainGroups.length >= 4) {
+    for (const g of mainGroups) {
+      if (g.kind !== "station") continue;
+      const neighbors = [...(adj.get(g.id) ?? [])].filter((id) => groupById.get(id)?.kind === "station");
+      // 端点車庫を含まない1接続かつ本線のキロ程端ではない駅は支線候補
+      const isEnd = g.id === mainGroups.find((m) => m.kind === "station")?.id ||
+        g.id === [...mainGroups].reverse().find((m) => m.kind === "station")?.id;
+      if (!isEnd && neighbors.length === 1) {
+        branchPool.add(g.id);
+        mainIds.delete(g.id);
+      }
+    }
+  }
+
+  const filteredMain = mainGroups.filter((g) => mainIds.has(g.id));
+
+  // 支線プールを連結成分ごとにまとめ、隣接する本線駅から分岐駅を特定
+  const visited = new Set<string>();
+  const branches: DiagramLineSection[] = [];
+  let branchSeq = 1;
+
+  for (const bId of branchPool) {
+    if (visited.has(bId)) continue;
+    const comp: string[] = [];
+    let junctionId: string | undefined;
+    const queue = [bId];
+    visited.add(bId);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      comp.push(cur);
+      for (const nb of adj.get(cur) ?? []) {
+        if (mainIds.has(nb) && groupById.get(nb)?.kind === "station" && !junctionId) {
+          junctionId = nb;
+        } else if (branchPool.has(nb) && !visited.has(nb)) {
+          visited.add(nb);
+          queue.push(nb);
+        }
+      }
+    }
+
+    const compRows = comp
+      .map((id) => groupById.get(id))
+      .filter((g): g is StationDisplayGroup => Boolean(g))
+      .sort((a, b) => a.km - b.km);
+
+    const junctionGroup = junctionId ? groupById.get(junctionId) : undefined;
+    const brRows = junctionGroup ? [junctionGroup, ...compRows] : compRows;
+    const brName =
+      compRows.length > 0 ? `${compRows[compRows.length - 1].name}支線` : `支線${branchSeq}`;
+
+    branches.push({
+      id: `branch-${branchSeq++}`,
+      name: brName,
+      kind: "branch",
+      junctionGroupId: junctionGroup?.id,
+      junctionName: junctionGroup?.name,
+      rows: brRows,
+    });
+  }
+
+  return {
+    mainline: {
+      id: "mainline",
+      name: "本線",
+      kind: "mainline",
+      rows: filteredMain.length > 0 ? filteredMain : allGroups,
+    },
+    branches,
+  };
+}
 
 export interface DiagramRenderParams {
   graph: TrackGraph;
@@ -8,40 +131,88 @@ export interface DiagramRenderParams {
   sim: SimulationState | null;
   conflicts: NetworkConflict[];
   selectedTrainId: string | null;
+  /** "all"（全線・分岐駅重複＆経由なし）, "mainline", または extractDiagramLines の branch.id */
+  lineMode?: string;
+}
+
+interface PlacedRow {
+  sectionId: string;
+  group: StationDisplayGroup;
+  y: number;
+  isJunctionDuplicate?: boolean;
 }
 
 /**
- * 簡潔な OuDia 風 SVG スジ図（横軸: 時刻、縦軸: 駅・車庫グループ キロ程）。
- * 複数番線駅を 1 行に集約し、回送（破線）、途中駅始発/終着、支線、山切り、競合ハイライト、実績線を描画する。
+ * 現実の鉄道方式（OuDia / OuDiaSecond 方式）に準拠した SVG スジ図。
+ * - 系統別ビュー（本線 / 各支線）
+ * - 全線ビュー（本線 → 分岐帯 → 分岐駅派生行 → 支線、非経由区間は「経由なし」としてスキップ描画）
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
-  const { graph, timetable, sim, conflicts, selectedTrainId } = params;
-  const rows = getStationDisplayGroups(graph);
+  const { graph, timetable, sim, conflicts, selectedTrainId, lineMode = "all" } = params;
+  const plan = extractDiagramLines(graph);
 
-  if (rows.length < 2) {
+  const sections: DiagramLineSection[] = [];
+  if (lineMode === "mainline") {
+    sections.push(plan.mainline);
+  } else if (lineMode !== "all") {
+    const targetBranch = plan.branches.find((b) => b.id === lineMode);
+    sections.push(targetBranch ?? plan.mainline);
+  } else {
+    sections.push(plan.mainline, ...plan.branches);
+  }
+
+  const totalRowCount = sections.reduce((sum, s) => sum + s.rows.length, 0);
+  if (totalRowCount < 2) {
     return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
   }
 
   const width = 960;
-  const height = Math.max(250, rows.length * 34 + 54);
-  const margin = { left: 132, right: 20, top: 22, bottom: 24 };
+  const margin = { left: 148, right: 22, top: 24, bottom: 26 };
+  const rowStep = 34;
+  const sectionGap = sections.length > 1 ? 30 : 0;
+
+  // 各セクション・各駅行の Y 座標を配置
+  const placedRows: PlacedRow[] = [];
+  const dividers: Array<{ y: number; label: string }> = [];
+  const yBySectionGroup = new Map<string, number>();
+  const rowYByGroupFallback = new Map<string, number>();
+
+  let curY = margin.top + 8;
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
+    if (sIdx > 0) {
+      dividers.push({
+        y: curY + sectionGap / 2 - 4,
+        label: sec.junctionName ? `支線分岐: ${sec.junctionName} ── ${sec.name}` : sec.name,
+      });
+      curY += sectionGap;
+    }
+
+    const baseKm = sec.rows[0]?.km ?? 0;
+    const endKm = Math.max(baseKm + 0.5, sec.rows[sec.rows.length - 1]?.km ?? baseKm + 1);
+    const secHeight = Math.max((sec.rows.length - 1) * rowStep, 56);
+
+    for (let rIdx = 0; rIdx < sec.rows.length; rIdx++) {
+      const r = sec.rows[rIdx];
+      // キロ程按分と等間隔の中間を取り、密集駅でも文字が重ならず間隔感も保てるようにする
+      const kmFrac = (r.km - baseKm) / (endKm - baseKm);
+      const eqFrac = sec.rows.length > 1 ? rIdx / (sec.rows.length - 1) : 0;
+      const y = curY + (kmFrac * 0.45 + eqFrac * 0.55) * secHeight;
+
+      const isJctDup = sIdx > 0 && sec.junctionGroupId === r.id;
+      placedRows.push({ sectionId: sec.id, group: r, y, isJunctionDuplicate: isJctDup });
+      yBySectionGroup.set(`${sec.id}:${r.id}`, y);
+      if (!rowYByGroupFallback.has(r.id)) rowYByGroupFallback.set(r.id, y);
+    }
+    curY += secHeight + 12;
+  }
+
+  const height = Math.max(250, Math.ceil(curY + margin.bottom));
   const plotW = width - margin.left - margin.right;
-  const plotH = height - margin.top - margin.bottom;
 
   const minT = Math.min(timetable.startSec - 600, timetable.startSec);
   const maxT = Math.max(minT + 1800, timetable.endSec);
-  const minKm = rows[0].km;
-  const maxKm = Math.max(minKm + 0.5, rows[rows.length - 1].km);
-
   const tx = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
-  const ky = (km: number) => margin.top + ((km - minKm) / (maxKm - minKm)) * plotH;
-
-  const kmByGroupId = new Map<string, number>();
-  for (const r of rows) kmByGroupId.set(r.id, r.km);
-  const nodeKm = (nodeId: string): number | undefined => {
-    const gId = getNodeGroupId(graph, nodeId);
-    return kmByGroupId.get(gId);
-  };
 
   const conflictTrainIds = new Set<string>();
   const conflictEdgeIds = new Set<string>();
@@ -52,9 +223,28 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     }
   }
 
+  // ある列車が最も多く通過するセクション、または各停車駅が属するセクションを特定
+  const secIdSetByGroup = new Map<string, string[]>();
+  for (const sec of sections) {
+    for (const r of sec.rows) {
+      const list = secIdSetByGroup.get(r.id) ?? [];
+      list.push(sec.id);
+      secIdSetByGroup.set(r.id, list);
+    }
+  }
+
+  const pickSectionForStopPair = (gA: string, gB: string): string | null => {
+    const sa = secIdSetByGroup.get(gA) ?? [];
+    const sb = secIdSetByGroup.get(gB) ?? [];
+    for (const s of sa) {
+      if (sb.includes(s)) return s;
+    }
+    return null;
+  };
+
   const parts: string[] = [];
   parts.push(
-    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
+    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
   );
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
 
@@ -67,33 +257,56 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     );
     if (isMajor) {
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${margin.top - 6}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
+        `<text x="${x.toFixed(1)}" y="${margin.top - 7}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
       );
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
+        `<text x="${x.toFixed(1)}" y="${height - 9}" text-anchor="middle" font-size="10" fill="#444" font-family="monospace">${formatHm(t)}</text>`,
       );
     }
   }
 
-  // 横罫線（駅・車庫グループ）
-  for (const r of rows) {
-    const y = ky(r.km);
-    const isDepot = r.kind === "depot";
-    const stroke = isDepot ? "#b0b0a8" : r.hasPassingSiding ? "#5a5a54" : "#c8c8c2";
-    const dash = isDepot ? `stroke-dasharray="3,2"` : "";
+  // 分岐区切り帯（OuDiaSecond 方式）
+  for (const div of dividers) {
     parts.push(
-      `<line x1="${margin.left}" y1="${y.toFixed(1)}" x2="${width - margin.right}" y2="${y.toFixed(1)}" stroke="${stroke}" stroke-width="${r.hasPassingSiding ? 1.2 : 0.8}" ${dash}/>`,
-    );
-    const tag = isDepot ? ` [庫${r.stablingCapacity ?? r.trackCount}]` : ` (${r.trackCount}線)`;
-    parts.push(
-      `<text x="${margin.left - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${isDepot ? "#555" : "#1a1a1a"}">${escapeHtml(r.name)}${escapeHtml(tag)}</text>`,
+      `<rect x="0" y="${(div.y - 10).toFixed(1)}" width="${width}" height="18" fill="#eaeae5" stroke="#9c9c94" stroke-width="0.8"/>`,
     );
     parts.push(
-      `<text x="6" y="${(y + 3.5).toFixed(1)}" font-size="9" fill="#666" font-family="monospace">${r.km.toFixed(1)}k</text>`,
+      `<text x="${margin.left - 8}" y="${(div.y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="bold" fill="#26466d">分岐</text>`,
+    );
+    parts.push(
+      `<text x="${margin.left + 8}" y="${(div.y + 3).toFixed(1)}" font-size="9.5" font-weight="bold" fill="#26466d">${escapeHtml(div.label)}</text>`,
     );
   }
 
-  // 計画スジ & 実績スジ
+  // 横罫線（駅・車庫グループ）
+  for (const pr of placedRows) {
+    const r = pr.group;
+    const isDepot = r.kind === "depot";
+    const stroke = pr.isJunctionDuplicate
+      ? "#26466d"
+      : isDepot
+        ? "#b0b0a8"
+        : r.hasPassingSiding
+          ? "#5a5a54"
+          : "#c8c8c2";
+    const dash = isDepot ? `stroke-dasharray="3,2"` : pr.isJunctionDuplicate ? `stroke-dasharray="5,2"` : "";
+    parts.push(
+      `<line x1="${margin.left}" y1="${pr.y.toFixed(1)}" x2="${width - margin.right}" y2="${pr.y.toFixed(1)}" stroke="${stroke}" stroke-width="${pr.isJunctionDuplicate || r.hasPassingSiding ? 1.2 : 0.8}" ${dash}/>`,
+    );
+    const tag = pr.isJunctionDuplicate
+      ? " [分岐]"
+      : isDepot
+        ? ` [庫${r.stablingCapacity ?? r.trackCount}]`
+        : ` (${r.trackCount}線)`;
+    parts.push(
+      `<text x="${margin.left - 8}" y="${(pr.y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${pr.isJunctionDuplicate ? "#26466d" : isDepot ? "#555" : "#1a1a1a"}" font-weight="${pr.isJunctionDuplicate ? "bold" : "normal"}">${escapeHtml(r.name)}${escapeHtml(tag)}</text>`,
+    );
+    parts.push(
+      `<text x="6" y="${(pr.y + 3.5).toFixed(1)}" font-size="9" fill="#666" font-family="monospace">${r.km.toFixed(1)}k</text>`,
+    );
+  }
+
+  // 計画スジ & 実績スジ（同一セクション連続セグメント単位で描画＝非経由区間スキップ）
   for (const train of timetable.trains) {
     if (train.isSpare || train.stops.length < 2) continue;
     const rt = sim?.trains.find((t) => t.trainId === train.id);
@@ -106,51 +319,133 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
       : isCancelled
         ? "#999999"
         : trainClassColor(train.trainClass);
+    const dash = isCancelled
+      ? "3,3"
+      : isDeadhead
+        ? "6,3"
+        : rt && rt.delaySec > 30
+          ? "4,2"
+          : "none";
 
     const effectiveStops = rt?.effectiveStops ?? train.stops;
-    const pts: string[] = [];
-    for (const st of effectiveStops) {
-      const km = nodeKm(st.nodeId);
-      if (km === undefined) continue;
-      pts.push(`${tx(st.arrivalSec).toFixed(1)},${ky(km).toFixed(1)}`);
-      if (!st.pass && st.departureSec > st.arrivalSec) {
-        pts.push(`${tx(st.departureSec).toFixed(1)},${ky(km).toFixed(1)}`);
+    const segments: Array<{ sectionId: string; pts: string[]; firstNodeGroup: string; lastNodeGroup: string; firstX: number; lastX: number }> = [];
+    let currentSeg: (typeof segments)[number] | null = null;
+
+    for (let i = 0; i < effectiveStops.length - 1; i++) {
+      const sA = effectiveStops[i];
+      const sB = effectiveStops[i + 1];
+      const gA = getNodeGroupId(graph, sA.nodeId);
+      const gB = getNodeGroupId(graph, sB.nodeId);
+      const secId = pickSectionForStopPair(gA, gB);
+      if (!secId) {
+        currentSeg = null;
+        continue;
+      }
+      const yA = yBySectionGroup.get(`${secId}:${gA}`);
+      const yB = yBySectionGroup.get(`${secId}:${gB}`);
+      if (yA === undefined || yB === undefined) {
+        currentSeg = null;
+        continue;
+      }
+
+      if (!currentSeg || currentSeg.sectionId !== secId) {
+        currentSeg = {
+          sectionId: secId,
+          pts: [`${tx(sA.arrivalSec).toFixed(1)},${yA.toFixed(1)}`],
+          firstNodeGroup: gA,
+          lastNodeGroup: gA,
+          firstX: tx(sA.arrivalSec),
+          lastX: tx(sA.arrivalSec),
+        };
+        if (!sA.pass && sA.departureSec > sA.arrivalSec) {
+          currentSeg.pts.push(`${tx(sA.departureSec).toFixed(1)},${yA.toFixed(1)}`);
+        }
+        segments.push(currentSeg);
+      }
+
+      currentSeg.pts.push(`${tx(sB.arrivalSec).toFixed(1)},${yB.toFixed(1)}`);
+      currentSeg.lastNodeGroup = gB;
+      currentSeg.lastX = tx(sB.arrivalSec);
+      if (!sB.pass && sB.departureSec > sB.arrivalSec) {
+        currentSeg.pts.push(`${tx(sB.departureSec).toFixed(1)},${yB.toFixed(1)}`);
+        currentSeg.lastX = tx(sB.departureSec);
       }
     }
 
-    if (pts.length >= 2) {
-      const dash = isCancelled
-        ? "3,3"
-        : isDeadhead
-          ? "6,3"
-          : rt && rt.delaySec > 30
-            ? "4,2"
-            : "none";
-      parts.push(
-        `<polyline points="${pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 2.8 : isConflict ? 2.4 : isDeadhead ? 1.3 : 1.6}" stroke-dasharray="${dash}" opacity="${isCancelled ? 0.45 : 0.92}" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer"/>`,
-      );
-      const [sx, sy] = pts[0].split(",");
-      parts.push(
-        `<text x="${Number(sx) + 2}" y="${Number(sy) - 2}" font-size="8.5" fill="${baseColor}" font-family="monospace" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer">${escapeHtml(train.number)}</text>`,
-      );
+    for (let si = 0; si < segments.length; si++) {
+      const seg = segments[si];
+      if (seg.pts.length >= 2) {
+        parts.push(
+          `<polyline points="${seg.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 2.8 : isConflict ? 2.4 : isDeadhead ? 1.3 : 1.6}" stroke-dasharray="${dash}" opacity="${isCancelled ? 0.45 : 0.92}" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer"/>`,
+        );
+        if (si === 0) {
+          const [sx, sy] = seg.pts[0].split(",");
+          parts.push(
+            `<text x="${Number(sx) + 2}" y="${Number(sy) - 2}" font-size="8.5" fill="${baseColor}" font-family="monospace" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer">${escapeHtml(train.number)}</text>`,
+          );
+        }
+      }
+      // 分岐駅直通列車: 本線側分岐駅行 ↔ 支線側分岐駅行の細い直通連絡線（破線）
+      const nextSeg = segments[si + 1];
+      if (nextSeg && seg.lastNodeGroup === nextSeg.firstNodeGroup) {
+        const y1 = yBySectionGroup.get(`${seg.sectionId}:${seg.lastNodeGroup}`);
+        const y2 = yBySectionGroup.get(`${nextSeg.sectionId}:${nextSeg.firstNodeGroup}`);
+        if (y1 !== undefined && y2 !== undefined && Math.abs(y1 - y2) > 4) {
+          parts.push(
+            `<line x1="${seg.lastX.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${nextSeg.firstX.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${baseColor}" stroke-width="0.9" stroke-dasharray="2,2" opacity="0.65"/>`,
+          );
+        }
+      }
     }
 
     if (rt?.shortTurnNodeId) {
-      const stKm = nodeKm(rt.shortTurnNodeId);
+      const gId = getNodeGroupId(graph, rt.shortTurnNodeId);
+      const stY = rowYByGroupFallback.get(gId);
       const lastStop = effectiveStops[effectiveStops.length - 1];
-      if (stKm !== undefined && lastStop) {
+      if (stY !== undefined && lastStop) {
         parts.push(
-          `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${ky(stKm).toFixed(1)}" r="4" fill="#9c5f10" stroke="#fff" stroke-width="1"/>`,
+          `<circle cx="${tx(lastStop.arrivalSec).toFixed(1)}" cy="${stY.toFixed(1)}" r="4" fill="#9c5f10" stroke="#fff" stroke-width="1"/>`,
         );
       }
     }
 
+    // 実績線（ノード所属セクション Y 座標へ正確にマッピング）
     if (rt && rt.actualTrail.length >= 2) {
-      const trailPts = rt.actualTrail.map((p) => `${tx(p.timeSec).toFixed(1)},${ky(p.km).toFixed(1)}`);
-      trailPts.push(`${tx(sim!.timeSec).toFixed(1)},${ky(rt.km).toFixed(1)}`);
-      parts.push(
-        `<polyline points="${trailPts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.4" opacity="0.95"/>`,
-      );
+      let curTrailSeg: { secId: string; pts: string[] } | null = null;
+      const trailSegs: Array<{ pts: string[] }> = [];
+      for (let i = 0; i < rt.actualTrail.length - 1; i++) {
+        const a = rt.actualTrail[i];
+        const b = rt.actualTrail[i + 1];
+        const gA = a.nodeId ? getNodeGroupId(graph, a.nodeId) : null;
+        const gB = b.nodeId ? getNodeGroupId(graph, b.nodeId) : null;
+        if (!gA || !gB) {
+          curTrailSeg = null;
+          continue;
+        }
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          curTrailSeg = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          curTrailSeg = null;
+          continue;
+        }
+        if (!curTrailSeg || curTrailSeg.secId !== secId) {
+          curTrailSeg = { secId, pts: [`${tx(a.timeSec).toFixed(1)},${yA.toFixed(1)}`] };
+          trailSegs.push(curTrailSeg);
+        }
+        curTrailSeg.pts.push(`${tx(b.timeSec).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const ts of trailSegs) {
+        if (ts.pts.length >= 2) {
+          parts.push(
+            `<polyline points="${ts.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="2.4" opacity="0.95"/>`,
+          );
+        }
+      }
     }
   }
 

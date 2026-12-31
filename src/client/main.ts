@@ -14,9 +14,14 @@ import {
   triggerRandomIncident,
 } from "../core/simulation";
 import {
+  appendDutyTrip,
   changeTrainStopPlatform,
   createCustomTrainSchedule,
   evaluateTimetableKpis,
+  getTrainsetDuties,
+  reorderTrainInDuty,
+  suggestTrainNumber,
+  updateTrainIdentity,
   updateTrainStopTimes,
   updateTrainWaypoints,
 } from "../core/timetable";
@@ -53,7 +58,7 @@ import type {
   TurnoutNumber,
 } from "../core/types";
 import { api, type AuthCredentialMeta, type AuthUser } from "./api";
-import { renderDiagramSvg } from "./canvas/diagramSvg";
+import { extractDiagramLines, renderDiagramSvg } from "./canvas/diagramSvg";
 import { MapCanvasRenderer, type BuildTrackEvent, type CanvasTool } from "./canvas/mapCanvas";
 import { openAuthModal } from "./components/authModal";
 import { openCloudModal } from "./components/cloudModal";
@@ -106,6 +111,9 @@ class SujimiaApp {
   private showSignals = true;
 
   private bottomTab: BottomTab = "diagram";
+  private timetableSubTab: "trains" | "duties" = "trains";
+  private diagramLineMode = "all";
+  private selectedTrainsetId: string | null = null;
   private mobileTab: MobileTab = "map";
   private bottomCollapsed = false;
   private cascadeTimeEdit = true;
@@ -161,6 +169,7 @@ class SujimiaApp {
     this.selectedNodeId = firstSt?.representativeNodeId ?? this.trackGraph.nodes[0]?.id ?? null;
     this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
     this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
+    this.selectedTrainsetId = this.timetable.trains[0]?.trainsetId ?? null;
   }
 
   private restoreLocalDraft() {
@@ -1268,13 +1277,47 @@ class SujimiaApp {
   private renderDiagramPane() {
     const el = this.root.querySelector("#bottom-body")!;
     const evalRes = this.getEval();
-    el.innerHTML = `<div class="diagram-wrap">${renderDiagramSvg({
-      graph: this.trackGraph,
-      timetable: this.timetable,
-      sim: this.simState,
-      conflicts: evalRes.conflicts,
-      selectedTrainId: this.selectedTrainId,
-    })}</div>`;
+    const plan = extractDiagramLines(this.trackGraph);
+    const validModes = new Set(["all", "mainline", ...plan.branches.map((b) => b.id)]);
+    if (!validModes.has(this.diagramLineMode)) {
+      this.diagramLineMode = "all";
+    }
+
+    const modeButtons = [
+      { id: "all", label: "全線（分岐対応）" },
+      { id: "mainline", label: plan.mainline.name },
+      ...plan.branches.map((b) => ({ id: b.id, label: b.name })),
+    ]
+      .map(
+        (m) =>
+          `<button type="button" data-diagram-line="${escapeHtml(m.id)}" class="${this.diagramLineMode === m.id ? "active" : ""}">${escapeHtml(m.label)}</button>`,
+      )
+      .join("");
+
+    el.innerHTML = `
+      <div class="diagram-toolbar">
+        <div class="btn-row">
+          <span style="font-size:0.72rem;color:var(--ink-muted)">表示系統:</span>
+          ${modeButtons}
+        </div>
+        <span style="font-size:0.7rem;color:var(--ink-muted)">※全線表示では分岐駅を重複配置し、非経由区間はスキップ描画します（OuDia方式）</span>
+      </div>
+      <div class="diagram-wrap">${renderDiagramSvg({
+        graph: this.trackGraph,
+        timetable: this.timetable,
+        sim: this.simState,
+        conflicts: evalRes.conflicts,
+        selectedTrainId: this.selectedTrainId,
+        lineMode: this.diagramLineMode,
+      })}</div>
+    `;
+
+    el.querySelectorAll<HTMLButtonElement>("[data-diagram-line]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.diagramLineMode = btn.dataset.diagramLine ?? "all";
+        this.renderDiagramPane();
+      });
+    });
 
     el.querySelectorAll<SVGElement>("[data-train-id]").forEach((node) => {
       node.addEventListener("click", () => {
@@ -1288,6 +1331,18 @@ class SujimiaApp {
 
   private renderTimetablePane() {
     const el = this.root.querySelector("#bottom-body")!;
+    const subtabHtml = `
+      <div class="subtab-bar">
+        <button type="button" id="btn-subtab-trains" class="${this.timetableSubTab === "trains" ? "active" : ""}">列車・時刻表</button>
+        <button type="button" id="btn-subtab-duties" class="${this.timetableSubTab === "duties" ? "active" : ""}">編成運用表（運用順・折返し）</button>
+      </div>
+    `;
+
+    if (this.timetableSubTab === "duties") {
+      this.renderDutiesSubPane(el, subtabHtml);
+      return;
+    }
+
     const groups = getStationDisplayGroups(this.trackGraph);
     const depots = groups.filter((g) => g.kind === "depot");
 
@@ -1304,6 +1359,7 @@ class SujimiaApp {
           this.trackGraph.nodes.find((n) => n.id === tr.stops[tr.stops.length - 1]?.nodeId)?.name ?? "-";
         return `<tr class="${tr.id === selectedTrain?.id ? "row-selected" : ""}" data-pick-train="${escapeHtml(tr.id)}" style="cursor:pointer">
           <td class="num"><strong>${escapeHtml(tr.number)}</strong></td>
+          <td class="num" style="color:var(--ink-muted)">${escapeHtml(tr.dutyNumber ?? tr.trainsetId ?? "-")}</td>
           <td>${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
           <td>${escapeHtml(firstName)}→${escapeHtml(lastName)}</td>
           <td class="num">${tr.stops[0] ? formatHm(tr.stops[0].departureSec) : "-"}</td>
@@ -1364,13 +1420,14 @@ class SujimiaApp {
       .join("");
 
     el.innerHTML = `
+      ${subtabHtml}
       <div class="split-grid">
         <div class="panel-section">
           <h3>列車一覧（${this.timetable.trains.length}本）</h3>
           <div style="max-height:165px;overflow:auto;margin-bottom:6px">
             <table class="ledger-table">
-              <thead><tr><th>列番</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
-              <tbody>${trainListRows || `<tr><td colspan="4">列車なし</td></tr>`}</tbody>
+              <thead><tr><th>列番</th><th>運用</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
+              <tbody>${trainListRows || `<tr><td colspan="5">列車なし</td></tr>`}</tbody>
             </table>
           </div>
           <form id="form-add-custom-train">
@@ -1409,7 +1466,7 @@ class SujimiaApp {
         <div class="panel-section">
           <div class="btn-row" style="justify-content:space-between;margin-bottom:6px">
             <h3 style="border:none;margin:0;padding:0">
-              ${selectedTrain ? `駅別発着時刻: ${escapeHtml(selectedTrain.number)}（${trainClassLabel(selectedTrain.trainClass)} ${selectedTrain.cars}両）` : "列車を選択してください"}
+              ${selectedTrain ? `駅別発着時刻: ${escapeHtml(selectedTrain.number)}（${trainClassLabel(selectedTrain.trainClass)} ${selectedTrain.cars}両 / ${selectedTrain.direction === "outbound" ? "下り奇数" : "上り偶数"}）` : "列車を選択してください"}
             </h3>
             <div class="btn-row">
               <label class="tool-label"><input type="checkbox" id="chk-cascade-time" ${this.cascadeTimeEdit ? "checked" : ""}/>以降の時刻を連動シフト</label>
@@ -1418,7 +1475,12 @@ class SujimiaApp {
           </div>
           ${
             selectedTrain
-              ? `<div style="max-height:145px;overflow:auto">
+              ? `<div class="btn-row" style="margin-bottom:5px">
+                   <label class="tool-label">列車番号 <input type="text" id="inp-edit-tr-num" value="${escapeHtml(selectedTrain.number)}" style="width:76px;min-height:24px;padding:1px 4px"/></label>
+                   <label class="tool-label">運用番号 <input type="text" id="inp-edit-tr-duty" value="${escapeHtml(selectedTrain.dutyNumber ?? "")}" placeholder="例: 01運用" style="width:76px;min-height:24px;padding:1px 4px"/></label>
+                   <button type="button" id="btn-apply-tr-id" style="min-height:24px;padding:1px 8px">番号更新</button>
+                 </div>
+                 <div style="max-height:130px;overflow:auto">
                    <table class="ledger-table">
                      <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発時刻</th><th>通過</th><th>番線</th><th>待避</th></tr></thead>
                      <tbody>${stopRows}</tbody>
@@ -1443,6 +1505,15 @@ class SujimiaApp {
       </div>
     `;
 
+    el.querySelector("#btn-subtab-trains")?.addEventListener("click", () => {
+      this.timetableSubTab = "trains";
+      this.renderTimetablePane();
+    });
+    el.querySelector("#btn-subtab-duties")?.addEventListener("click", () => {
+      this.timetableSubTab = "duties";
+      this.renderTimetablePane();
+    });
+
     const ctEnd = el.querySelector("#ct-end") as HTMLSelectElement | null;
     if (ctEnd && groups.length >= 2) {
       ctEnd.value = groups[groups.length - 1].representativeNodeId;
@@ -1455,6 +1526,15 @@ class SujimiaApp {
         this.renderTimetablePane();
         this.renderCanvas();
       });
+    });
+
+    el.querySelector("#btn-apply-tr-id")?.addEventListener("click", () => {
+      if (!selectedTrain) return;
+      const num = (el.querySelector("#inp-edit-tr-num") as HTMLInputElement).value;
+      const duty = (el.querySelector("#inp-edit-tr-duty") as HTMLInputElement).value;
+      this.timetable = updateTrainIdentity(this.timetable, selectedTrain.id, { number: num, dutyNumber: duty });
+      this.resetSimulation();
+      this.setBanner(`列車番号・運用番号を更新しました（${num} / ${duty || "未設定"}）。`, "ok");
     });
 
     el.querySelector("#chk-cascade-time")?.addEventListener("change", (e) => {
@@ -1516,7 +1596,14 @@ class SujimiaApp {
       const trainsetId = (el.querySelector("#ct-set") as HTMLInputElement).value.trim() || undefined;
       const originDepotNodeId = (el.querySelector("#ct-odepot") as HTMLSelectElement).value || undefined;
       const returnDepotNodeId = (el.querySelector("#ct-rdepot") as HTMLSelectElement).value || undefined;
-      const num = `${trainClass === "deadhead" ? "回" : trainClass === "express" ? "90" : trainClass === "rapid" ? "35" : "25"}${this.timetable.trains.length + 1}M`;
+      const sNode = this.trackGraph.nodes.find((n) => n.id === startNodeId);
+      const eNode = this.trackGraph.nodes.find((n) => n.id === endNodeId);
+      const dir: "outbound" | "inbound" = (sNode?.km ?? 0) <= (eNode?.km ?? 0) ? "outbound" : "inbound";
+      const num = suggestTrainNumber(
+        dir,
+        trainClass,
+        this.timetable.trains.map((t) => t.number),
+      );
 
       const sched = createCustomTrainSchedule(this.trackGraph, {
         number: num,
@@ -1529,6 +1616,8 @@ class SujimiaApp {
         returnDepotNodeId,
         trainsetId,
         isDeadhead: trainClass === "deadhead",
+        dutyNumber: trainsetId ? `${trainsetId.replace(/^F/i, "")}運用` : undefined,
+        dutyOrder: 1,
       });
       if (!sched) {
         this.setBanner("指定した始発・終着駅間が接続されていないか、信号方向により到達不能です（環状線は経由地指定が必要）。", "danger");
@@ -1574,6 +1663,219 @@ class SujimiaApp {
         });
       });
     }
+  }
+
+  private renderDutiesSubPane(el: Element, subtabHtml: string) {
+    const duties = getTrainsetDuties(this.trackGraph, this.timetable);
+    const groups = getStationDisplayGroups(this.trackGraph);
+    const selectedDuty =
+      duties.find((d) => d.trainsetId === this.selectedTrainsetId) ?? duties[0] ?? null;
+    if (selectedDuty && this.selectedTrainsetId !== selectedDuty.trainsetId) {
+      this.selectedTrainsetId = selectedDuty.trainsetId;
+    }
+
+    const nodeName = (id: string) =>
+      this.trackGraph.nodes.find((n) => n.id === id)?.name ?? id;
+
+    const dutyListRows = duties
+      .map((d) => {
+        const badge = d.hasWarp
+          ? `<span class="status-tag danger">不整合</span>`
+          : d.isBalanced
+            ? `<span class="status-tag ok">一致</span>`
+            : `<span class="status-tag warn">片道</span>`;
+        return `<tr class="${d.trainsetId === selectedDuty?.trainsetId ? "row-selected" : ""}" data-pick-duty="${escapeHtml(d.trainsetId)}" style="cursor:pointer">
+          <td><strong>${escapeHtml(d.dutyNumber)}</strong> <span style="color:var(--ink-muted)">(${escapeHtml(d.trainsetId)})</span></td>
+          <td class="num">${d.cars}両・${d.trains.length}本</td>
+          <td>${badge}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const legRows = selectedDuty
+      ? selectedDuty.trains
+          .map((tr, idx) => {
+            const first = tr.stops[0];
+            const last = tr.stops[tr.stops.length - 1];
+            const dirTxt = tr.direction === "outbound" ? "下り(奇)" : "上り(偶)";
+            return `<tr>
+              <td class="num">${idx + 1}</td>
+              <td class="num"><strong>${escapeHtml(tr.number)}</strong></td>
+              <td>${trainClassLabel(tr.trainClass)}</td>
+              <td>${dirTxt}</td>
+              <td>${escapeHtml(nodeName(first.nodeId))}→${escapeHtml(nodeName(last.nodeId))}</td>
+              <td class="num">${formatHm(first.departureSec)}→${formatHm(last.arrivalSec)}</td>
+              <td class="action-cell">
+                <button type="button" data-duty-move="-1" data-train-id="${escapeHtml(tr.id)}" ${idx === 0 ? "disabled" : ""} aria-label="上へ">↑</button>
+                <button type="button" data-duty-move="1" data-train-id="${escapeHtml(tr.id)}" ${idx === selectedDuty.trains.length - 1 ? "disabled" : ""} aria-label="下へ">↓</button>
+                <button type="button" data-duty-edit="${escapeHtml(tr.id)}">時刻編集</button>
+                <button type="button" class="danger" data-duty-del="${escapeHtml(tr.id)}">削除</button>
+              </td>
+            </tr>`;
+          })
+          .join("")
+      : "";
+
+    const destOptions = groups
+      .map(
+        (g) =>
+          `<option value="${escapeHtml(g.representativeNodeId)}">${escapeHtml(g.name)}${g.kind === "depot" ? " [車庫]" : ` (${g.trackCount}線)`}</option>`,
+      )
+      .join("");
+
+    el.innerHTML = `
+      ${subtabHtml}
+      <div class="split-grid">
+        <div class="panel-section">
+          <h3>編成・運用一覧（${duties.length}編成）</h3>
+          <div style="max-height:220px;overflow:auto">
+            <table class="ledger-table">
+              <thead><tr><th>運用番号（編成）</th><th>組成・本数</th><th>始終</th></tr></thead>
+              <tbody>${dutyListRows || `<tr><td colspan="3">運用データなし</td></tr>`}</tbody>
+            </table>
+          </div>
+          <div class="info-box" style="margin-top:6px">
+            折返し時は列車番号が <strong>下り奇数 ↔ 上り偶数</strong>、回送は <strong>回</strong> 接頭辞に自動切替されます（運用番号は終日共通）。
+          </div>
+        </div>
+
+        <div class="panel-section">
+          ${
+            selectedDuty
+              ? `<div class="btn-row" style="justify-content:space-between;margin-bottom:6px">
+                   <h3 style="border:none;margin:0;padding:0">
+                     運用順序: ${escapeHtml(selectedDuty.dutyNumber)}（${escapeHtml(selectedDuty.trainsetId)} / ${selectedDuty.cars}両）
+                   </h3>
+                   <div class="btn-row">
+                     <label class="tool-label">運用番号 <input type="text" id="inp-duty-code" value="${escapeHtml(selectedDuty.dutyNumber)}" style="width:76px;min-height:24px;padding:1px 4px"/></label>
+                     <button type="button" id="btn-save-duty-code" style="min-height:24px;padding:1px 8px">変更</button>
+                     <span class="status-tag ${selectedDuty.hasWarp ? "danger" : selectedDuty.isBalanced ? "ok" : "warn"}">${selectedDuty.hasWarp ? "ワープ/時刻逆転あり" : selectedDuty.isBalanced ? "始終配置一致" : "始終不一致"}</span>
+                   </div>
+                 </div>
+                 <div style="font-size:0.72rem;color:var(--ink-muted);margin-bottom:4px">
+                   開始: <strong>${escapeHtml(nodeName(selectedDuty.startNodeId))}</strong> → 終了: <strong>${escapeHtml(nodeName(selectedDuty.endNodeId))}</strong>
+                 </div>
+                 <div style="max-height:140px;overflow:auto;margin-bottom:6px">
+                   <table class="ledger-table">
+                     <thead><tr><th>順</th><th>列車番号</th><th>種別</th><th>方向</th><th>区間</th><th>発→着</th><th>操作</th></tr></thead>
+                     <tbody>${legRows}</tbody>
+                   </table>
+                 </div>
+                 <div style="border-top:1px solid var(--border);padding-top:6px">
+                   <div class="btn-row" style="gap:6px">
+                     <strong style="font-size:0.74rem">次運用を追加:</strong>
+                     <select id="sel-duty-next-dest" aria-label="次運用の終着駅・車庫">${destOptions}</select>
+                     <select id="sel-duty-next-class" aria-label="次運用の種別">
+                       <option value="local">普通</option>
+                       <option value="rapid">快速</option>
+                       <option value="express">特急</option>
+                       <option value="deadhead">回送</option>
+                     </select>
+                     <label class="tool-label">折返し <input type="number" id="inp-duty-dwell" min="1" max="60" value="4" style="width:46px;min-height:24px;padding:1px 4px"/>分</label>
+                     <button type="button" id="btn-append-duty-trip" class="primary">折返し・次運用を追加</button>
+                     <button type="button" id="btn-return-home-depot">始発車庫へ入庫回送</button>
+                   </div>
+                 </div>`
+              : `<div class="info-box">左の一覧から編成を選択してください。</div>`
+          }
+        </div>
+      </div>
+    `;
+
+    el.querySelector("#btn-subtab-trains")?.addEventListener("click", () => {
+      this.timetableSubTab = "trains";
+      this.renderTimetablePane();
+    });
+    el.querySelector("#btn-subtab-duties")?.addEventListener("click", () => {
+      this.timetableSubTab = "duties";
+      this.renderTimetablePane();
+    });
+
+    el.querySelectorAll<HTMLElement>("[data-pick-duty]").forEach((row) => {
+      row.addEventListener("click", () => {
+        this.selectedTrainsetId = row.dataset.pickDuty ?? null;
+        this.renderTimetablePane();
+      });
+    });
+
+    if (!selectedDuty) return;
+
+    el.querySelector("#btn-save-duty-code")?.addEventListener("click", () => {
+      const code = (el.querySelector("#inp-duty-code") as HTMLInputElement).value.trim();
+      if (!code || !selectedDuty.trains[0]) return;
+      this.timetable = updateTrainIdentity(this.timetable, selectedDuty.trains[0].id, { dutyNumber: code });
+      this.resetSimulation();
+      this.setBanner(`編成 ${selectedDuty.trainsetId} の運用番号を「${code}」に更新しました。`, "ok");
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-duty-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const delta = Number(btn.dataset.dutyMove) as -1 | 1;
+        const trainId = btn.dataset.trainId!;
+        this.timetable = reorderTrainInDuty(this.timetable, selectedDuty.trainsetId, trainId, delta);
+        this.resetSimulation();
+        this.setBanner(`運用 ${selectedDuty.dutyNumber} の列車順序を入れ替えました。`, "ok");
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-duty-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.selectedTrainId = btn.dataset.dutyEdit ?? null;
+        this.timetableSubTab = "trains";
+        this.invalidateAnalysisCache();
+        this.renderTimetablePane();
+        this.renderCanvas();
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-duty-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tid = btn.dataset.dutyDel!;
+        this.timetable = {
+          ...this.timetable,
+          trains: this.timetable.trains.filter((t) => t.id !== tid),
+        };
+        this.resetSimulation();
+      });
+    });
+
+    el.querySelector("#btn-append-duty-trip")?.addEventListener("click", () => {
+      const destId = (el.querySelector("#sel-duty-next-dest") as HTMLSelectElement).value;
+      const tc = (el.querySelector("#sel-duty-next-class") as HTMLSelectElement).value as TrainClass;
+      const dwellMin = Math.max(1, Number((el.querySelector("#inp-duty-dwell") as HTMLInputElement).value) || 4);
+      const res = appendDutyTrip(this.trackGraph, this.timetable, selectedDuty.trainsetId, {
+        endNodeId: destId,
+        trainClass: tc,
+        turnbackDwellSec: dwellMin * 60,
+      });
+      if (!res) {
+        this.setBanner("終着位置から選択先へ到達できません（渡り線・信号方向をご確認ください）。", "danger");
+        return;
+      }
+      this.timetable = res.timetable;
+      this.selectedTrainId = res.created.id;
+      this.resetSimulation();
+      this.setBanner(
+        `運用 ${selectedDuty.dutyNumber} に次列車 ${res.created.number}（${trainClassLabel(res.created.trainClass)}・${res.created.direction === "outbound" ? "下り奇数" : "上り偶数"}）を追加しました。`,
+        "ok",
+      );
+    });
+
+    el.querySelector("#btn-return-home-depot")?.addEventListener("click", () => {
+      const res = appendDutyTrip(this.trackGraph, this.timetable, selectedDuty.trainsetId, {
+        endNodeId: selectedDuty.startNodeId,
+        trainClass: "deadhead",
+        turnbackDwellSec: 180,
+      });
+      if (!res) {
+        this.setBanner("始発位置・車庫への入庫回送経路が見つかりませんでした。", "danger");
+        return;
+      }
+      this.timetable = res.timetable;
+      this.selectedTrainId = res.created.id;
+      this.resetSimulation();
+      this.setBanner(`入庫回送 ${res.created.number} を運用 ${selectedDuty.dutyNumber} の末尾に追加しました。`, "ok");
+    });
   }
 
   private renderDispatchPane() {
@@ -1622,7 +1924,7 @@ class SujimiaApp {
         const midTurn = turnbackGroups.find((g) => g.representativeNodeId !== tr.effectiveStops[0]?.nodeId);
         const passTarget = passingGroups[0];
         return `<tr class="${rowCls}">
-          <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
+          <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${tr.dutyNumber ? `<span style="color:var(--ink-muted)">[${escapeHtml(tr.dutyNumber)}]</span> ` : ""}${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
           <td>${statusLabel(tr.status)} / ${escapeHtml(tr.limitReason)}</td>
           <td class="num">${Math.round(tr.speedKmh)} km/h</td>
           <td class="num">${delayMin >= 1 ? `+${delayMin}分` : "定時"}</td>

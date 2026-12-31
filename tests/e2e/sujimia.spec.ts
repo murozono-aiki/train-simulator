@@ -68,6 +68,21 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-add-wp").click();
     await expect(page.getByTestId("status-banner")).toContainText("経由地");
 
+    // 編成運用表（運用順・折返し・列車番号自動切替）サブタブ確認
+    await page.locator("#btn-subtab-duties").click();
+    await expect(page.getByText("運用順序:")).toBeVisible();
+    await expect(page.getByText("01運用").first()).toBeVisible();
+    await page.locator("#btn-subtab-trains").click();
+
+    // スジ図の支線対応切替（全線 / 本線 / 支線）確認
+    await page.getByRole("tab", { name: "スジ図" }).click();
+    await expect(page.locator("#diagram-svg")).toHaveAttribute("data-line-mode", "all");
+    await page.locator('button[data-diagram-line="mainline"]').click();
+    await expect(page.locator("#diagram-svg")).toHaveAttribute("data-line-mode", "mainline");
+    await page.locator('button[data-diagram-line^="branch-"]').first().click();
+    await expect(page.locator("#diagram-svg")).toHaveAttribute("data-line-mode", /^branch-/);
+    await page.locator('button[data-diagram-line="all"]').click();
+
     // 運行再生で時計が進むこと
     const initialClock = await page.locator("#kpi-clock").textContent();
     await page.locator("#btn-play").click();

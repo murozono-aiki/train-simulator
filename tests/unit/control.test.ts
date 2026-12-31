@@ -110,4 +110,80 @@ describe("列車制御・速度制限モデル", () => {
     expect(emgMap.s1.aspect).toBe("R");
     expect(emgMap.s1.speedLimitKmh).toBe(0);
   });
+
+  it("下流信号からの逆向き現示連鎖（R→YY/Y→YG→G）と自己赤化防止が正しく機能する", () => {
+    const chainGraph: TrackGraph = {
+      nodes: [
+        { id: "n0", name: "甲", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "n1", name: "乙", kind: "station", position: { x: 4000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 4 },
+      ],
+      edges: [
+        {
+          id: "e-chain",
+          fromNodeId: "n0",
+          toNodeId: "n1",
+          p0: { x: 0, y: 0 },
+          p1: { x: 1300, y: 0 },
+          p2: { x: 2700, y: 0 },
+          p3: { x: 4000, y: 0 },
+          tracks: 1,
+          gradePermille: 0,
+          controlSystem: "ATS",
+          maxSpeedKmh: 120,
+          minCurveRadiusM: 999999,
+          lengthM: 4000,
+          blockCount: 4,
+        },
+      ],
+      crossovers: [],
+      signals: [
+        // S1 (400m) -> S2 (1400m) -> S3 (2400m, 第1場内) -> S4 (2900m, 第2場内, 間隔500m<620m -> YY!)
+        { id: "s1", name: "S1", edgeId: "e-chain", t: 0.1, direction: "forward", kind: "starter", aspectConfig: createSignalAspectConfig("5-aspect") },
+        { id: "s2", name: "S2", edgeId: "e-chain", t: 0.35, direction: "forward", kind: "block", aspectConfig: createSignalAspectConfig("5-aspect") },
+        { id: "s3", name: "1場", edgeId: "e-chain", t: 0.6, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("5-aspect") },
+        { id: "s4", name: "2場", edgeId: "e-chain", t: 0.725, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("4-aspect") },
+      ],
+    };
+
+    const dummyTrain = (id: string, distM: number) => ({
+      trainId: id,
+      number: id,
+      trainClass: "local" as const,
+      direction: "outbound" as const,
+      cars: 2,
+      status: "running" as const,
+      edgeId: "e-chain",
+      edgeReversed: false,
+      edgeT: distM / 4000,
+      distanceOnEdgeM: distM,
+      km: distM / 1000,
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      delaySec: 0,
+      currentStopIndex: 0,
+      dwellRemainingSec: 0,
+      pacingActive: false,
+      heldByUser: false,
+      faulted: false,
+      cancelled: false,
+      effectiveStops: [],
+      actualTrail: [],
+      signalLimitKmh: 0,
+      limitReason: "",
+      position: { x: distM, y: 0 },
+      headingRad: 0,
+      passengers: 0,
+    });
+
+    // 先行列車が 2場(2900m) の前方 3300m に在線、後続列車が S1(400m) の手前 380m に接近中
+    const aspects = computeSignalAspects(
+      chainGraph,
+      [dummyTrain("ahead", 3300), dummyTrain("follower", 380)],
+      [],
+    );
+    expect(aspects.s4.aspect).toBe("R"); // 直下閉塞占有
+    expect(aspects.s3.aspect).toBe("YY"); // 第1場内→第2場内(500m短閉塞)は警戒(YY)
+    expect(aspects.s2.aspect).toBe("Y"); // YY の手前は注意(Y)
+    expect(aspects.s1.aspect).toBe("YG"); // Y の手前は減速(YG)、しかも手前 380m の自列車で自己赤化しない！
+  });
 });

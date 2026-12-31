@@ -219,6 +219,10 @@ export interface TrainSchedule {
   waypoints?: RouteWaypoint[];
   /** ダイヤ作成時に明示する予備編成 */
   isSpare?: boolean;
+  /** 編成の終日運用番号（例: "01運用", "11運用", "21運用"） */
+  dutyNumber?: string;
+  /** 同一編成内での運用順序（1始まり） */
+  dutyOrder?: number;
 }
 
 export interface Timetable {
@@ -315,13 +319,18 @@ export interface TrainRuntimeState {
   headingRad: number;
   passengers: number;
   /** 複数エッジにまたがる区間ごとの解決済み経路 */
-  legPaths?: Array<Array<{ edgeId: string; reversed: boolean; fromNodeId: string; toNodeId: string }>>;
+  legPaths?: Array<Array<{ edgeId: string; reversed: boolean; fromNodeId: string; toNodeId: string; stopAtProgressM?: number }>>;
   /** 現在区間経路内のエッジインデックス */
   currentLegStepIndex?: number;
   /** 後続車両の跨ぎ描画用に直近通過エッジ履歴を保持（先頭が直前） */
   traveledEdges?: Array<{ edgeId: string; reversed: boolean; lengthM: number }>;
   /** 現在の制御対象信号現示 */
   activeSignalAspect?: SignalAspectCode;
+  /** 通過時にラッチした直近信号の制限速度 [km/h] と現示（次信号通過・停車まで保持） */
+  lastPassedSignalSpeedKmh?: number;
+  lastPassedSignalAspect?: SignalAspectCode;
+  /** 編成の終日運用番号 */
+  dutyNumber?: string;
   /** 同一編成チェーンの前列車・次列車ID（ワープ防止・折返し連続性管理） */
   previousTrainId?: string;
   nextTrainId?: string;
@@ -341,6 +350,8 @@ export interface ParkedTrainset {
   trainClass: TrainClass;
   depotGroupId?: string;
   stablingSlot?: number;
+  /** 駅待機・滞泊時の先頭向き（+1: 東向き/順方向, -1: 西向き/逆方向） */
+  facingSign?: 1 | -1;
 }
 
 export interface BlockOccupancy {

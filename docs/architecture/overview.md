@@ -55,8 +55,8 @@ graph TD
       Bezier["bezier.ts (3次ベジェ・平行オフセット・接線自動反転・LUTキャッシュ)"]
       Topology["topology.ts (物理1線駅/車庫/並設・自動渡り線・経由地探索・運用整合検出)"]
       Demand["demand.ts / autogen.ts (25.2×15.75km広域需要・支線付自動生成)"]
-      Control["control.ts (3/4/5/カスタム現示信号・進行方向・ATS/ATC/CBTC)"]
-      Sim["timetable.ts / simulation.ts (複数エッジ連続走行・定時調整・整理)"]
+      Control["control.ts (逆向き現示連鎖R/YY/Y/YG/G・SPAD防止・ATS/ATC/CBTC)"]
+      Sim["timetable.ts / simulation.ts (編成運用表・ホーム先端停車・毎秒信号・整理)"]
       Tnet["tnet.ts (.tnet gzip/JSON 入出力・旧互換)"]
       Lifecycle["lifecycle.ts (10件・1年・90日判定)"]
     end

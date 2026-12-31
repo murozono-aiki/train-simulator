@@ -13,7 +13,11 @@ import {
   solveCubicConnection,
   type SnapTarget,
 } from "../../core/bezier";
-import { getEdgeAllowedDirections } from "../../core/control";
+import {
+  getEdgeAllowedDirections,
+  TRAIN_CAR_GAP_M,
+  TRAIN_CAR_LEN_M,
+} from "../../core/control";
 import {
   computeStationTrackOffsets,
   DEPOT_STABLING_LEN_M,
@@ -87,9 +91,9 @@ export interface MapCanvasOptions {
   onDeleteTarget: (kind: "edge" | "node" | "signal", id: string) => void;
 }
 
-const CAR_LEN_M = 58;
-const CAR_GAP_M = 8;
-const CAR_WIDTH_M = 24;
+const CAR_LEN_M = TRAIN_CAR_LEN_M;
+const CAR_GAP_M = TRAIN_CAR_GAP_M;
+const CAR_WIDTH_M = 22;
 
 export class MapCanvasRenderer {
   private canvas: HTMLCanvasElement;
@@ -1219,12 +1223,13 @@ export class MapCanvasRenderer {
 
     for (const p of parked) {
       const carCount = Math.max(1, p.cars);
-      const carLen = Math.max(CAR_LEN_M, 5.5 / this.zoom);
-      const gap = Math.max(CAR_GAP_M, 1.0 / this.zoom);
-      const carW = Math.max(CAR_WIDTH_M, 3.4 / this.zoom);
+      // 車両長は実寸固定（ズームアウト時にホームからはみ出すのを防止）
+      const carLen = CAR_LEN_M;
+      const gap = CAR_GAP_M;
+      const carW = Math.max(CAR_WIDTH_M, Math.min(44, 3.2 / this.zoom));
       const color = p.trainClass === "deadhead" ? "#52606d" : trainClassColor(p.trainClass);
 
-      // 1) 車庫留置スロットなら該当実留置エッジ上に描画
+      // 1) 車庫留置スロットなら該当実留置エッジ上に車止め手前 30m 基準で配置
       if (p.depotGroupId && p.stablingSlot !== undefined) {
         const edge = graph.edges.find(
           (e) =>
@@ -1235,7 +1240,7 @@ export class MapCanvasRenderer {
         if (edge) {
           const lut = getCachedArcLengthTable(edge);
           for (let c = 0; c < carCount; c++) {
-            const dist = Math.max(36, edge.lengthM - 52 - c * (carLen + gap));
+            const dist = Math.max(carLen / 2 + 6, edge.lengthM - 30 - carLen / 2 - c * (carLen + gap));
             const s = sampleByDistance(lut, dist);
             ctx.save();
             ctx.translate(s.point.x, s.point.y);
@@ -1251,20 +1256,30 @@ export class MapCanvasRenderer {
         }
       }
 
-      // 2) 駅待機・夜間滞泊なら該当ノード座標に描画
+      // 2) 駅待機・夜間滞泊なら先頭を進行方向側のホーム端（28m手前）に合わせて収める
       const node = graph.nodes.find((n) => n.id === p.nodeId);
       if (!node) continue;
+      const facing: 1 | -1 = p.facingSign ?? 1;
+      const noseX = facing * (STATION_PLATFORM_LEN_M / 2 - 28);
       ctx.save();
       ctx.translate(node.position.x, node.position.y);
       ctx.rotate(node.orientationRad ?? 0);
-      const total = carCount * (carLen + gap);
       for (let c = 0; c < carCount; c++) {
-        const ox = total / 2 - carLen / 2 - c * (carLen + gap);
+        const ox = noseX - facing * (carLen / 2 + c * (carLen + gap));
         ctx.fillStyle = color;
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 0.8 / this.zoom;
         ctx.fillRect(ox - carLen / 2, -carW / 2, carLen, carW);
         ctx.strokeRect(ox - carLen / 2, -carW / 2, carLen, carW);
+        if (c === 0) {
+          ctx.fillStyle = "#fef08a";
+          ctx.fillRect(
+            facing > 0 ? ox + carLen / 2 - carLen * 0.16 : ox - carLen / 2 + carLen * 0.02,
+            -carW * 0.35,
+            carLen * 0.14,
+            carW * 0.7,
+          );
+        }
       }
       ctx.restore();
     }
@@ -1272,6 +1287,7 @@ export class MapCanvasRenderer {
 
   /**
    * 列車を1両ずつ分割し、複数エッジ（traveledEdges）を跨いで3次ベジェ弧長に沿って連接描画する。
+   * 1両目の前端が正確に headProg（先頭位置）に一致するよう実寸配置する。
    */
   private drawTrainsDetailed(
     ctx: CanvasRenderingContext2D,
@@ -1289,9 +1305,10 @@ export class MapCanvasRenderer {
             ? "#b45309"
             : trainClassColor(tr.trainClass);
       const carCount = Math.max(1, tr.cars);
-      const carLen = Math.max(CAR_LEN_M, 6.5 / this.zoom);
-      const gap = Math.max(CAR_GAP_M, 1.2 / this.zoom);
-      const carW = Math.max(CAR_WIDTH_M, 3.8 / this.zoom);
+      // 車両長は実寸固定（ズームアウト時のホームはみ出しを解消）
+      const carLen = CAR_LEN_M;
+      const gap = CAR_GAP_M;
+      const carW = Math.max(CAR_WIDTH_M, Math.min(44, 3.2 / this.zoom));
 
       const curEdge = tr.edgeId ? this.cachedEdgeById.get(tr.edgeId) ?? null : null;
 
@@ -1317,13 +1334,13 @@ export class MapCanvasRenderer {
                 : offsets[2]
               : 0;
 
-        // 現在エッジ始端からの進行済み距離
+        // 現在エッジ始端からの進行済み距離（最前端ノーズ位置）
         const headProg = tr.edgeReversed
           ? curEdge.lengthM - tr.distanceOnEdgeM
           : tr.distanceOnEdgeM;
 
         for (let c = 0; c < carCount; c++) {
-          let remBack = c * (carLen + gap);
+          const remBack = carLen / 2 + c * (carLen + gap);
           let targetIdx = 0;
           let progOnTarget = headProg - remBack;
 
@@ -1442,38 +1459,57 @@ export class MapCanvasRenderer {
       const code = aspectInfo?.aspect ?? "G";
       const isSelected = this.opts.selectedSignalId === sig.id;
       const dotColor = signalAspectColor(code);
+      const r = isSelected ? 8.5 : 6.8;
 
       ctx.save();
       ctx.translate(pos.x, pos.y);
 
-      // 信号灯箱（コンパクト・高視認）
-      ctx.fillStyle = "#1f2937";
-      ctx.strokeStyle = isSelected ? "#f59e0b" : "#ffffff";
-      ctx.lineWidth = isSelected ? 2 : 1;
-      ctx.beginPath();
-      ctx.arc(0, 0, isSelected ? 7.5 : 5.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // 現示色
-      ctx.fillStyle = dotColor;
-      ctx.beginPath();
-      ctx.arc(0, 0, isSelected ? 4.8 : 3.4, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 進行方向ミニ三角
+      // 進行方向へ回転（+x: 進行・矢印側、-x: 接近列車・現示側）
       ctx.save();
       ctx.rotate(pos.angle);
-      ctx.fillStyle = "#1f2937";
+
+      // 1) 矢印側半円（-π/2 .. +π/2）: 黒塗りで背面・進行先を明示
+      ctx.fillStyle = "#111827";
       ctx.beginPath();
-      ctx.moveTo(11, 0);
-      ctx.lineTo(6, -3);
-      ctx.lineTo(6, 3);
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2, false);
       ctx.closePath();
       ctx.fill();
+
+      // 2) 対向列車側半円（+π/2 .. 3π/2）: 現在の信号現示色
+      ctx.fillStyle = dotColor;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, r, Math.PI / 2, Math.PI * 1.5, false);
+      ctx.closePath();
+      ctx.fill();
+
+      // 中央仕切り線と外周枠
+      ctx.strokeStyle = "#111827";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.lineTo(0, r);
+      ctx.stroke();
+
+      ctx.strokeStyle = isSelected ? "#f59e0b" : "#111827";
+      ctx.lineWidth = isSelected ? 2 : 1.1;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 3) 進行方向矢印（+x 側）
+      ctx.fillStyle = "#111827";
+      ctx.beginPath();
+      ctx.moveTo(r + 6.5, 0);
+      ctx.lineTo(r + 0.5, -3.5);
+      ctx.lineTo(r + 0.5, 3.5);
+      ctx.closePath();
+      ctx.fill();
+
       ctx.restore();
 
-      // 選択時または十分拡大時は信号名・現示速度を表示
+      // 選択時または十分拡大時は信号名・現示速度を表示（非回転）
       if (isSelected || this.zoom >= 0.14) {
         const speedTxt = code === "R" ? "0" : String(aspectInfo?.speedLimitKmh ?? "");
         const txt = `${sig.name} ${signalAspectShortLabel(code)}${speedTxt}`;
@@ -1482,10 +1518,10 @@ export class MapCanvasRenderer {
         ctx.fillStyle = "rgba(255,255,255,0.92)";
         ctx.strokeStyle = isSelected ? "#26466d" : "#9ca3af";
         ctx.lineWidth = 0.8;
-        ctx.fillRect(-tw / 2 - 3, -22, tw + 6, 13);
-        ctx.strokeRect(-tw / 2 - 3, -22, tw + 6, 13);
+        ctx.fillRect(-tw / 2 - 3, -24, tw + 6, 13);
+        ctx.strokeRect(-tw / 2 - 3, -24, tw + 6, 13);
         ctx.fillStyle = "#111827";
-        ctx.fillText(txt, -tw / 2, -12);
+        ctx.fillText(txt, -tw / 2, -14);
       }
 
       ctx.restore();

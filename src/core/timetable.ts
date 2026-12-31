@@ -365,6 +365,265 @@ function resolveStationEndpoint(graph: TrackGraph, refId: string): TrackNode | n
   return byDepot ?? null;
 }
 
+export interface TrainsetDutySummary {
+  trainsetId: string;
+  dutyNumber: string;
+  cars: number;
+  trains: TrainSchedule[];
+  startNodeId: string;
+  endNodeId: string;
+  isBalanced: boolean;
+  hasWarp: boolean;
+}
+
+/**
+ * 日本の鉄道方式に基づき、方向と種別から重複しない列車番号を提案する。
+ * - 下り（outbound）= 奇数
+ * - 上り（inbound）= 偶数
+ * - 回送（deadhead）= 先頭「回」付与
+ */
+export function suggestTrainNumber(
+  direction: "outbound" | "inbound",
+  trainClass: TrainClass,
+  existingNumbers: Iterable<string> = [],
+): string {
+  const used = new Set<string>(existingNumbers);
+  const isDeadhead = trainClass === "deadhead";
+  const prefix = isDeadhead ? "回" : "";
+  const base =
+    trainClass === "deadhead"
+      ? 800
+      : trainClass === "express"
+        ? 900
+        : trainClass === "rapid"
+          ? 300
+          : 100;
+  const startNum = direction === "outbound" ? base + 1 : base + 2;
+  for (let n = startNum; n < base + 200; n += 2) {
+    const candidate = `${prefix}${n}M`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `${prefix}${startNum}M`;
+}
+
+/**
+ * 編成（trainsetId）ごとの終日運用シーケンス・始終一致・ワープ有無を集計する。
+ */
+export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): TrainsetDutySummary[] {
+  const bySet = new Map<string, TrainSchedule[]>();
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    const key = tr.trainsetId?.trim() || tr.id;
+    const list = bySet.get(key) ?? [];
+    list.push(tr);
+    bySet.set(key, list);
+  }
+
+  const summaries: TrainsetDutySummary[] = [];
+  for (const [trainsetId, list] of bySet.entries()) {
+    const ordered = [...list].sort((a, b) => {
+      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
+      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
+    });
+    const first = ordered[0];
+    const last = ordered[ordered.length - 1];
+    const startNodeId = first.stops[0].nodeId;
+    const endNodeId = last.stops[last.stops.length - 1].nodeId;
+    const isBalanced = getNodeGroupId(graph, startNodeId) === getNodeGroupId(graph, endNodeId);
+
+    let hasWarp = false;
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const cur = ordered[i];
+      const next = ordered[i + 1];
+      const curEnd = cur.stops[cur.stops.length - 1];
+      const nextStart = next.stops[0];
+      if (
+        getNodeGroupId(graph, curEnd.nodeId) !== getNodeGroupId(graph, nextStart.nodeId) ||
+        nextStart.departureSec < curEnd.arrivalSec
+      ) {
+        hasWarp = true;
+        break;
+      }
+    }
+
+    const dutyNumber =
+      ordered.find((t) => t.dutyNumber)?.dutyNumber ?? `${trainsetId.replace(/^F/i, "") || trainsetId}運用`;
+    summaries.push({
+      trainsetId,
+      dutyNumber,
+      cars: first.cars,
+      trains: ordered,
+      startNodeId,
+      endNodeId,
+      isBalanced,
+      hasWarp,
+    });
+  }
+
+  return summaries.sort((a, b) => a.dutyNumber.localeCompare(b.dutyNumber, "ja"));
+}
+
+/**
+ * 同一編成の運用順序を入れ替え、dutyOrder を 1..N で振り直し始発時刻を相互スワップする。
+ */
+export function reorderTrainInDuty(
+  timetable: Timetable,
+  trainsetId: string,
+  trainId: string,
+  delta: -1 | 1,
+): Timetable {
+  const dutyTrains = timetable.trains
+    .filter((t) => !t.isSpare && (t.trainsetId?.trim() || t.id) === trainsetId)
+    .sort((a, b) => {
+      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
+      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
+    });
+
+  const idx = dutyTrains.findIndex((t) => t.id === trainId);
+  const swapIdx = idx + delta;
+  if (idx < 0 || swapIdx < 0 || swapIdx >= dutyTrains.length) return timetable;
+
+  const a = dutyTrains[idx];
+  const b = dutyTrains[swapIdx];
+  const aDep0 = a.stops[0]?.departureSec ?? 0;
+  const bDep0 = b.stops[0]?.departureSec ?? 0;
+  const shiftA = bDep0 - aDep0;
+  const shiftB = aDep0 - bDep0;
+
+  const reordered = [...dutyTrains];
+  reordered[idx] = b;
+  reordered[swapIdx] = a;
+  const newOrderById = new Map<string, number>();
+  reordered.forEach((t, i) => newOrderById.set(t.id, i + 1));
+
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) => {
+      const newOrder = newOrderById.get(tr.id);
+      if (newOrder === undefined) return tr;
+      const shift = tr.id === a.id ? shiftA : tr.id === b.id ? shiftB : 0;
+      return {
+        ...tr,
+        dutyOrder: newOrder,
+        stops:
+          shift === 0
+            ? tr.stops
+            : tr.stops.map((s) => ({
+                ...s,
+                arrivalSec: Math.max(0, s.arrivalSec + shift),
+                departureSec: Math.max(0, s.departureSec + shift),
+              })),
+      };
+    }),
+  };
+}
+
+/**
+ * 編成の末尾列車から連続する折返し・回送の次運用を追加し、列車番号を自動切替する。
+ */
+export function appendDutyTrip(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+  opts: {
+    endNodeId: string;
+    trainClass: TrainClass;
+    turnbackDwellSec?: number;
+    number?: string;
+    waypoints?: RouteWaypoint[];
+  },
+): { timetable: Timetable; created: TrainSchedule } | null {
+  const duty = getTrainsetDuties(graph, timetable).find((d) => d.trainsetId === trainsetId);
+  if (!duty || duty.trains.length === 0) return null;
+
+  const last = duty.trains[duty.trains.length - 1];
+  const lastEndStop = last.stops[last.stops.length - 1];
+  const startNode = resolveStationEndpoint(graph, lastEndStop.nodeId);
+  const endNode = resolveStationEndpoint(graph, opts.endNodeId);
+  if (!startNode || !endNode) return null;
+
+  const direction: "outbound" | "inbound" = startNode.km <= endNode.km ? "outbound" : "inbound";
+  const number =
+    opts.number?.trim() ||
+    suggestTrainNumber(
+      direction,
+      opts.trainClass,
+      timetable.trains.map((t) => t.number),
+    );
+  const departSec = lastEndStop.arrivalSec + Math.max(60, opts.turnbackDwellSec ?? 240);
+  const nextOrder = duty.trains.length + 1;
+  const isDeadhead = opts.trainClass === "deadhead";
+  const dirLabel = direction === "outbound" ? "下り" : "上り";
+  const classLabel =
+    isDeadhead ? "回送" : opts.trainClass === "express" ? "特急" : opts.trainClass === "rapid" ? "快速" : "普通";
+
+  const created = createCustomTrainSchedule(graph, {
+    id: `tr-${trainsetId}-${nextOrder}-${Date.now().toString(36)}`,
+    number,
+    name: `${classLabel} ${dirLabel}（${trainsetId}）`,
+    trainClass: opts.trainClass,
+    cars: duty.cars,
+    startNodeId: startNode.id,
+    endNodeId: endNode.id,
+    departSec,
+    originDepotNodeId: last.originDepotNodeId,
+    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? endNode.id : last.returnDepotNodeId,
+    trainsetId,
+    isDeadhead,
+    waypoints: opts.waypoints,
+    dutyNumber: duty.dutyNumber,
+    dutyOrder: nextOrder,
+  });
+  if (!created) return null;
+
+  return {
+    timetable: {
+      ...timetable,
+      endSec: Math.max(timetable.endSec, created.stops[created.stops.length - 1].departureSec + 300),
+      trains: [...timetable.trains, created],
+    },
+    created,
+  };
+}
+
+/**
+ * 列車番号・運用番号・編成IDを更新する（dutyNumber 変更時は同一編成の全列車へ一括反映）。
+ */
+export function updateTrainIdentity(
+  timetable: Timetable,
+  trainId: string,
+  patch: { number?: string; dutyNumber?: string; trainsetId?: string },
+): Timetable {
+  const target = timetable.trains.find((t) => t.id === trainId);
+  if (!target) return timetable;
+  const oldSetId = target.trainsetId?.trim() || target.id;
+  const nextSetId = patch.trainsetId !== undefined ? patch.trainsetId.trim() || undefined : target.trainsetId;
+  const nextDuty = patch.dutyNumber !== undefined ? patch.dutyNumber.trim() || undefined : undefined;
+
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) => {
+      const sameSet = (tr.trainsetId?.trim() || tr.id) === oldSetId;
+      if (tr.id === trainId) {
+        return {
+          ...tr,
+          number: patch.number !== undefined ? patch.number.trim() || tr.number : tr.number,
+          trainsetId: nextSetId,
+          dutyNumber: nextDuty !== undefined ? nextDuty : tr.dutyNumber,
+        };
+      }
+      if (nextDuty !== undefined && sameSet) {
+        return { ...tr, dutyNumber: nextDuty };
+      }
+      return tr;
+    }),
+  };
+}
+
 /**
  * 任意の始発駅/車庫〜終着駅/車庫（および環状線・支線の経由地リスト）で列車スケジュールを生成する。
  */
@@ -384,6 +643,8 @@ export function createCustomTrainSchedule(
     trainsetId?: string;
     isDeadhead?: boolean;
     waypoints?: RouteWaypoint[];
+    dutyNumber?: string;
+    dutyOrder?: number;
   },
 ): TrainSchedule | null {
   const startNode = resolveStationEndpoint(graph, params.startNodeId);
@@ -461,5 +722,7 @@ export function createCustomTrainSchedule(
     isDeadhead,
     stops,
     waypoints: wps.length > 0 ? wps.map((w) => ({ ...w })) : undefined,
+    dutyNumber: params.dutyNumber,
+    dutyOrder: params.dutyOrder,
   };
 }

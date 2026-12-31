@@ -385,7 +385,35 @@ button.active {
   min-height: 0;
 }
 
-/* スジ図 */
+/* スジ図・系統切替・運用サブタブ */
+.diagram-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  margin-bottom: 4px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+}
+
+.diagram-toolbar button,
+.subtab-bar button {
+  min-height: 24px;
+  padding: 2px 9px;
+  font-size: 0.74rem;
+}
+
+.subtab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
 .diagram-wrap {
   width: 100%;
   overflow-x: auto;
