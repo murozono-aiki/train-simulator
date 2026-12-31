@@ -17,6 +17,7 @@
   - `src/client/main.ts` / `src/client/styles/main.css`: デスクトップ既定を**左右2分割**（`左右 / 上下 / 1画面` 切替可）へ刷新し、主ペイン（`#primary-slot`）・副ペイン（`#bottom-body`）へ 5 ビュー（路線マップ/スジ図/時刻表・運用/運行整理/配線・設備）を永続 DOM 移動で自由に割り当て可能化（`⇄ 入替`・重複時自動スワップ・`@container` 狭幅対応）。
   - トップバーにワークフロー切替（`配線` / `ダイヤ` / `指令`）およびショートカット一覧モーダル（`?` キー／ボタン・`Esc` 閉じ）を追加。
   - レイアウト・分割比率・表示トグル・ラベル設定・対象フィルタ・FPS モード・再生倍率を `localStorage`（`sujimia_ui_prefs_v1`）へ自動保存・復元。
+  - `時刻表・運用` の `列車ダイヤ（スジ）` および `車両編成・割当` を、**上段＝一覧＋追加フォームの左右 2 分割／下段＝発着時刻・運用順序の全幅表示**（`.stack-split`＋`.inner-split`）へ刷新し、テーブルと入力の視認性・空間効率を改善。
 - **Phase 2（コア・描画・スジ図軽量化＋自動適応 FPS）**:
   - `src/core/simulation.ts` / `src/core/control.ts`: `WeakMap` グラフ索引キャッシュ（`getSimGraphIndex`）、構造共有＋稼働中＆対象時間内・支障対象列車への絞り込み、`fleetTopologyChanged` ダーティ管理による留置編成・車庫状態再計算の削減、`preFilteredActiveTrains` 引数を導入。
   - `src/client/canvas/mapCanvas.ts`: 背景・グリッド・ホーム・静的軌道・渡り線ダイヤモンド・ノードをオフスクリーン `staticLayerCanvas` へキャッシュし、低ズーム（`< 0.025`）時の簡易列車カプセル LOD を追加。

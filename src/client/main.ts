@@ -2779,43 +2779,46 @@ class SujimiaApp {
                </div>`
             : ""
         }
-        <div class="split-grid">
-          <div class="panel-section">
+        <div class="stack-split">
+          <div id="section-train-list" class="panel-section">
             <h3>列車一覧（${this.timetable.trains.length}本）</h3>
-            <div data-scroll-key="train-list" class="panel-scroll-box">
-              <table class="ledger-table">
-                <thead><tr><th>列番</th><th>運用</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
-                <tbody>${trainListRows || `<tr><td colspan="5">列車なし</td></tr>`}</tbody>
-              </table>
+            <div class="inner-split">
+              <div data-scroll-key="train-list" class="panel-scroll-box">
+                <table class="ledger-table">
+                  <thead><tr><th>列番</th><th>運用</th><th>種別</th><th>区間</th><th>始発</th></tr></thead>
+                  <tbody>${trainListRows || `<tr><td colspan="5">列車なし</td></tr>`}</tbody>
+                </table>
+              </div>
+              <form id="form-add-custom-train" class="inner-add-box">
+                <h4>列車の追加</h4>
+                <div class="field-grid">
+                  <div class="field"><label for="ct-class">種別</label>
+                    <select id="ct-class">
+                      <option value="local" ${this.customTrainDraft.trainClass === "local" ? "selected" : ""}>普通</option>
+                      <option value="rapid" ${this.customTrainDraft.trainClass === "rapid" ? "selected" : ""}>快速</option>
+                      <option value="express" ${this.customTrainDraft.trainClass === "express" ? "selected" : ""}>特急</option>
+                      <option value="deadhead" ${this.customTrainDraft.trainClass === "deadhead" ? "selected" : ""}>回送</option>
+                    </select>
+                  </div>
+                  <div class="field"><label for="ct-dep">始発時刻</label><input id="ct-dep" type="text" value="${escapeHtml(this.customTrainDraft.depText)}"/></div>
+                  <div class="field"><label for="ct-start">始発駅・車庫</label><select id="ct-start">${groupOptions}</select></div>
+                  <div class="field"><label for="ct-end">終着駅・車庫</label><select id="ct-end">${groupOptions}</select></div>
+                  <div class="field"><label for="ct-set">割当編成（任意・両数連動）</label><select id="ct-set">${assignOptions}</select></div>
+                  <div class="field"><label for="ct-wp">経由地（任意・環状/支線用）</label>
+                    <select id="ct-wp"><option value="">指定なし</option>${wpOptionsHtml}</select>
+                  </div>
+                </div>
+                <div style="font-size:0.69rem;color:var(--ink-muted);margin-bottom:4px">※両数は割当編成で自動決定。出庫・入庫は車庫を選んで回送スジを追加してください。</div>
+                <div id="ct-reach-box" style="margin-bottom:5px"></div>
+                <div class="btn-row">
+                  <button type="submit" class="primary">列車を追加（種別停車自動適用）</button>
+                  <button type="button" id="btn-auto-tt-mini">ダイヤ自動生成</button>
+                </div>
+              </form>
             </div>
-            <form id="form-add-custom-train" class="panel-fixed-foot">
-              <div class="field-grid">
-                <div class="field"><label for="ct-class">種別</label>
-                  <select id="ct-class">
-                    <option value="local" ${this.customTrainDraft.trainClass === "local" ? "selected" : ""}>普通</option>
-                    <option value="rapid" ${this.customTrainDraft.trainClass === "rapid" ? "selected" : ""}>快速</option>
-                    <option value="express" ${this.customTrainDraft.trainClass === "express" ? "selected" : ""}>特急</option>
-                    <option value="deadhead" ${this.customTrainDraft.trainClass === "deadhead" ? "selected" : ""}>回送</option>
-                  </select>
-                </div>
-                <div class="field"><label for="ct-dep">始発時刻</label><input id="ct-dep" type="text" value="${escapeHtml(this.customTrainDraft.depText)}"/></div>
-                <div class="field"><label for="ct-start">始発駅・車庫</label><select id="ct-start">${groupOptions}</select></div>
-                <div class="field"><label for="ct-end">終着駅・車庫</label><select id="ct-end">${groupOptions}</select></div>
-                <div class="field"><label for="ct-set">割当編成（任意・両数連動）</label><select id="ct-set">${assignOptions}</select></div>
-                <div class="field"><label for="ct-wp">経由地（任意・環状/支線用）</label>
-                  <select id="ct-wp"><option value="">指定なし</option>${wpOptionsHtml}</select>
-                </div>
-              </div>
-              <div style="font-size:0.69rem;color:var(--ink-muted);margin-bottom:4px">※両数は割当編成で自動決定されます。出庫・入庫は始発/終着に車庫を選んで回送スジを追加してください。</div>
-              <div id="ct-reach-box" style="margin-bottom:5px"></div>
-              <div class="btn-row">
-                <button type="submit" class="primary">列車を追加（種別停車自動適用）</button>
-                <button type="button" id="btn-auto-tt-mini">ダイヤ自動生成</button>
-              </div>
-            </form>
           </div>
 
-          <div class="panel-section">
+          <div id="section-train-stops" class="panel-section">
             <div class="btn-row" style="justify-content:space-between;margin-bottom:6px">
               <h3 style="border:none;margin:0;padding:0">
                 ${selectedTrain ? `駅別発着時刻: ${escapeHtml(selectedTrain.number)}（${trainClassLabel(selectedTrain.trainClass)} ${headerCarsTxt} / ${selectedTrain.direction === "outbound" ? "下り奇数" : "上り偶数"}）` : "列車を選択してください"}
@@ -2871,7 +2874,7 @@ class SujimiaApp {
                        <button type="button" id="btn-pick-wp-map" class="${pickWpActive ? "active" : ""}">${pickWpActive ? "地図から選択中…（終了）" : "地図から選択"}</button>
                      </div>
                    </div>`
-                : `<div class="info-box">左の列車一覧から編集対象を選択してください。</div>`
+                : `<div class="info-box">上の列車一覧から編集対象を選択してください。</div>`
             }
           </div>
         </div>
@@ -3488,30 +3491,33 @@ class SujimiaApp {
              </div>`
           : ""
       }
-      <div class="split-grid">
-        <div class="panel-section">
+      <div class="stack-split">
+        <div id="section-duty-list" class="panel-section">
           <h3>車両編成一覧（${duties.length}編成 / 未割当スジ ${unassigned.length}本）</h3>
-          <div data-scroll-key="duty-list" class="panel-scroll-box">
-            <table class="ledger-table">
-              <thead><tr><th>運用番号（編成）</th><th>組成・担当</th><th>始終</th></tr></thead>
-              <tbody>${dutyListRows || `<tr><td colspan="3">車両編成なし</td></tr>`}</tbody>
-            </table>
-          </div>
-          <form id="form-add-trainset" class="panel-fixed-foot">
-            <div class="field-grid">
-              <div class="field"><label for="ts-new-duty">運用番号</label><input id="ts-new-duty" type="text" placeholder="例: 31運用" value="${escapeHtml(this.newTrainsetDraft.dutyNumber)}"/></div>
-              <div class="field"><label for="ts-new-cars">両数</label>
-                <select id="ts-new-cars">
-                  ${[2, 4, 6, 8].map((c) => `<option value="${c}" ${this.newTrainsetDraft.cars === c ? "selected" : ""}>${c}両</option>`).join("")}
-                </select>
-              </div>
-              <div class="field" style="grid-column:span 2"><label for="ts-new-home">所属車庫・留置番線（空き自動選択）</label><select id="ts-new-home">${newSlotOptionsHtml}</select></div>
+          <div class="inner-split">
+            <div data-scroll-key="duty-list" class="panel-scroll-box">
+              <table class="ledger-table">
+                <thead><tr><th>運用番号（編成）</th><th>組成・担当</th><th>始終</th></tr></thead>
+                <tbody>${dutyListRows || `<tr><td colspan="3">車両編成なし</td></tr>`}</tbody>
+              </table>
             </div>
-            <button type="submit" id="btn-create-trainset" class="primary">新規車両編成を追加</button>
-          </form>
+            <form id="form-add-trainset" class="inner-add-box">
+              <h4>編成の追加</h4>
+              <div class="field-grid">
+                <div class="field"><label for="ts-new-duty">運用番号</label><input id="ts-new-duty" type="text" placeholder="例: 31運用" value="${escapeHtml(this.newTrainsetDraft.dutyNumber)}"/></div>
+                <div class="field"><label for="ts-new-cars">両数</label>
+                  <select id="ts-new-cars">
+                    ${[2, 4, 6, 8].map((c) => `<option value="${c}" ${this.newTrainsetDraft.cars === c ? "selected" : ""}>${c}両</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field" style="grid-column:span 2"><label for="ts-new-home">所属車庫・留置番線（空き自動選択）</label><select id="ts-new-home">${newSlotOptionsHtml}</select></div>
+              </div>
+              <button type="submit" id="btn-create-trainset" class="primary">新規車両編成を追加</button>
+            </form>
+          </div>
         </div>
 
-        <div class="panel-section">
+        <div id="section-duty-detail" class="panel-section">
           ${
             selectedDuty && dutyDraft
               ? `<div class="btn-row" style="justify-content:space-between;margin-bottom:6px">
@@ -3556,7 +3562,7 @@ class SujimiaApp {
                      <button type="button" id="btn-return-home-depot">始発車庫へ入庫回送</button>
                    </div>
                  </div>`
-              : `<div class="info-box">左の一覧から車両編成を選択または新規作成してください。</div>`
+              : `<div class="info-box">上の編成一覧から車両編成を選択または新規作成してください。</div>`
           }
         </div>
       </div>

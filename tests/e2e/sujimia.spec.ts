@@ -223,11 +223,14 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#ct-dep").fill("08:12:30");
     await page.locator("#inp-edit-tr-num").fill("999M");
 
-    // 左右パネルの高さがほぼ一致し、右下に無駄な空きができないこと
-    const leftBox = await page.locator("#panel-timetable .split-grid > .panel-section").first().boundingBox();
-    const rightBox = await page.locator("#panel-timetable .split-grid > .panel-section").nth(1).boundingBox();
-    expect(leftBox && rightBox).toBeTruthy();
-    expect(Math.abs((leftBox?.height ?? 0) - (rightBox?.height ?? 0))).toBeLessThan(8);
+    // 列車一覧・列車追加（上段・左右分割）と駅別発着時刻（下段・全幅）の空間配置確認
+    const listBox = await page.locator("#section-train-list").boundingBox();
+    const stopsBox = await page.locator("#section-train-stops").boundingBox();
+    const trainTableBox = await page.locator('#section-train-list [data-scroll-key="train-list"]').boundingBox();
+    const trainFormBox = await page.locator("#form-add-custom-train").boundingBox();
+    expect(listBox && stopsBox && trainTableBox && trainFormBox).toBeTruthy();
+    expect(stopsBox!.y).toBeGreaterThanOrEqual(listBox!.y + listBox!.height - 2);
+    expect(trainFormBox!.x).toBeGreaterThanOrEqual(trainTableBox!.x + trainTableBox!.width - 2);
 
     // 種別・停車駅設定サブタブが動作すること
     await page.locator("#btn-subtab-classes").click();
@@ -237,6 +240,14 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-subtab-duties").click();
     await page.locator("#ts-new-duty").fill("77運用");
     await expect(page.locator("#sel-duty-home")).toBeVisible();
+    // 編成一覧・編成追加（上段・左右分割）と運用順序（下段・全幅）の空間配置確認
+    const dutyListBox = await page.locator("#section-duty-list").boundingBox();
+    const dutyDetailBox = await page.locator("#section-duty-detail").boundingBox();
+    const dutyTableBox = await page.locator('#section-duty-list [data-scroll-key="duty-list"]').boundingBox();
+    const dutyFormBox = await page.locator("#form-add-trainset").boundingBox();
+    expect(dutyListBox && dutyDetailBox && dutyTableBox && dutyFormBox).toBeTruthy();
+    expect(dutyDetailBox!.y).toBeGreaterThanOrEqual(dutyListBox!.y + dutyListBox!.height - 2);
+    expect(dutyFormBox!.x).toBeGreaterThanOrEqual(dutyTableBox!.x + dutyTableBox!.width - 2);
 
     await page.getByRole("tab", { name: "配線・設備" }).click();
     // 信号プリセット変更でチェックボックスが自動連動すること

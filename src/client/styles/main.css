@@ -571,6 +571,18 @@ button.active {
   }
 }
 
+@container (max-width: 460px) {
+  .inner-split {
+    grid-template-columns: 1fr;
+  }
+  .inner-add-box {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding-left: 0;
+    padding-top: 6px;
+  }
+}
+
 /* スジ図・系統切替・運用サブタブ */
 .diagram-toolbar {
   display: flex;
@@ -662,6 +674,52 @@ table.ledger-table tr.row-cancelled {
   min-height: 24px;
   padding: 1px 6px;
   font-size: 0.72rem;
+}
+
+/* 上下2段分割（上段: 一覧＋追加フォームの左右分割 / 下段: 発着時刻・運用順序の全幅表示） */
+.stack-split {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.stack-split > .panel-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.inner-split {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.15fr) minmax(210px, 0.95fr);
+  gap: 10px;
+  align-items: start;
+  min-height: 0;
+}
+
+.inner-split > .panel-scroll-box {
+  flex: none;
+  min-height: 110px;
+  max-height: 230px;
+}
+
+.inner-add-box {
+  border-left: 1px solid var(--border);
+  padding-left: 10px;
+  min-width: 0;
+}
+
+.inner-add-box h4 {
+  margin: 0 0 4px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.stack-split > .panel-section:last-child .panel-scroll-box {
+  max-height: 44vh;
 }
 
 /* 時刻表・配線2カラム分割（左右均等・標準高さでもスクロール可） */
@@ -1178,9 +1236,17 @@ table.ledger-table tr.row-cancelled {
   }
 
   .split-grid,
-  .reach-layout {
+  .reach-layout,
+  .inner-split {
     grid-template-columns: 1fr;
     flex: none;
+  }
+
+  .inner-add-box {
+    border-left: none;
+    border-top: 1px solid var(--border);
+    padding-left: 0;
+    padding-top: 6px;
   }
 
   .panel-scroll-box {
