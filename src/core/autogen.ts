@@ -569,23 +569,20 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     if (extEdges.length === 0) continue;
 
     let canExit = false;
-    let canEnter = false;
     for (const ext of extEdges) {
       const al = getEdgeAllowedDirections(ext, graph.signals);
       if (ext.fromNodeId === outerNodeId) {
         if (al.forward) canExit = true;
-        if (al.backward) canEnter = true;
       } else {
         if (al.backward) canExit = true;
-        if (al.forward) canEnter = true;
       }
     }
 
     const exitDir: "forward" | "backward" = isEastHalf ? "forward" : "backward";
-    const enterDir: "forward" | "backward" = isEastHalf ? "backward" : "forward";
     const sigT = isEastHalf ? 0.82 : 0.18;
     const pNum = pe.platformNumber ?? 1;
 
+    // 実物と同様、出発信号機は発車方向のみの単方向信号として設置し、到着時は背面進入で入線する
     if (canExit && !existingSigKey.has(`${pe.id}|${exitDir}`)) {
       starterSignals.push({
         id: `sig-${sigSeq++}`,
@@ -597,18 +594,6 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
         kind: "starter",
       });
       existingSigKey.add(`${pe.id}|${exitDir}`);
-    }
-    if (canEnter && !existingSigKey.has(`${pe.id}|${enterDir}`)) {
-      starterSignals.push({
-        id: `sig-${sigSeq++}`,
-        name: `入${pNum}${isEastHalf ? "E" : "W"}`,
-        edgeId: pe.id,
-        t: sigT,
-        direction: enterDir,
-        aspectConfig: createSignalAspectConfig("3-aspect"),
-        kind: "shunt",
-      });
-      existingSigKey.add(`${pe.id}|${enterDir}`);
     }
   }
   if (starterSignals.length > 0) {

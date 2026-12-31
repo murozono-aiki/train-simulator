@@ -382,4 +382,75 @@ describe("列車制御・速度制限モデル", () => {
     const withStartersAspects = computeSignalAspects(withStarters, [trainAtP1], []);
     expect(withStartersAspects["sig-home"].aspect).not.toBe("R");
   });
+
+  it("頭端式ターミナル駅で単方向出発信号機の背面から場内信号機が進路を開通し、1番線在線中も2番線へ入線できる", () => {
+    // 幹線 --(場内 sig-term-home, forward)--> J --[P1 + 出1W(backward)] / [P2 + 出2W(backward)]（行き止まり）
+    const termGraph: TrackGraph = {
+      nodes: [
+        { id: "W", name: "本線", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "J", name: "分岐", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1 },
+        { id: "P1", name: "終端1", kind: "station", position: { x: 1500, y: -64 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.5, stationGroupId: "term", platformNumber: 1 },
+        { id: "P2", name: "終端2", kind: "station", position: { x: 1500, y: 64 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.5, stationGroupId: "term", platformNumber: 2 },
+      ],
+      edges: [
+        { id: "e-in", fromNodeId: "W", toNodeId: "J", p0: { x: 0, y: 0 }, p1: { x: 350, y: 0 }, p2: { x: 650, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "e-p1", fromNodeId: "J", toNodeId: "P1", p0: { x: 1000, y: 0 }, p1: { x: 1180, y: -24 }, p2: { x: 1320, y: -64 }, p3: { x: 1500, y: -64 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 45, minCurveRadiusM: 600, lengthM: 510, blockCount: 1, edgeRole: "platform", stationGroupId: "term", platformNumber: 1 },
+        { id: "e-p2", fromNodeId: "J", toNodeId: "P2", p0: { x: 1000, y: 0 }, p1: { x: 1180, y: 24 }, p2: { x: 1320, y: 64 }, p3: { x: 1500, y: 64 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 45, minCurveRadiusM: 600, lengthM: 510, blockCount: 1, edgeRole: "platform", stationGroupId: "term", platformNumber: 2 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "sig-home", name: "場内", edgeId: "e-in", t: 0.7, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("4-aspect") },
+        { id: "sig-st1", name: "出1W", edgeId: "e-p1", t: 0.2, direction: "backward", kind: "starter", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "sig-st2", name: "出2W", edgeId: "e-p2", t: 0.2, direction: "backward", kind: "starter", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+
+    // 1) 単方向出発信号機があっても、背面からの到着方向（forward）が許可されること
+    expect(getEdgeAllowedDirections(termGraph.edges[1], termGraph.signals)).toEqual({
+      forward: true,
+      backward: true,
+    });
+
+    const mkStopped = (id: string, edgeId: string, y: number) => ({
+      trainId: id,
+      number: id,
+      trainClass: "local" as const,
+      direction: "outbound" as const,
+      cars: 2,
+      status: "stopped" as const,
+      edgeId,
+      edgeReversed: false,
+      edgeT: 0.8,
+      distanceOnEdgeM: 400,
+      km: 1.4,
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      delaySec: 0,
+      currentStopIndex: 0,
+      dwellRemainingSec: 30,
+      pacingActive: false,
+      heldByUser: false,
+      faulted: false,
+      cancelled: false,
+      effectiveStops: [],
+      actualTrail: [],
+      signalLimitKmh: 0,
+      limitReason: "",
+      position: { x: 1400, y },
+      headingRad: 0,
+      passengers: 0,
+    });
+
+    // 2) 空き時: 終端行き止まりのため G ではなく Y（または YY）を現示
+    const idleAspects = computeSignalAspects(termGraph, [], []);
+    expect(["Y", "YY"]).toContain(idleAspects["sig-home"].aspect);
+
+    // 3) P1 在線中: 空いている P2 側ルートで場内信号が開通（R ではない）
+    const p1Occ = computeSignalAspects(termGraph, [mkStopped("t1", "e-p1", -64)], []);
+    expect(p1Occ["sig-home"].aspect).not.toBe("R");
+
+    // 4) P1・P2 両方在線中: 場内信号は確実に停止（R）
+    const bothOcc = computeSignalAspects(termGraph, [mkStopped("t1", "e-p1", -64), mkStopped("t2", "e-p2", 64)], []);
+    expect(bothOcc["sig-home"].aspect).toBe("R");
+  });
 });

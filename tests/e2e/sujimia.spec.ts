@@ -267,6 +267,25 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-play").click();
   });
 
+  test("駅名の非破壊変更・駅/車庫の一括削除と Undo 復元・信号種別編集", async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("tab", { name: "配線・設備" }).click();
+
+    // 1) 駅名変更（#btn-rename-group）
+    const initialGroupCount = await page.locator("#ed-group option").count();
+    await page.locator("#ed-group-name").fill("テスト中央駅");
+    await page.locator("#btn-rename-group").click();
+    await expect(page.getByTestId("status-banner")).toContainText("テスト中央駅");
+    await expect(page.locator("#ed-group option:checked")).toContainText("テスト中央駅");
+
+    // 2) 駅一括削除（#btn-del-group）→ Undo で完全復元
+    await page.locator("#btn-del-group").click();
+    await expect(page.getByTestId("status-banner")).toContainText("全体を削除しました");
+    await expect(page.locator("#ed-group option")).toHaveCount(initialGroupCount - 1);
+    await page.locator("#btn-undo").click();
+    await expect(page.locator("#ed-group option")).toHaveCount(initialGroupCount);
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

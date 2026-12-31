@@ -9,8 +9,10 @@ import {
   computeBestStationRoute,
   computeRoutePath,
   computeRoutePathWithWaypoints,
+  deleteStationOrDepotGroup,
   detectNetworkConflicts,
   detectRouteAmbiguity,
+  renameStationOrDepot,
   resizeDepotTracks,
   resizeStationTracks,
   splitEdgeAtPoint,
@@ -395,7 +397,7 @@ describe("渡り線・物理1線トポロジ・1単位増減・信号方向・�
     expect(matchIn?.toNodeId).toBe(st1.centerNodes[1].id);
   });
 
-  it("車庫の各留置番線・入口ネックに入換信号機が自動設置され、リサイズ時も同期される", () => {
+  it("車庫の各留置番線（単方向出庫）・入口ネック（双方向）に入換信号機が自動設置され、背面入庫・リサイズ同期が可能", () => {
     let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
     const dp = buildDepotTopology(g, {
       id: "dp-sig",
@@ -405,20 +407,68 @@ describe("渡り線・物理1線トポロジ・1単位増減・信号方向・�
     });
     g = dp.graph;
     const shuntSigs = (g.signals ?? []).filter((s) => s.kind === "shunt");
-    // 入口ネック(双方向2基) + 留置3番線(各双方向2基 = 6基) = 計8基
-    expect(shuntSigs).toHaveLength(8);
+    // 入口ネック(双方向2基) + 留置3番線(各単方向出庫1基 = 3基) = 計5基
+    expect(shuntSigs).toHaveLength(5);
     expect(shuntSigs.some((s) => s.edgeId === "dp-sig-neck" && s.direction === "forward")).toBe(true);
     expect(shuntSigs.some((s) => s.edgeId === "dp-sig-neck" && s.direction === "backward")).toBe(true);
     for (let slot = 1; slot <= 3; slot++) {
       expect(shuntSigs.some((s) => s.edgeId === `dp-sig-estab${slot}` && s.direction === "backward")).toBe(true);
-      expect(shuntSigs.some((s) => s.edgeId === `dp-sig-estab${slot}` && s.direction === "forward")).toBe(true);
+      expect(shuntSigs.some((s) => s.edgeId === `dp-sig-estab${slot}` && s.direction === "forward")).toBe(false);
+      // 背面からの入庫・出庫のいずれも到達可能
+      expect(computeRoutePath(g, dp.entryNode.id, `dp-sig-s${slot}`)).not.toBeNull();
+      expect(computeRoutePath(g, `dp-sig-s${slot}`, dp.entryNode.id)).not.toBeNull();
     }
 
-    // 5線へリサイズ → 入口ネック2基 + 留置5番線×2 = 計12基（旧信号は孤立残留しない）
+    // 5線へリサイズ → 入口ネック2基 + 留置5番線×1 = 計7基（旧信号は孤立残留しない）
     const resized = resizeDepotTracks(g, "dp-sig", 5);
-    expect((resized.signals ?? []).filter((s) => s.kind === "shunt")).toHaveLength(12);
+    expect((resized.signals ?? []).filter((s) => s.kind === "shunt")).toHaveLength(7);
     const edgeIds = new Set(resized.edges.map((e) => e.id));
     expect((resized.signals ?? []).every((s) => edgeIds.has(s.edgeId))).toBe(true);
+  });
+
+  it("駅・車庫の名称変更（非破壊）とグループ一括削除が正しく動作する", () => {
+    let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const stA = buildStationTopology(g, { id: "st-a", name: "旧駅A", position: { x: 0, y: 0 }, trackCount: 2 });
+    g = stA.graph;
+    const stB = buildStationTopology(g, { id: "st-b", name: "駅B", position: { x: 2000, y: 0 }, trackCount: 2 });
+    g = stB.graph;
+    const dp = buildDepotTopology(g, { id: "dp-x", name: "旧車庫X", entryPosition: { x: 0, y: 1200 }, stablingCapacity: 2 });
+    g = dp.graph;
+
+    const edgeCountBefore = g.edges.length;
+    const sigCountBefore = g.signals?.length ?? 0;
+
+    // 駅名・車庫名の非破壊リネーム
+    g = renameStationOrDepot(g, "st-a", "新中央駅");
+    expect(g.stationGroups?.find((sg) => sg.id === "st-a")?.name).toBe("新中央駅");
+    expect(g.nodes.find((n) => n.id === "st-a-p1")?.name).toBe("新中央駅");
+    expect(g.nodes.find((n) => n.id === "st-a-w1")?.name).toBe("新中央駅西1");
+    expect(g.edges).toHaveLength(edgeCountBefore);
+    expect(g.signals ?? []).toHaveLength(sigCountBefore);
+
+    g = renameStationOrDepot(g, "dp-x", "新基地");
+    expect(g.stationGroups?.find((sg) => sg.id === "dp-x")?.name).toBe("新基地");
+    expect(g.nodes.find((n) => n.id === "dp-x-entry")?.name).toBe("新基地入口");
+    expect(g.nodes.find((n) => n.id === "dp-x-s1")?.name).toBe("新基地");
+
+    // 駅一括削除: st-a のみ完全消去され st-b / dp-x は保持される
+    const delSt = deleteStationOrDepotGroup(g, "st-a");
+    expect(delSt?.removedName).toBe("新中央駅");
+    expect(delSt?.kind).toBe("station");
+    g = delSt!.graph;
+    expect(g.nodes.some((n) => n.stationGroupId === "st-a")).toBe(false);
+    expect(g.edges.some((e) => e.stationGroupId === "st-a")).toBe(false);
+    expect((g.platforms ?? []).some((p) => p.stationGroupId === "st-a")).toBe(false);
+    expect(g.nodes.some((n) => n.stationGroupId === "st-b")).toBe(true);
+
+    // 車庫一括削除: 配下の全入換信号も含めて完全消去される
+    const delDp = deleteStationOrDepotGroup(g, "dp-x");
+    expect(delDp?.removedName).toBe("新基地");
+    expect(delDp?.kind).toBe("depot");
+    g = delDp!.graph;
+    expect(g.nodes.some((n) => n.depotGroupId === "dp-x")).toBe(false);
+    expect(g.edges.some((e) => e.depotGroupId === "dp-x")).toBe(false);
+    expect((g.signals ?? []).length).toBe(0);
   });
 
   it("対向分岐（分岐方向）は手前信号なしでは進入不可、合流方向（背向）は信号なしで通行可、信号設置後は開通する", () => {

@@ -931,27 +931,17 @@ export function buildDepotTopology(
       }),
     );
 
-    // 各留置番線口に双方向入換信号機を自動設置（出庫時の対向分岐・駅ホーム衝突を防護）
-    newSignals.push(
-      {
-        id: `${params.id}-sig-s${slot}-out`,
-        name: `入換${slot}出`,
-        edgeId: stabEdgeId,
-        t: 0.08,
-        direction: "backward",
-        kind: "shunt",
-        aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
-      },
-      {
-        id: `${params.id}-sig-s${slot}-in`,
-        name: `入換${slot}入`,
-        edgeId: stabEdgeId,
-        t: 0.08,
-        direction: "forward",
-        kind: "shunt",
-        aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
-      },
-    );
+    // 各留置番線口に単方向（出庫向き）の入換信号機を自動設置
+    // （入庫時は入口ネックの入換信号機の進路制御下で背面から進入可能）
+    newSignals.push({
+      id: `${params.id}-sig-s${slot}-out`,
+      name: `入換${slot}出`,
+      edgeId: stabEdgeId,
+      t: 0.08,
+      direction: "backward",
+      kind: "shunt",
+      aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
+    });
   }
 
   return {
@@ -2795,4 +2785,105 @@ export function detectNetworkConflicts(
   }
 
   return conflicts;
+}
+
+/**
+ * 駅または車庫グループの名称を、配線・信号・位置を再構築せずに安全に更新する。
+ */
+export function renameStationOrDepot(
+  graph: TrackGraph,
+  groupId: string,
+  newName: string,
+): TrackGraph {
+  const trimmed = newName.trim();
+  if (!trimmed) return graph;
+
+  const hasGroup = graph.stationGroups?.some((g) => g.id === groupId);
+  const hasNode = graph.nodes.some(
+    (n) => n.stationGroupId === groupId || n.depotGroupId === groupId || n.id === groupId,
+  );
+  if (!hasGroup && !hasNode) return graph;
+
+  return {
+    ...graph,
+    stationGroups: graph.stationGroups?.map((sg) =>
+      sg.id === groupId ? { ...sg, name: trimmed } : sg,
+    ),
+    nodes: graph.nodes.map((n) => {
+      if (n.stationGroupId === groupId) {
+        if (n.kind === "station") return { ...n, name: trimmed };
+        if (n.id.includes("-w")) return { ...n, name: `${trimmed}西${n.platformNumber ?? ""}` };
+        if (n.id.includes("-e")) return { ...n, name: `${trimmed}東${n.platformNumber ?? ""}` };
+        return n;
+      }
+      if (n.depotGroupId === groupId) {
+        if (n.kind === "depot") return { ...n, name: trimmed };
+        if (n.id === `${groupId}-entry`) return { ...n, name: `${trimmed}入口` };
+        if (n.id === `${groupId}-ladder`) return { ...n, name: `${trimmed}分岐元` };
+        if (n.id.includes("-l")) {
+          const suffix = n.id.slice(n.id.lastIndexOf("-l") + 2);
+          return { ...n, name: `${trimmed}分岐${suffix}` };
+        }
+        if (n.id.endsWith("-in")) {
+          return { ...n, name: `${trimmed}${n.stablingSlot ?? ""}番線口` };
+        }
+        return n;
+      }
+      if (n.id === groupId) {
+        return { ...n, name: trimmed };
+      }
+      return n;
+    }),
+  };
+}
+
+/**
+ * 駅または車庫グループ全体（所属ノード・線路・ホーム・信号・分岐器・接続外部エッジ）を一括削除する。
+ */
+export function deleteStationOrDepotGroup(
+  graph: TrackGraph,
+  groupId: string,
+): { graph: TrackGraph; removedName: string; kind: "station" | "depot" } | null {
+  const groupMeta = graph.stationGroups?.find((g) => g.id === groupId);
+  const fallbackNode = graph.nodes.find((n) => n.id === groupId);
+  if (!groupMeta && !fallbackNode) return null;
+
+  const removedName = groupMeta?.name ?? fallbackNode?.name ?? groupId;
+  const kind: "station" | "depot" =
+    groupMeta?.kind ?? (fallbackNode?.kind === "depot" ? "depot" : "station");
+
+  const removedNodeIds = new Set<string>();
+  for (const n of graph.nodes) {
+    if (n.stationGroupId === groupId || n.depotGroupId === groupId || n.id === groupId) {
+      removedNodeIds.add(n.id);
+    }
+  }
+
+  const removedEdgeIds = new Set<string>();
+  for (const e of graph.edges) {
+    if (
+      e.stationGroupId === groupId ||
+      e.depotGroupId === groupId ||
+      removedNodeIds.has(e.fromNodeId) ||
+      removedNodeIds.has(e.toNodeId)
+    ) {
+      removedEdgeIds.add(e.id);
+    }
+  }
+
+  return {
+    removedName,
+    kind,
+    graph: {
+      ...graph,
+      nodes: graph.nodes.filter((n) => !removedNodeIds.has(n.id)),
+      edges: graph.edges.filter((e) => !removedEdgeIds.has(e.id)),
+      signals: (graph.signals ?? []).filter((s) => !removedEdgeIds.has(s.edgeId)),
+      crossovers: graph.crossovers.filter(
+        (x) => !removedNodeIds.has(x.nodeId) && (!x.edgeId || !removedEdgeIds.has(x.edgeId)),
+      ),
+      platforms: (graph.platforms ?? []).filter((p) => p.stationGroupId !== groupId),
+      stationGroups: (graph.stationGroups ?? []).filter((g) => g.id !== groupId),
+    },
+  };
 }

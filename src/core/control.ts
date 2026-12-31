@@ -127,13 +127,15 @@ export function createSignalAspectConfig(
 
 /**
  * 信号機の設置状況からエッジの許可進行方向を決定する。
- * - 信号なし: 双方向許可
+ * 実物の鉄道と同様、駅ホーム（platform）の出発/入換信号および車庫留置線（stabling）の入換信号は
+ * 発車方向の制御を担うものであり、背面側からの進入（到着・入庫）を妨げない。
+ * - 方向拘束信号なし: 双方向許可
  * - forward のみ: forward（from→to）のみ許可
  * - backward のみ: backward（to→from）のみ許可
  * - 両方向あり: 双方向許可
  */
 export function getEdgeAllowedDirections(
-  edge: Pick<TrackEdge, "id">,
+  edge: Pick<TrackEdge, "id" | "edgeRole">,
   signals?: TrackSignal[],
 ): { forward: boolean; backward: boolean } {
   if (!signals || signals.length === 0) {
@@ -143,8 +145,18 @@ export function getEdgeAllowedDirections(
   if (onEdge.length === 0) {
     return { forward: true, backward: true };
   }
-  const hasFwd = onEdge.some((s) => s.direction === "forward");
-  const hasBwd = onEdge.some((s) => s.direction === "backward");
+  const directionalSigs = onEdge.filter(
+    (s) =>
+      !(
+        (edge.edgeRole === "platform" && (s.kind === "starter" || s.kind === "shunt")) ||
+        (edge.edgeRole === "stabling" && s.kind === "shunt")
+      ),
+  );
+  if (directionalSigs.length === 0) {
+    return { forward: true, backward: true };
+  }
+  const hasFwd = directionalSigs.some((s) => s.direction === "forward");
+  const hasBwd = directionalSigs.some((s) => s.direction === "backward");
   if (hasFwd && !hasBwd) return { forward: true, backward: false };
   if (hasBwd && !hasFwd) return { forward: false, backward: true };
   return { forward: true, backward: true };
@@ -397,21 +409,7 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
 
   const allowedDirByEdge = new Map<string, { forward: boolean; backward: boolean }>();
   for (const e of graph.edges) {
-    const onEdge = signalsByEdge.get(e.id);
-    if (!onEdge || onEdge.length === 0) {
-      allowedDirByEdge.set(e.id, { forward: true, backward: true });
-    } else {
-      const hasFwd = onEdge.some((s) => s.direction === "forward");
-      const hasBwd = onEdge.some((s) => s.direction === "backward");
-      allowedDirByEdge.set(
-        e.id,
-        hasFwd && !hasBwd
-          ? { forward: true, backward: false }
-          : hasBwd && !hasFwd
-            ? { forward: false, backward: true }
-            : { forward: true, backward: true },
-      );
-    }
+    allowedDirByEdge.set(e.id, getEdgeAllowedDirections(e, signalsByEdge.get(e.id)));
   }
 
   const forwardInfoBySignal = new Map<string, SignalForwardInfo>();

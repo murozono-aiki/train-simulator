@@ -47,11 +47,13 @@ import {
   computeBestStationRoute,
   computeNodeOrientation,
   computeRoutePathWithWaypoints,
+  deleteStationOrDepotGroup,
   detectRouteAmbiguity,
   formatNodeDisplayName,
   getNodeGroupId,
   getStationDisplayGroups,
   makeScurveEdge,
+  renameStationOrDepot,
   resizeDepotTracks,
   resizeStationTracks,
   splitEdgeAtPoint,
@@ -232,6 +234,7 @@ class SujimiaApp {
       name: string;
       t: string;
       direction: "forward" | "backward";
+      kind: NonNullable<TrackSignal["kind"]>;
       preset: SignalAspectPreset;
       enYY: boolean;
       enY: boolean;
@@ -1408,6 +1411,13 @@ class SujimiaApp {
     this.pushUndoSnapshot("信号設置");
     const signals = [...(this.trackGraph.signals ?? [])];
     const preset = this.buildSignalPreset;
+    const edge = this.trackGraph.edges.find((e) => e.id === edgeId);
+    const kind: NonNullable<TrackSignal["kind"]> =
+      edge?.edgeRole === "platform"
+        ? "starter"
+        : edge?.edgeRole === "stabling" || edge?.edgeRole === "depot_lead"
+          ? "shunt"
+          : "block";
     const added: TrackSignal[] = [];
 
     if (dir === "forward" || dir === "both") {
@@ -1418,7 +1428,7 @@ class SujimiaApp {
         t: Number(t.toFixed(2)),
         direction: "forward",
         aspectConfig: createSignalAspectConfig(preset),
-        kind: "block",
+        kind,
       };
       added.push(s);
     }
@@ -1430,7 +1440,7 @@ class SujimiaApp {
         t: Number(t.toFixed(2)),
         direction: "backward",
         aspectConfig: createSignalAspectConfig(preset),
-        kind: "block",
+        kind,
       };
       added.push(s);
     }
@@ -1465,31 +1475,97 @@ class SujimiaApp {
     this.setBanner(`列車 ${tr.number} の経由地に「${wp.label}」を追加しました。`, "ok");
   }
 
+  private handleDeleteGroup(groupId: string) {
+    const res = deleteStationOrDepotGroup(this.trackGraph, groupId);
+    if (!res) return;
+    const kindLbl = res.kind === "depot" ? "車庫" : "駅";
+    this.pushUndoSnapshot(`${kindLbl}「${res.removedName}」全体を削除`);
+    this.trackGraph = res.graph;
+    this.groupDraftById.delete(groupId);
+    this.edgeDraftById.clear();
+    this.signalDraftById.clear();
+    if (this.selectedStationGroupId === groupId) {
+      this.selectedStationGroupId = getStationDisplayGroups(this.trackGraph)[0]?.id ?? null;
+    }
+    if (this.selectedEdgeId && !this.trackGraph.edges.some((e) => e.id === this.selectedEdgeId)) {
+      this.selectedEdgeId = this.trackGraph.edges[0]?.id ?? null;
+    }
+    if (this.selectedNodeId && !this.trackGraph.nodes.some((n) => n.id === this.selectedNodeId)) {
+      this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
+    }
+    if (this.selectedSignalId && !(this.trackGraph.signals ?? []).some((s) => s.id === this.selectedSignalId)) {
+      this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
+    }
+    this.resetSimulation();
+    this.setBanner(`${kindLbl}「${res.removedName}」全体を削除しました（元に戻すで復元可）。`, "info");
+  }
+
   private handleDeleteTarget(kind: "edge" | "node" | "signal", id: string) {
-    this.pushUndoSnapshot(kind === "signal" ? "信号削除" : kind === "edge" ? "線路削除" : "ノード削除");
     if (kind === "signal") {
+      const sig = (this.trackGraph.signals ?? []).find((s) => s.id === id);
+      const sigEdge = sig ? this.trackGraph.edges.find((e) => e.id === sig.edgeId) : undefined;
+      if (sigEdge?.depotGroupId) {
+        this.handleDeleteGroup(sigEdge.depotGroupId);
+        return;
+      }
+      this.pushUndoSnapshot("信号削除");
       this.trackGraph = {
         ...this.trackGraph,
         signals: (this.trackGraph.signals ?? []).filter((s) => s.id !== id),
       };
+      this.signalDraftById.delete(id);
       if (this.selectedSignalId === id) this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
-    } else if (kind === "edge") {
+      this.resetSimulation();
+      this.setBanner(`信号機「${sig?.name ?? id}」を削除しました（元に戻すで復元可）。`, "info");
+      return;
+    }
+
+    if (kind === "edge") {
+      const edge = this.trackGraph.edges.find((e) => e.id === id);
+      if (edge?.stationGroupId) {
+        this.handleDeleteGroup(edge.stationGroupId);
+        return;
+      }
+      if (edge?.depotGroupId) {
+        this.handleDeleteGroup(edge.depotGroupId);
+        return;
+      }
+      this.pushUndoSnapshot("線路削除");
       this.trackGraph = {
         ...this.trackGraph,
         edges: this.trackGraph.edges.filter((e) => e.id !== id),
         signals: (this.trackGraph.signals ?? []).filter((s) => s.edgeId !== id),
         crossovers: this.trackGraph.crossovers.filter((x) => x.edgeId !== id),
       };
+      this.edgeDraftById.delete(id);
       if (this.selectedEdgeId === id) this.selectedEdgeId = this.trackGraph.edges[0]?.id ?? null;
-    } else {
-      this.trackGraph = {
-        ...this.trackGraph,
-        nodes: this.trackGraph.nodes.filter((n) => n.id !== id),
-        edges: this.trackGraph.edges.filter((e) => e.fromNodeId !== id && e.toNodeId !== id),
-        crossovers: this.trackGraph.crossovers.filter((x) => x.nodeId !== id),
-      };
-      if (this.selectedNodeId === id) this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
+      this.resetSimulation();
+      return;
     }
+
+    const node = this.trackGraph.nodes.find((n) => n.id === id);
+    if (node?.stationGroupId) {
+      this.handleDeleteGroup(node.stationGroupId);
+      return;
+    }
+    if (node?.depotGroupId) {
+      this.handleDeleteGroup(node.depotGroupId);
+      return;
+    }
+    this.pushUndoSnapshot("ノード削除");
+    const removedEdgeIds = new Set(
+      this.trackGraph.edges.filter((e) => e.fromNodeId === id || e.toNodeId === id).map((e) => e.id),
+    );
+    this.trackGraph = {
+      ...this.trackGraph,
+      nodes: this.trackGraph.nodes.filter((n) => n.id !== id),
+      edges: this.trackGraph.edges.filter((e) => !removedEdgeIds.has(e.id)),
+      signals: (this.trackGraph.signals ?? []).filter((s) => !removedEdgeIds.has(s.edgeId)),
+      crossovers: this.trackGraph.crossovers.filter(
+        (x) => x.nodeId !== id && (!x.edgeId || !removedEdgeIds.has(x.edgeId)),
+      ),
+    };
+    if (this.selectedNodeId === id) this.selectedNodeId = this.trackGraph.nodes[0]?.id ?? null;
     this.resetSimulation();
   }
 
@@ -3584,6 +3660,7 @@ class SujimiaApp {
             name: selectedSignal.name,
             t: String(selectedSignal.t),
             direction: selectedSignal.direction,
+            kind: selectedSignal.kind ?? "block",
             preset: selectedSignal.aspectConfig.preset,
             enYY: selectedSignal.aspectConfig.enabledAspects.includes("YY"),
             enY: selectedSignal.aspectConfig.enabledAspects.includes("Y"),
@@ -3594,6 +3671,10 @@ class SujimiaApp {
             spdG: selectedSignal.aspectConfig.speedLimitsKmh.G ? String(selectedSignal.aspectConfig.speedLimitsKmh.G) : "",
           }
         : null;
+      const selectedSignalInDepot = Boolean(
+        selectedSignal &&
+          this.trackGraph.edges.find((e) => e.id === selectedSignal.edgeId)?.depotGroupId,
+      );
 
       const edgeOptions = this.trackGraph.edges
         .map(
@@ -3724,8 +3805,10 @@ class SujimiaApp {
                      </div>
                    </div>
                    <div class="btn-row">
-                     <button type="button" id="btn-apply-group" class="primary">番線・ホームを再構成</button>
+                     <button type="button" id="btn-rename-group">名称変更</button>
+                     <button type="button" id="btn-apply-group" class="primary">名称・番線を反映</button>
                      <button type="button" id="btn-focus-group">拡大表示</button>
+                     <button type="button" id="btn-del-group" class="danger">駅を削除</button>
                    </div>`
                 : selectedGroup?.kind === "depot" && grpDraft
                   ? `<div class="field-grid">
@@ -3733,8 +3816,10 @@ class SujimiaApp {
                        <div class="field"><label for="ed-group-tracks">留置線数 (1〜16)</label><input id="ed-group-tracks" type="number" min="1" max="16" step="1" value="${escapeHtml(grpDraft.tracks)}"/></div>
                      </div>
                      <div class="btn-row">
-                       <button type="button" id="btn-apply-group" class="primary">留置線を再構成</button>
+                       <button type="button" id="btn-rename-group">名称変更</button>
+                       <button type="button" id="btn-apply-group" class="primary">名称・留置線を反映</button>
                        <button type="button" id="btn-focus-group">拡大表示</button>
+                       <button type="button" id="btn-del-group" class="danger">車庫を削除</button>
                      </div>`
                   : `<div class="info-box">駅または車庫を選択してください。</div>`
             }
@@ -3750,6 +3835,14 @@ class SujimiaApp {
                    </div>
                    <div class="field-grid">
                      <div class="field"><label for="sig-name">名称</label><input id="sig-name" type="text" value="${escapeHtml(sigDraft.name)}"/></div>
+                     <div class="field"><label for="sig-kind">種別</label>
+                       <select id="sig-kind">
+                         <option value="block" ${sigDraft.kind === "block" ? "selected" : ""}>閉塞</option>
+                         <option value="home" ${sigDraft.kind === "home" ? "selected" : ""}>場内</option>
+                         <option value="starter" ${sigDraft.kind === "starter" ? "selected" : ""}>出発（背面進入可）</option>
+                         <option value="shunt" ${sigDraft.kind === "shunt" ? "selected" : ""}>入換（背面進入可）</option>
+                       </select>
+                     </div>
                      <div class="field"><label for="sig-t">位置 (0.05〜0.95)</label><input id="sig-t" type="number" min="0.05" max="0.95" step="0.05" value="${escapeHtml(sigDraft.t)}"/></div>
                      <div class="field"><label for="sig-dir">進行方向</label>
                        <select id="sig-dir">
@@ -3800,7 +3893,7 @@ class SujimiaApp {
                          ? `<button type="button" id="btn-switch-paired-signal" data-partner-id="${escapeHtml(partner.id)}">反対側(${escapeHtml(partner.name)})へ</button>`
                          : "";
                      })()}
-                     <button type="button" id="btn-del-signal" class="danger">削除</button>
+                     <button type="button" id="btn-del-signal" class="danger">${selectedSignalInDepot ? "車庫ごと削除" : "削除"}</button>
                    </div>`
                 : `<div class="info-box">信号機が未配置です。上部の「信号設置」ツールで線路をクリックして配置できます。</div>`
             }
@@ -3915,6 +4008,12 @@ class SujimiaApp {
           inp?.addEventListener("input", syncGroupDraft);
           inp?.addEventListener("change", syncGroupDraft);
         });
+        el.querySelector("#ed-group-name")?.addEventListener("keydown", (e) => {
+          if ((e as KeyboardEvent).key === "Enter") {
+            e.preventDefault();
+            (el.querySelector("#btn-rename-group") as HTMLButtonElement | null)?.click();
+          }
+        });
       }
 
       // 信号編集下書き＆現示プリセット自動同期
@@ -3924,6 +4023,7 @@ class SujimiaApp {
             name: (el.querySelector("#sig-name") as HTMLInputElement).value,
             t: (el.querySelector("#sig-t") as HTMLInputElement).value,
             direction: (el.querySelector("#sig-dir") as HTMLSelectElement).value as "forward" | "backward",
+            kind: (el.querySelector("#sig-kind") as HTMLSelectElement).value as NonNullable<TrackSignal["kind"]>,
             preset: (el.querySelector("#sig-preset") as HTMLSelectElement).value as SignalAspectPreset,
             enYY: (el.querySelector("#sig-en-YY") as HTMLInputElement).checked,
             enY: (el.querySelector("#sig-en-Y") as HTMLInputElement).checked,
@@ -3961,7 +4061,7 @@ class SujimiaApp {
             syncSigDraft();
           });
         });
-        ["#sig-name", "#sig-t", "#sig-dir", "#sig-spd-YY", "#sig-spd-Y", "#sig-spd-YG", "#sig-spd-G"].forEach((sel) => {
+        ["#sig-name", "#sig-kind", "#sig-t", "#sig-dir", "#sig-spd-YY", "#sig-spd-Y", "#sig-spd-YG", "#sig-spd-G"].forEach((sel) => {
           const inp = el.querySelector(sel);
           inp?.addEventListener("input", syncSigDraft);
           inp?.addEventListener("change", syncSigDraft);
@@ -4048,9 +4148,31 @@ class SujimiaApp {
         this.setBanner("曲率補正案を適用しました。", "ok");
       });
 
+      el.querySelector("#btn-rename-group")?.addEventListener("click", () => {
+        if (!selectedGroup) return;
+        const name = (el.querySelector("#ed-group-name") as HTMLInputElement)?.value.trim();
+        if (!name) {
+          this.setBanner("名称を入力してください。", "warn");
+          return;
+        }
+        const kindLbl = selectedGroup.kind === "depot" ? "車庫" : "駅";
+        this.pushUndoSnapshot(`${kindLbl}名変更（${selectedGroup.name}→${name}）`);
+        this.trackGraph = renameStationOrDepot(this.trackGraph, selectedGroup.id, name);
+        this.groupDraftById.delete(selectedGroup.id);
+        this.invalidateAnalysisCache();
+        this.markPanelsDirty();
+        this.saveLocalDraft();
+        this.renderAll();
+        this.setBanner(`${kindLbl}名を「${name}」に変更しました。`, "ok");
+      });
+
+      el.querySelector("#btn-del-group")?.addEventListener("click", () => {
+        if (!selectedGroup) return;
+        this.handleDeleteGroup(selectedGroup.id);
+      });
+
       el.querySelector("#btn-apply-group")?.addEventListener("click", () => {
         if (!selectedGroup) return;
-        this.pushUndoSnapshot(`駅/車庫再構成（${selectedGroup.name}）`);
         const name = (el.querySelector("#ed-group-name") as HTMLInputElement)?.value.trim() || selectedGroup.name;
         const countVal = Math.max(
           1,
@@ -4059,22 +4181,34 @@ class SujimiaApp {
             Math.round(Number((el.querySelector("#ed-group-tracks") as HTMLInputElement).value) || 2),
           ),
         );
+        const curCount =
+          selectedGroup.kind === "depot"
+            ? (selectedGroup.stablingCapacity ?? selectedGroup.trackCount)
+            : selectedGroup.trackCount;
+        const arrEl = el.querySelector("#ed-group-arr") as HTMLSelectElement | null;
+        const nextArr = (arrEl?.value ?? rawGroupMeta?.platformArrangement ?? "island") as "island" | "side" | "none";
+        const needsRebuild =
+          countVal !== curCount ||
+          (selectedGroup.kind === "station" && nextArr !== (rawGroupMeta?.platformArrangement ?? "island"));
+
+        this.pushUndoSnapshot(`駅/車庫更新（${selectedGroup.name}）`);
+        if (!needsRebuild) {
+          this.trackGraph = renameStationOrDepot(this.trackGraph, selectedGroup.id, name);
+          this.groupDraftById.delete(selectedGroup.id);
+          this.invalidateAnalysisCache();
+          this.markPanelsDirty();
+          this.saveLocalDraft();
+          this.renderAll();
+          this.setBanner(`「${name}」の名称を更新しました。`, "ok");
+          return;
+        }
         if (selectedGroup.kind === "station") {
-          const arr = (el.querySelector("#ed-group-arr") as HTMLSelectElement).value as "island" | "side" | "none";
-          let g = resizeStationTracks(this.trackGraph, selectedGroup.id, countVal, arr);
-          g = {
-            ...g,
-            stationGroups: g.stationGroups?.map((sg) => (sg.id === selectedGroup.id ? { ...sg, name } : sg)),
-            nodes: g.nodes.map((n) => (n.stationGroupId === selectedGroup.id && n.kind === "station" ? { ...n, name } : n)),
-          };
+          let g = resizeStationTracks(this.trackGraph, selectedGroup.id, countVal, nextArr);
+          g = renameStationOrDepot(g, selectedGroup.id, name);
           this.trackGraph = g;
         } else {
           let g = resizeDepotTracks(this.trackGraph, selectedGroup.id, countVal);
-          g = {
-            ...g,
-            stationGroups: g.stationGroups?.map((sg) => (sg.id === selectedGroup.id ? { ...sg, name } : sg)),
-            nodes: g.nodes.map((n) => (n.depotGroupId === selectedGroup.id && n.kind === "depot" ? { ...n, name } : n)),
-          };
+          g = renameStationOrDepot(g, selectedGroup.id, name);
           this.trackGraph = g;
         }
         this.groupDraftById.delete(selectedGroup.id);
@@ -4086,6 +4220,7 @@ class SujimiaApp {
         if (!selectedSignal) return;
         this.pushUndoSnapshot(`信号設定更新（${selectedSignal.name}）`);
         const name = (el.querySelector("#sig-name") as HTMLInputElement).value.trim() || selectedSignal.name;
+        const kind = (el.querySelector("#sig-kind") as HTMLSelectElement).value as NonNullable<TrackSignal["kind"]>;
         const t = Math.max(0.05, Math.min(0.95, Number((el.querySelector("#sig-t") as HTMLInputElement).value) || 0.5));
         const direction = (el.querySelector("#sig-dir") as HTMLSelectElement).value as "forward" | "backward";
         const preset = (el.querySelector("#sig-preset") as HTMLSelectElement).value as SignalAspectPreset;
@@ -4107,7 +4242,7 @@ class SujimiaApp {
         this.trackGraph = {
           ...this.trackGraph,
           signals: (this.trackGraph.signals ?? []).map((s) =>
-            s.id === selectedSignal.id ? { ...s, name, t, direction, aspectConfig: cfg } : s,
+            s.id === selectedSignal.id ? { ...s, name, kind, t, direction, aspectConfig: cfg } : s,
           ),
         };
         this.signalDraftById.delete(selectedSignal.id);
