@@ -1,5 +1,5 @@
 import { curveSpeedLimitKmh, refreshEdgeGeometry, solveCubicConnection } from "./bezier";
-import { createSignalAspectConfig } from "./control";
+import { createSignalAspectConfig, getEdgeAllowedDirections } from "./control";
 import { ensureClassPresets, ensureTrainsets } from "./timetable";
 import {
   buildDepotTopology,
@@ -549,6 +549,72 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
           kind: "starter",
         },
       ],
+    };
+  }
+
+  // 複数番線駅の各ホーム出口（epe / epw）に、外部接続方向を保持する出発信号機を自動設置する
+  const starterSignals: TrackSignal[] = [];
+  const existingSigKey = new Set(
+    (graph.signals ?? []).map((s) => `${s.edgeId}|${s.direction}`),
+  );
+  const platEdges = graph.edges.filter((e) => e.edgeRole === "platform" && e.stationGroupId);
+  for (const pe of platEdges) {
+    const isEastHalf = pe.id.includes("-epe");
+    const isWestHalf = pe.id.includes("-epw");
+    if (!isEastHalf && !isWestHalf) continue;
+    const outerNodeId = isEastHalf ? pe.toNodeId : pe.fromNodeId;
+    const extEdges = graph.edges.filter(
+      (e) => e.id !== pe.id && (e.fromNodeId === outerNodeId || e.toNodeId === outerNodeId),
+    );
+    if (extEdges.length === 0) continue;
+
+    let canExit = false;
+    let canEnter = false;
+    for (const ext of extEdges) {
+      const al = getEdgeAllowedDirections(ext, graph.signals);
+      if (ext.fromNodeId === outerNodeId) {
+        if (al.forward) canExit = true;
+        if (al.backward) canEnter = true;
+      } else {
+        if (al.backward) canExit = true;
+        if (al.forward) canEnter = true;
+      }
+    }
+
+    const exitDir: "forward" | "backward" = isEastHalf ? "forward" : "backward";
+    const enterDir: "forward" | "backward" = isEastHalf ? "backward" : "forward";
+    const sigT = isEastHalf ? 0.82 : 0.18;
+    const pNum = pe.platformNumber ?? 1;
+
+    if (canExit && !existingSigKey.has(`${pe.id}|${exitDir}`)) {
+      starterSignals.push({
+        id: `sig-${sigSeq++}`,
+        name: `出${pNum}${isEastHalf ? "E" : "W"}`,
+        edgeId: pe.id,
+        t: sigT,
+        direction: exitDir,
+        aspectConfig: createSignalAspectConfig("3-aspect"),
+        kind: "starter",
+      });
+      existingSigKey.add(`${pe.id}|${exitDir}`);
+    }
+    if (canEnter && !existingSigKey.has(`${pe.id}|${enterDir}`)) {
+      starterSignals.push({
+        id: `sig-${sigSeq++}`,
+        name: `入${pNum}${isEastHalf ? "E" : "W"}`,
+        edgeId: pe.id,
+        t: sigT,
+        direction: enterDir,
+        aspectConfig: createSignalAspectConfig("3-aspect"),
+        kind: "shunt",
+      });
+      existingSigKey.add(`${pe.id}|${enterDir}`);
+    }
+  }
+  if (starterSignals.length > 0) {
+    graph = {
+      ...graph,
+      signals: [...(graph.signals ?? []), ...starterSignals],
     };
   }
 

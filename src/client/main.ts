@@ -3179,11 +3179,13 @@ class SujimiaApp {
         const tagLbl =
           status === "reachable"
             ? "到達可"
-            : status === "blocked_by_signal"
-              ? "信号逆向"
-              : status === "blocked_by_turnout"
-                ? "分岐逆向"
-                : "未接続";
+            : status === "blocked_by_unprotected_turnout"
+              ? "分岐信号なし"
+              : status === "blocked_by_signal"
+                ? "信号逆向"
+                : status === "blocked_by_turnout"
+                  ? "分岐逆向"
+                  : "未接続";
         const distTxt =
           entry?.distanceM !== null && entry?.distanceM !== undefined
             ? `${(entry.distanceM / 1000).toFixed(1)}km`
@@ -3235,7 +3237,17 @@ class SujimiaApp {
                                ? "reach-cell-ng"
                                : "reach-cell-warn";
                        const sym =
-                         st === "self" ? "－" : st === "reachable" ? "○" : st === "blocked_by_signal" ? "信" : st === "blocked_by_turnout" ? "岐" : "×";
+                         st === "self"
+                           ? "－"
+                           : st === "reachable"
+                             ? "○"
+                             : st === "blocked_by_unprotected_turnout"
+                               ? "無"
+                               : st === "blocked_by_signal"
+                                 ? "信"
+                                 : st === "blocked_by_turnout"
+                                   ? "岐"
+                                   : "×";
                        return `<td class="${cls}${isActive ? " reach-cell-active" : ""}">
                          <button type="button" data-matrix-from="${escapeHtml(fg.id)}" data-matrix-to="${escapeHtml(tg.id)}" title="${escapeHtml(`${fg.name} → ${tg.name}: ${e?.reasonText ?? ""}`)}">${sym}</button>
                        </td>`;

@@ -394,4 +394,70 @@ describe("渡り線・物理1線トポロジ・1単位増減・信号方向・�
     expect(matchIn?.fromNodeId).toBe(st2.centerNodes[1].id);
     expect(matchIn?.toNodeId).toBe(st1.centerNodes[1].id);
   });
+
+  it("車庫の各留置番線・入口ネックに入換信号機が自動設置され、リサイズ時も同期される", () => {
+    let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const dp = buildDepotTopology(g, {
+      id: "dp-sig",
+      name: "北車庫",
+      entryPosition: { x: 0, y: 0 },
+      stablingCapacity: 3,
+    });
+    g = dp.graph;
+    const shuntSigs = (g.signals ?? []).filter((s) => s.kind === "shunt");
+    // 入口ネック(双方向2基) + 留置3番線(各双方向2基 = 6基) = 計8基
+    expect(shuntSigs).toHaveLength(8);
+    expect(shuntSigs.some((s) => s.edgeId === "dp-sig-neck" && s.direction === "forward")).toBe(true);
+    expect(shuntSigs.some((s) => s.edgeId === "dp-sig-neck" && s.direction === "backward")).toBe(true);
+    for (let slot = 1; slot <= 3; slot++) {
+      expect(shuntSigs.some((s) => s.edgeId === `dp-sig-estab${slot}` && s.direction === "backward")).toBe(true);
+      expect(shuntSigs.some((s) => s.edgeId === `dp-sig-estab${slot}` && s.direction === "forward")).toBe(true);
+    }
+
+    // 5線へリサイズ → 入口ネック2基 + 留置5番線×2 = 計12基（旧信号は孤立残留しない）
+    const resized = resizeDepotTracks(g, "dp-sig", 5);
+    expect((resized.signals ?? []).filter((s) => s.kind === "shunt")).toHaveLength(12);
+    const edgeIds = new Set(resized.edges.map((e) => e.id));
+    expect((resized.signals ?? []).every((s) => edgeIds.has(s.edgeId))).toBe(true);
+  });
+
+  it("対向分岐（分岐方向）は手前信号なしでは進入不可、合流方向（背向）は信号なしで通行可、信号設置後は開通する", () => {
+    const base: TrackGraph = {
+      nodes: [
+        { id: "A", name: "駅A", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "J", name: "分岐J", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1 },
+        { id: "B", name: "駅B", kind: "station", position: { x: 2000, y: -120 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+        { id: "C", name: "駅C", kind: "station", position: { x: 2000, y: 120 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2 },
+      ],
+      edges: [
+        { id: "e-aj", fromNodeId: "A", toNodeId: "J", p0: { x: 0, y: 0 }, p1: { x: 350, y: 0 }, p2: { x: 650, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "e-jb", fromNodeId: "J", toNodeId: "B", p0: { x: 1000, y: 0 }, p1: { x: 1350, y: -40 }, p2: { x: 1650, y: -100 }, p3: { x: 2000, y: -120 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 800, lengthM: 1020, blockCount: 1 },
+        { id: "e-jc", fromNodeId: "J", toNodeId: "C", p0: { x: 1000, y: 0 }, p1: { x: 1350, y: 40 }, p2: { x: 1650, y: 100 }, p3: { x: 2000, y: 120 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 800, lengthM: 1020, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [],
+    };
+
+    // 信号なし: 分岐方向（A→B / A→C）は不可、合流方向（B→A / C→A）は可
+    expect(computeRoutePath(base, "A", "B")).toBeNull();
+    expect(computeRoutePath(base, "A", "C")).toBeNull();
+    expect(computeRoutePath(base, "B", "A")).not.toBeNull();
+    expect(computeRoutePath(base, "C", "A")).not.toBeNull();
+
+    const rNoSig = analyzeStationReachability(base);
+    expect(rNoSig.matrix.A.B.status).toBe("blocked_by_unprotected_turnout");
+    expect(rNoSig.matrix.A.C.status).toBe("blocked_by_unprotected_turnout");
+    expect(rNoSig.matrix.B.A.status).toBe("reachable");
+
+    // 分岐手前（e-aj forward）に信号を設置すると A→B / A→C が開通する
+    const withSig: TrackGraph = {
+      ...base,
+      signals: [
+        { id: "s-j", name: "場内J", edgeId: "e-aj", t: 0.8, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    expect(computeRoutePath(withSig, "A", "B")).not.toBeNull();
+    expect(computeRoutePath(withSig, "A", "C")).not.toBeNull();
+    expect(analyzeStationReachability(withSig).matrix.A.B.status).toBe("reachable");
+  });
 });

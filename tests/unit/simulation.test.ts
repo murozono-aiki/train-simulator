@@ -679,4 +679,79 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(tb2.status).toBe("scheduled");
     expect(tb2.limitReason).toBe("番線不一致（ワープ防止抑止）");
   });
+
+  it("無信号区間でも同一駅番線に2列車が重複進入しない", () => {
+    let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const st1 = buildStationTopology(g, { id: "s1", name: "出発", position: { x: 0, y: 0 }, trackCount: 1, km: 0, maxSpeedKmh: 90 });
+    g = st1.graph;
+    const st2 = buildStationTopology(g, { id: "s2", name: "目標", position: { x: 1600, y: 0 }, trackCount: 1, km: 1.6, maxSpeedKmh: 90 });
+    g = st2.graph;
+    g = {
+      ...g,
+      edges: [
+        ...g.edges,
+        {
+          id: "e-unsig",
+          fromNodeId: st1.eastNodes[0].id,
+          toNodeId: st2.westNodes[0].id,
+          p0: st1.eastNodes[0].position,
+          p1: { x: 550, y: 0 },
+          p2: { x: 1050, y: 0 },
+          p3: st2.westNodes[0].position,
+          tracks: 1,
+          gradePermille: 0,
+          controlSystem: "ATS",
+          maxSpeedKmh: 90,
+          minCurveRadiusM: 999999,
+          lengthM: st2.westNodes[0].position.x - st1.eastNodes[0].position.x,
+          blockCount: 2,
+          edgeRole: "mainline",
+        },
+      ],
+    };
+
+    const tt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "u1",
+          number: "1M",
+          name: "先発",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 290,
+          stops: [
+            { nodeId: st1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: st2.centerNodes[0].id, arrivalSec: 90, departureSec: 500, pass: false, platform: 1 },
+          ],
+        },
+        {
+          id: "u2",
+          number: "3M",
+          name: "後続",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 290,
+          stops: [
+            { nodeId: st1.centerNodes[0].id, arrivalSec: 40, departureSec: 40, pass: false, platform: 1 },
+            { nodeId: st2.centerNodes[0].id, arrivalSec: 130, departureSec: 500, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+
+    let s = createInitialSimulationState(demand, g, tt, 1);
+    let overlapCount = 0;
+    for (let i = 0; i < 160; i++) {
+      s = stepSimulation(s, g, 1);
+      const t1 = s.trains.find((t) => t.trainId === "u1")!;
+      const t2 = s.trains.find((t) => t.trainId === "u2")!;
+      const onS2Plat = (edgeId: string | null) => Boolean(edgeId && edgeId.startsWith("s2-ep"));
+      if (onS2Plat(t1.edgeId) && onS2Plat(t2.edgeId)) overlapCount++;
+    }
+    expect(overlapCount).toBe(0);
+  });
 });

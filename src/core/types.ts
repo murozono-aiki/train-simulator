@@ -84,7 +84,7 @@ export interface TrackSignal {
   t: number;
   direction: "forward" | "backward";
   aspectConfig: SignalAspectConfig;
-  kind?: "block" | "home" | "starter";
+  kind?: "block" | "home" | "starter" | "shunt";
 }
 
 export interface PlatformDeck {
@@ -361,6 +361,8 @@ export interface TrainRuntimeState {
   traveledEdges?: Array<{ edgeId: string; reversed: boolean; lengthM: number }>;
   /** 現在の制御対象信号現示 */
   activeSignalAspect?: SignalAspectCode;
+  /** 出発・始発から進行方向信号を通過済みか（未設置の対向分岐進入ガード用） */
+  passedSignalSinceStation?: boolean;
   /** 通過時にラッチした直近信号の制限速度 [km/h] と現示（次信号通過・停車まで保持） */
   lastPassedSignalSpeedKmh?: number;
   lastPassedSignalAspect?: SignalAspectCode;

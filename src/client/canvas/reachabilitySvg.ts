@@ -136,8 +136,9 @@ export function renderReachabilitySvg(params: RenderReachabilitySvgParams): stri
     const active = blk.fromGroupId === originGroupId || blk.toGroupId === highlightTargetGroupId;
     parts.push(`<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="#dc2626" stroke-width="${active ? 1.8 : 1.1}" stroke-dasharray="4 3" stroke-opacity="${active ? 0.95 : 0.45}" marker-end="url(#reach-arrow-blocked)"/>`);
     if (active) {
+      const lbl = blk.blockedReason === "unprotected_turnout" ? "分岐無" : "信号逆";
       parts.push(`<rect x="${(mx - 18).toFixed(1)}" y="${(my - 7).toFixed(1)}" width="36" height="14" rx="2" fill="#fbeaea" stroke="#dc2626" stroke-width="0.7"/>`);
-      parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3.5).toFixed(1)}" text-anchor="middle" font-size="8.5" fill="#9b2c2c" font-weight="700">信号逆</text>`);
+      parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3.5).toFixed(1)}" text-anchor="middle" font-size="8.5" fill="#9b2c2c" font-weight="700">${lbl}</text>`);
     }
   }
 

@@ -7,7 +7,7 @@ import {
   vecLength,
   vecNormalize,
 } from "./bezier";
-import { getEdgeAllowedDirections } from "./control";
+import { createSignalAspectConfig, getEdgeAllowedDirections } from "./control";
 import type {
   Crossover,
   NetworkConflict,
@@ -20,6 +20,7 @@ import type {
   TrackEdge,
   TrackGraph,
   TrackNode,
+  TrackSignal,
   TurnoutNumber,
 } from "./types";
 
@@ -730,21 +731,86 @@ export function buildDepotTopology(
 
   const newNodes: TrackNode[] = [entryNode];
   const newEdges: TrackEdge[] = [];
+  const newSignals: TrackSignal[] = [];
   const stablingNodes: TrackNode[] = [];
+
+  // 入口ネック（90m）＋双方向入換信号機を自動設置し、梯子分岐の対向進出・出入庫を防護する
+  const neckLen = 90;
+  const ladderRootPos = localToWorld(params.entryPosition, angle, neckLen, 0);
+  const ladderRootNode: TrackNode = {
+    id: `${params.id}-ladder`,
+    name: `${params.name}分岐元`,
+    kind: "junction",
+    position: ladderRootPos,
+    tracks: 1,
+    hasPassingSiding: false,
+    canTurnback: false,
+    km,
+    orientationRad: angle,
+    depotGroupId: params.id,
+  };
+  newNodes.push(ladderRootNode);
+  const neckEdgeId = `${params.id}-neck`;
+  newEdges.push(
+    refreshEdgeGeometry({
+      id: neckEdgeId,
+      fromNodeId: entryNode.id,
+      toNodeId: ladderRootNode.id,
+      p0: entryNode.position,
+      p1: {
+        x: entryNode.position.x + (ladderRootNode.position.x - entryNode.position.x) / 3,
+        y: entryNode.position.y + (ladderRootNode.position.y - entryNode.position.y) / 3,
+      },
+      p2: {
+        x: ladderRootNode.position.x - (ladderRootNode.position.x - entryNode.position.x) / 3,
+        y: ladderRootNode.position.y - (ladderRootNode.position.y - entryNode.position.y) / 3,
+      },
+      p3: ladderRootNode.position,
+      tracks: 1,
+      gradePermille: 0,
+      controlSystem: "ATS",
+      maxSpeedKmh: 35,
+      minCurveRadiusM: Number.POSITIVE_INFINITY,
+      lengthM: neckLen,
+      blockCount: 1,
+      edgeRole: "depot_lead",
+      depotGroupId: params.id,
+    }),
+  );
+  newSignals.push(
+    {
+      id: `${params.id}-sig-neck-in`,
+      name: `入換(入)`,
+      edgeId: neckEdgeId,
+      t: 0.5,
+      direction: "forward",
+      kind: "shunt",
+      aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 25, G: 35 } }),
+    },
+    {
+      id: `${params.id}-sig-neck-out`,
+      name: `入換(出)`,
+      edgeId: neckEdgeId,
+      t: 0.5,
+      direction: "backward",
+      kind: "shunt",
+      aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 25, G: 35 } }),
+    },
+  );
 
   // 梯子分岐（実際の鉄道車両基地と同じ斜めラダー方式: 各段が dx=260m, dy=64m なので全分岐で R > 250m を維持）
   const stepX = 260;
   const stepY = TRACK_SPACING_M;
-  let prevSpine: TrackNode = entryNode;
-  const stallEndX = cap * stepX + DEPOT_STABLING_LEN_M;
+  let prevSpine: TrackNode = ladderRootNode;
+  const stallEndX = neckLen + cap * stepX + DEPOT_STABLING_LEN_M;
 
   for (let i = 0; i < cap; i++) {
     const slot = i + 1;
     const ly = i * stepY;
 
-    let branchOrigin: TrackNode = entryNode;
+    let branchOrigin: TrackNode = ladderRootNode;
     if (i > 0) {
-      const spinePos = localToWorld(params.entryPosition, angle, i * stepX, ly);
+      const spinePos = localToWorld(params.entryPosition, angle, neckLen + i * stepX, ly);
       const spineNode: TrackNode = {
         id: `${params.id}-l${slot}`,
         name: `${params.name}分岐${slot}`,
@@ -775,7 +841,7 @@ export function buildDepotTopology(
       branchOrigin = spineNode;
     }
 
-    const stallStartX = (i + 1) * stepX;
+    const stallStartX = neckLen + (i + 1) * stepX;
     const stallStartPos = localToWorld(params.entryPosition, angle, stallStartX, ly);
     const stallEndPos = localToWorld(params.entryPosition, angle, stallEndX, ly);
 
@@ -836,9 +902,10 @@ export function buildDepotTopology(
         depotGroupId: params.id,
       }),
     );
+    const stabEdgeId = `${params.id}-estab${slot}`;
     newEdges.push(
       refreshEdgeGeometry({
-        id: `${params.id}-estab${slot}`,
+        id: stabEdgeId,
         fromNodeId: leadMidNode.id,
         toNodeId: bumperNode.id,
         p0: leadMidNode.position,
@@ -863,6 +930,28 @@ export function buildDepotTopology(
         stablingSlot: slot,
       }),
     );
+
+    // 各留置番線口に双方向入換信号機を自動設置（出庫時の対向分岐・駅ホーム衝突を防護）
+    newSignals.push(
+      {
+        id: `${params.id}-sig-s${slot}-out`,
+        name: `入換${slot}出`,
+        edgeId: stabEdgeId,
+        t: 0.08,
+        direction: "backward",
+        kind: "shunt",
+        aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
+      },
+      {
+        id: `${params.id}-sig-s${slot}-in`,
+        name: `入換${slot}入`,
+        edgeId: stabEdgeId,
+        t: 0.08,
+        direction: "forward",
+        kind: "shunt",
+        aspectConfig: createSignalAspectConfig("3-aspect", { speedLimitsKmh: { Y: 20, G: 25 } }),
+      },
+    );
   }
 
   return {
@@ -873,6 +962,7 @@ export function buildDepotTopology(
       ...graph,
       nodes: [...graph.nodes, ...newNodes],
       edges: [...graph.edges, ...newEdges],
+      signals: [...(graph.signals ?? []), ...newSignals],
       stationGroups: [...(graph.stationGroups ?? []), group],
     },
   };
@@ -901,12 +991,16 @@ export function resizeDepotTracks(
   const externalEdges = graph.edges.filter(
     (e) => e.depotGroupId !== depotGroupId && (e.fromNodeId === entryId || e.toNodeId === entryId),
   );
+  const removedEdgeIds = new Set(
+    graph.edges.filter((e) => e.depotGroupId === depotGroupId).map((e) => e.id),
+  );
   const keptNodes = graph.nodes.filter((n) => n.depotGroupId !== depotGroupId);
   const keptEdges = graph.edges.filter((e) => e.depotGroupId !== depotGroupId);
+  const keptSignals = (graph.signals ?? []).filter((s) => !removedEdgeIds.has(s.edgeId));
   const keptGroups = (graph.stationGroups ?? []).filter((g) => g.id !== depotGroupId);
 
   const rebuilt = buildDepotTopology(
-    { ...graph, nodes: keptNodes, edges: keptEdges, stationGroups: keptGroups },
+    { ...graph, nodes: keptNodes, edges: keptEdges, signals: keptSignals, stationGroups: keptGroups },
     {
       id: depotGroupId,
       name: group.name,
@@ -1175,11 +1269,28 @@ export interface ComputeRouteOptions {
   excludedEdgeIds?: Set<string>;
   penalizedEdgeIds?: Set<string>;
   ignoreSignals?: boolean;
+  /** true の場合、手前信号未設置の対向分岐も通過可能とみなす（到達診断の要因分類用） */
+  ignoreUnprotectedTurnouts?: boolean;
   enforceContinuity?: boolean;
 }
 
+function hasSignalInDirection(
+  sigByEdge: Map<string, TrackSignal[]>,
+  edgeId: string,
+  dir: "forward" | "backward",
+): boolean {
+  const list = sigByEdge.get(edgeId);
+  if (!list || list.length === 0) return false;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].direction === dir) return true;
+  }
+  return false;
+}
+
 /**
- * 信号の許可進行方向・分岐の接線連続性を考慮した有向 Dijkstra 経路探索。
+ * 信号の許可進行方向・分岐の接線連続性・対向分岐手前の信号保護を考慮した有向 Dijkstra 経路探索。
+ * 対向分岐（滑らかに分岐する出口が2本以上）は進行方向に信号を通過していないと進入不可。
+ * 合流方向（背向、出口が1本以下）は信号なしでも通過可能。
  */
 export function computeRoutePath(
   graph: TrackGraph,
@@ -1190,11 +1301,31 @@ export function computeRoutePath(
   if (fromNodeId === toNodeId) return [];
 
   const enforceCont = options.enforceContinuity ?? true;
+  const checkTurnoutProt = !options.ignoreSignals && !options.ignoreUnprotectedTurnouts && enforceCont;
+  const nodeById = new Map<string, TrackNode>();
+  for (const n of graph.nodes) nodeById.set(n.id, n);
   const edgeById = new Map<string, TrackEdge>();
-  for (const e of graph.edges) edgeById.set(e.id, e);
+  const incident = new Map<string, TrackEdge[]>();
+  const sigByEdge = new Map<string, TrackSignal[]>();
+  if (graph.signals) {
+    for (const s of graph.signals) {
+      const list = sigByEdge.get(s.edgeId);
+      if (list) list.push(s);
+      else sigByEdge.set(s.edgeId, [s]);
+    }
+  }
+  for (const e of graph.edges) {
+    edgeById.set(e.id, e);
+    const fl = incident.get(e.fromNodeId);
+    if (fl) fl.push(e);
+    else incident.set(e.fromNodeId, [e]);
+    const tl = incident.get(e.toNodeId);
+    if (tl) tl.push(e);
+    else incident.set(e.toNodeId, [e]);
+  }
 
-  // 状態キー: `${nodeId}|${incomingEdgeId}`
-  const startKey = `${fromNodeId}|`;
+  // 状態キー: `${nodeId}|${inEdgeId}|${protBit}`
+  const startKey = `${fromNodeId}||0`;
   const dist = new Map<string, number>();
   const prev = new Map<string, { prevKey: string; step: RoutePathEdge }>();
   const visited = new Set<string>();
@@ -1212,9 +1343,11 @@ export function computeRoutePath(
       }
     }
     if (curKey === null) break;
-    const sepIdx = curKey.indexOf("|");
-    const curNodeId = curKey.slice(0, sepIdx);
-    const inEdgeId = curKey.slice(sepIdx + 1);
+    const sep1 = curKey.indexOf("|");
+    const sep2 = curKey.indexOf("|", sep1 + 1);
+    const curNodeId = curKey.slice(0, sep1);
+    const inEdgeId = curKey.slice(sep1 + 1, sep2);
+    const protBit = curKey.slice(sep2 + 1) === "1" ? "1" : "0";
     if (curNodeId === toNodeId) {
       goalKey = curKey;
       break;
@@ -1231,11 +1364,36 @@ export function computeRoutePath(
       }
     }
 
-    for (const edge of graph.edges) {
+    const inc = incident.get(curNodeId) ?? [];
+
+    // 対向分岐（分岐方向）の手前信号保護チェック: 滑らかな物理出口が2本以上かつ未保護なら進入不可
+    if (checkTurnoutProt && inEdgeId && inTangent && protBit === "0") {
+      let smoothOutCount = 0;
+      for (let i = 0; i < inc.length; i++) {
+        const ce = inc[i];
+        if (ce.id === inEdgeId) continue;
+        const cRev = ce.toNodeId === curNodeId;
+        const oTanRaw = curvatureAt(ce.p0, ce.p1, ce.p2, ce.p3, cRev ? 1 : 0).tangent;
+        const oTan = cRev ? { x: -oTanRaw.x, y: -oTanRaw.y } : oTanRaw;
+        if (inTangent.x * oTan.x + inTangent.y * oTan.y >= -0.15) {
+          smoothOutCount++;
+          if (smoothOutCount >= 2) break;
+        }
+      }
+      if (smoothOutCount >= 2) continue;
+    }
+
+    const curNode = nodeById.get(curNodeId);
+    const resetAtStation = Boolean(
+      inEdgeId && curNode && (curNode.kind === "station" || curNode.kind === "depot"),
+    );
+
+    for (let i = 0; i < inc.length; i++) {
+      const edge = inc[i];
       if (options.excludedEdgeIds?.has(edge.id)) continue;
       const allowed = options.ignoreSignals
         ? { forward: true, backward: true }
-        : getEdgeAllowedDirections(edge, graph.signals);
+        : getEdgeAllowedDirections(edge, sigByEdge.get(edge.id));
 
       let nextId: string | null = null;
       let reversed = false;
@@ -1258,7 +1416,13 @@ export function computeRoutePath(
         }
       }
 
-      const nextKey = `${nextId}|${edge.id}`;
+      const dir: "forward" | "backward" = reversed ? "backward" : "forward";
+      const nextProt = hasSignalInDirection(sigByEdge, edge.id, dir)
+        ? "1"
+        : resetAtStation
+          ? "0"
+          : protBit;
+      const nextKey = `${nextId}|${edge.id}|${nextProt}`;
       if (visited.has(nextKey)) continue;
       const penalty = options.penalizedEdgeIds?.has(edge.id) ? 4.0 : 1.0;
       const alt = curDist + Math.max(1, edge.lengthM) * penalty;
@@ -1455,6 +1619,7 @@ export interface ReachableNodeResult {
 export type ReachabilityStatus =
   | "self"
   | "reachable"
+  | "blocked_by_unprotected_turnout"
   | "blocked_by_signal"
   | "blocked_by_turnout"
   | "disconnected";
@@ -1478,7 +1643,7 @@ export interface StationGraphLink {
   distanceM: number;
   reachable: boolean;
   bidirectional: boolean;
-  blockedReason?: "signal" | "turnout";
+  blockedReason?: "signal" | "turnout" | "unprotected_turnout";
 }
 
 export interface NetworkReachabilityReport {
@@ -1491,11 +1656,13 @@ export interface NetworkReachabilityReport {
 const reachabilityReportCache = new WeakMap<TrackGraph, NetworkReachabilityReport>();
 
 function buildAdjacencyIndex(graph: TrackGraph, ignoreSignals: boolean) {
+  const nodeById = new Map<string, TrackNode>();
+  for (const n of graph.nodes) nodeById.set(n.id, n);
   const edgeById = new Map<string, TrackEdge>();
   const incident = new Map<string, TrackEdge[]>();
   const allowed = new Map<string, { forward: boolean; backward: boolean }>();
-  const sigByEdge = new Map<string, NonNullable<TrackGraph["signals"]>>();
-  if (!ignoreSignals && graph.signals) {
+  const sigByEdge = new Map<string, TrackSignal[]>();
+  if (graph.signals) {
     for (const s of graph.signals) {
       const list = sigByEdge.get(s.edgeId);
       if (list) list.push(s);
@@ -1515,7 +1682,7 @@ function buildAdjacencyIndex(graph: TrackGraph, ignoreSignals: boolean) {
       ignoreSignals ? { forward: true, backward: true } : getEdgeAllowedDirections(e, sigByEdge.get(e.id)),
     );
   }
-  return { edgeById, incident, allowed };
+  return { nodeById, edgeById, incident, allowed, sigByEdge, ignoreSignals };
 }
 
 class MinHeap<T> {
@@ -1569,11 +1736,14 @@ function runReachableDijkstra(
     excludedEdgeIds?: Set<string>;
     penalizedEdgeIds?: Set<string>;
     enforceContinuity: boolean;
+    ignoreUnprotectedTurnouts?: boolean;
     stopAtGroupMap?: Map<string, string>;
     originGroupId?: string;
   },
 ): Map<string, ReachableNodeResult> {
-  const startKey = `${startNodeId}|`;
+  const checkTurnoutProt =
+    !adj.ignoreSignals && !options.ignoreUnprotectedTurnouts && options.enforceContinuity;
+  const startKey = `${startNodeId}||0`;
   const dist = new Map<string, number>();
   const prev = new Map<string, { prevKey: string; edgeId: string }>();
   const visited = new Set<string>();
@@ -1590,9 +1760,11 @@ function runReachableDijkstra(
     visited.add(curKey);
     const curDist = popped.key;
 
-    const sepIdx = curKey.indexOf("|");
-    const curNodeId = curKey.slice(0, sepIdx);
-    const inEdgeId = curKey.slice(sepIdx + 1);
+    const sep1 = curKey.indexOf("|");
+    const sep2 = curKey.indexOf("|", sep1 + 1);
+    const curNodeId = curKey.slice(0, sep1);
+    const inEdgeId = curKey.slice(sep1 + 1, sep2);
+    const protBit = curKey.slice(sep2 + 1) === "1" ? "1" : "0";
 
     if (inEdgeId) {
       if (!bestByNode.has(curNodeId)) {
@@ -1619,6 +1791,28 @@ function runReachableDijkstra(
     const inc = adj.incident.get(curNodeId);
     if (!inc) continue;
 
+    // 対向分岐（滑らかな出口2本以上）の手前に信号機がない場合は進入不可
+    if (checkTurnoutProt && inEdgeId && inTangent && protBit === "0") {
+      let smoothOutCount = 0;
+      for (let i = 0; i < inc.length; i++) {
+        const ce = inc[i];
+        if (ce.id === inEdgeId) continue;
+        const cRev = ce.toNodeId === curNodeId;
+        const oTanRaw = curvatureAt(ce.p0, ce.p1, ce.p2, ce.p3, cRev ? 1 : 0).tangent;
+        const oTan = cRev ? { x: -oTanRaw.x, y: -oTanRaw.y } : oTanRaw;
+        if (inTangent.x * oTan.x + inTangent.y * oTan.y >= -0.15) {
+          smoothOutCount++;
+          if (smoothOutCount >= 2) break;
+        }
+      }
+      if (smoothOutCount >= 2) continue;
+    }
+
+    const curNode = adj.nodeById.get(curNodeId);
+    const resetAtStation = Boolean(
+      inEdgeId && curNode && (curNode.kind === "station" || curNode.kind === "depot"),
+    );
+
     for (let i = 0; i < inc.length; i++) {
       const edge = inc[i];
       if (edge.id === inEdgeId) continue;
@@ -1643,7 +1837,13 @@ function runReachableDijkstra(
         }
       }
 
-      const nextKey = `${nextId}|${edge.id}`;
+      const dir: "forward" | "backward" = reversed ? "backward" : "forward";
+      const nextProt = hasSignalInDirection(adj.sigByEdge, edge.id, dir)
+        ? "1"
+        : resetAtStation
+          ? "0"
+          : protBit;
+      const nextKey = `${nextId}|${edge.id}|${nextProt}`;
       if (visited.has(nextKey)) continue;
       const penalty = options.penalizedEdgeIds?.has(edge.id) ? 4.0 : 1.0;
       const alt = curDist + Math.max(1, edge.lengthM) * penalty;
@@ -1747,32 +1947,59 @@ export function analyzeStationReachability(
     }
 
     const unreachableGroups = groups.filter((g) => g.id !== fromGroup.id && !bestNormal.has(g.id));
+    const bestIgnoreUnprot = new Map<string, { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }>();
     const bestNoSig = new Map<string, { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }>();
     const bestNoCont = new Map<string, { distanceM: number; fromNodeId: string; toNodeId: string; edgeIds: string[] }>();
 
     if (unreachableGroups.length > 0) {
-      const nsAdj = getNoSigAdj();
       for (const sn of startNodes) {
-        const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: true });
+        const reached = runReachableDijkstra(normalAdj, sn, {
+          enforceContinuity: true,
+          ignoreUnprotectedTurnouts: true,
+        });
         for (const [toNodeId, res] of reached.entries()) {
           const toGid = nodeToGroup.get(toNodeId);
           if (!toGid || toGid === fromGroup.id || bestNormal.has(toGid)) continue;
-          const prev = bestNoSig.get(toGid);
+          const prev = bestIgnoreUnprot.get(toGid);
           if (!prev || res.distanceM < prev.distanceM) {
-            bestNoSig.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+            bestIgnoreUnprot.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
           }
         }
       }
-      const stillUnreach = unreachableGroups.filter((g) => !bestNoSig.has(g.id));
-      if (stillUnreach.length > 0) {
+
+      const stillAfterUnprot = unreachableGroups.filter((g) => !bestIgnoreUnprot.has(g.id));
+      if (stillAfterUnprot.length > 0) {
+        const nsAdj = getNoSigAdj();
         for (const sn of startNodes) {
-          const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: false });
+          const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: true });
           for (const [toNodeId, res] of reached.entries()) {
             const toGid = nodeToGroup.get(toNodeId);
-            if (!toGid || toGid === fromGroup.id || bestNormal.has(toGid) || bestNoSig.has(toGid)) continue;
-            const prev = bestNoCont.get(toGid);
+            if (!toGid || toGid === fromGroup.id || bestNormal.has(toGid) || bestIgnoreUnprot.has(toGid)) continue;
+            const prev = bestNoSig.get(toGid);
             if (!prev || res.distanceM < prev.distanceM) {
-              bestNoCont.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+              bestNoSig.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+            }
+          }
+        }
+        const stillUnreach = stillAfterUnprot.filter((g) => !bestNoSig.has(g.id));
+        if (stillUnreach.length > 0) {
+          for (const sn of startNodes) {
+            const reached = runReachableDijkstra(nsAdj, sn, { enforceContinuity: false });
+            for (const [toNodeId, res] of reached.entries()) {
+              const toGid = nodeToGroup.get(toNodeId);
+              if (
+                !toGid ||
+                toGid === fromGroup.id ||
+                bestNormal.has(toGid) ||
+                bestIgnoreUnprot.has(toGid) ||
+                bestNoSig.has(toGid)
+              ) {
+                continue;
+              }
+              const prev = bestNoCont.get(toGid);
+              if (!prev || res.distanceM < prev.distanceM) {
+                bestNoCont.set(toGid, { distanceM: res.distanceM, fromNodeId: sn, toNodeId, edgeIds: res.edgeIds });
+              }
             }
           }
         }
@@ -1810,6 +2037,21 @@ export function analyzeStationReachability(
           bestToPlatform: tn?.platformNumber ?? tn?.stablingSlot,
           sampleEdgeIds: norm.edgeIds,
           reasonText: "到達可能（信号・分岐連続）",
+        };
+        continue;
+      }
+
+      const unprot = bestIgnoreUnprot.get(toGroup.id);
+      if (unprot) {
+        matrix[fromGroup.id][toGroup.id] = {
+          fromGroupId: fromGroup.id,
+          toGroupId: toGroup.id,
+          status: "blocked_by_unprotected_turnout",
+          distanceM: unprot.distanceM,
+          bestFromNodeId: unprot.fromNodeId,
+          bestToNodeId: unprot.toNodeId,
+          sampleEdgeIds: unprot.edgeIds,
+          reasonText: "対向分岐（分岐方向）の手前に信号機が未設置のため進入不可。分岐手前に場内・入換信号機を設置してください",
         };
         continue;
       }
@@ -1858,7 +2100,7 @@ export function analyzeStationReachability(
   }
 
   // 直接隣接リンク（他の駅/車庫を通らずに到達できるペア）
-  const collectDirectLinks = (adj: ReturnType<typeof buildAdjacencyIndex>) => {
+  const collectDirectLinks = (adj: ReturnType<typeof buildAdjacencyIndex>, ignoreUnprotectedTurnouts = false) => {
     const map = new Map<string, Map<string, number>>();
     for (const fg of groups) {
       const inner = new Map<string, number>();
@@ -1869,6 +2111,7 @@ export function analyzeStationReachability(
       for (const sn of startNodes) {
         const reached = runReachableDijkstra(adj, sn, {
           enforceContinuity: true,
+          ignoreUnprotectedTurnouts,
           stopAtGroupMap: nodeToGroup,
           originGroupId: fg.id,
         });
@@ -1884,7 +2127,7 @@ export function analyzeStationReachability(
     return map;
   };
 
-  const normDirect = collectDirectLinks(normalAdj);
+  const normDirect = collectDirectLinks(normalAdj, false);
   const directLinks: StationGraphLink[] = [];
   for (const [fg, targets] of normDirect.entries()) {
     for (const [tg, distM] of targets.entries()) {
@@ -1899,11 +2142,27 @@ export function analyzeStationReachability(
     }
   }
 
-  const noSigDirect = collectDirectLinks(getNoSigAdj());
+  const unprotDirect = collectDirectLinks(normalAdj, true);
+  const noSigDirect = collectDirectLinks(getNoSigAdj(), true);
   const blockedDirectLinks: StationGraphLink[] = [];
-  for (const [fg, targets] of noSigDirect.entries()) {
+  const blockedSeen = new Set<string>();
+  for (const [fg, targets] of unprotDirect.entries()) {
     for (const [tg, distM] of targets.entries()) {
       if (normDirect.get(fg)?.has(tg)) continue;
+      blockedSeen.add(`${fg}|${tg}`);
+      blockedDirectLinks.push({
+        fromGroupId: fg,
+        toGroupId: tg,
+        distanceM: distM,
+        reachable: false,
+        bidirectional: false,
+        blockedReason: "unprotected_turnout",
+      });
+    }
+  }
+  for (const [fg, targets] of noSigDirect.entries()) {
+    for (const [tg, distM] of targets.entries()) {
+      if (normDirect.get(fg)?.has(tg) || blockedSeen.has(`${fg}|${tg}`)) continue;
       blockedDirectLinks.push({
         fromGroupId: fg,
         toGroupId: tg,

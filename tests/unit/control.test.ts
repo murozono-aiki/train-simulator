@@ -310,4 +310,76 @@ describe("列車制御・速度制限モデル", () => {
     expect(signalAspectColor("YG")).toBe("#2563eb");
     expect(signalAspectColor("YG")).not.toBe(signalAspectColor("G"));
   });
+
+  it("合流点の手前に出発信号がない複数ホームは同一閉塞として結合され、1ホーム在線中は場内が停止(R)となる", () => {
+    // W --(場内)--> J1 --[1番線 p1 / 2番線 p2]--> J2 --> E
+    const mergeGraph: TrackGraph = {
+      nodes: [
+        { id: "W", name: "西", kind: "station", position: { x: 0, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 0 },
+        { id: "J1", name: "分", kind: "junction", position: { x: 1000, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1 },
+        { id: "P1", name: "駅1", kind: "station", position: { x: 1400, y: -80 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.4, stationGroupId: "st-m", platformNumber: 1 },
+        { id: "P2", name: "駅2", kind: "station", position: { x: 1400, y: 80 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 1.4, stationGroupId: "st-m", platformNumber: 2 },
+        { id: "J2", name: "合", kind: "junction", position: { x: 1800, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: false, km: 1.8 },
+        { id: "E", name: "東", kind: "station", position: { x: 2800, y: 0 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 2.8 },
+      ],
+      edges: [
+        { id: "e-in", fromNodeId: "W", toNodeId: "J1", p0: { x: 0, y: 0 }, p1: { x: 350, y: 0 }, p2: { x: 650, y: 0 }, p3: { x: 1000, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+        { id: "p1w", fromNodeId: "J1", toNodeId: "P1", p0: { x: 1000, y: 0 }, p1: { x: 1120, y: -30 }, p2: { x: 1280, y: -80 }, p3: { x: 1400, y: -80 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 410, blockCount: 1, edgeRole: "platform", stationGroupId: "st-m", platformNumber: 1 },
+        { id: "p1e", fromNodeId: "P1", toNodeId: "J2", p0: { x: 1400, y: -80 }, p1: { x: 1520, y: -80 }, p2: { x: 1680, y: -30 }, p3: { x: 1800, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 410, blockCount: 1, edgeRole: "platform", stationGroupId: "st-m", platformNumber: 1 },
+        { id: "p2w", fromNodeId: "J1", toNodeId: "P2", p0: { x: 1000, y: 0 }, p1: { x: 1120, y: 30 }, p2: { x: 1280, y: 80 }, p3: { x: 1400, y: 80 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 410, blockCount: 1, edgeRole: "platform", stationGroupId: "st-m", platformNumber: 2 },
+        { id: "p2e", fromNodeId: "P2", toNodeId: "J2", p0: { x: 1400, y: 80 }, p1: { x: 1520, y: 80 }, p2: { x: 1680, y: 30 }, p3: { x: 1800, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 700, lengthM: 410, blockCount: 1, edgeRole: "platform", stationGroupId: "st-m", platformNumber: 2 },
+        { id: "e-out", fromNodeId: "J2", toNodeId: "E", p0: { x: 1800, y: 0 }, p1: { x: 2150, y: 0 }, p2: { x: 2450, y: 0 }, p3: { x: 2800, y: 0 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 90, minCurveRadiusM: 999999, lengthM: 1000, blockCount: 1 },
+      ],
+      crossovers: [],
+      signals: [
+        { id: "sig-home", name: "場内", edgeId: "e-in", t: 0.7, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+
+    const trainAtP1 = {
+      trainId: "tr-p1",
+      number: "1M",
+      trainClass: "local" as const,
+      direction: "outbound" as const,
+      cars: 2,
+      status: "stopped" as const,
+      edgeId: "p1e",
+      edgeReversed: false,
+      edgeT: 0.5,
+      distanceOnEdgeM: 200,
+      km: 1.5,
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      delaySec: 0,
+      currentStopIndex: 0,
+      dwellRemainingSec: 30,
+      pacingActive: false,
+      heldByUser: false,
+      faulted: false,
+      cancelled: false,
+      effectiveStops: [],
+      actualTrail: [],
+      signalLimitKmh: 0,
+      limitReason: "",
+      position: { x: 1600, y: -40 },
+      headingRad: 0,
+      passengers: 0,
+    };
+
+    // 出発信号なし: P1 在線中は P2 側ルートも合流結合で同一閉塞扱い → 場内信号は確実に R
+    const withoutStarters = computeSignalAspects(mergeGraph, [trainAtP1], []);
+    expect(withoutStarters["sig-home"].aspect).toBe("R");
+
+    // 両ホームに出発信号（合流前）を設置 → P1 在線中でも空いている P2 側へ場内信号が開通可能
+    const withStarters: TrackGraph = {
+      ...mergeGraph,
+      signals: [
+        ...mergeGraph.signals!,
+        { id: "st-p1", name: "1出", edgeId: "p1e", t: 0.85, direction: "forward", kind: "starter", aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "st-p2", name: "2出", edgeId: "p2e", t: 0.85, direction: "forward", kind: "starter", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const withStartersAspects = computeSignalAspects(withStarters, [trainAtP1], []);
+    expect(withStartersAspects["sig-home"].aspect).not.toBe("R");
+  });
 });

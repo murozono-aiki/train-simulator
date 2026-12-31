@@ -371,6 +371,7 @@ export function createInitialSimulationState(
         legPaths,
         currentLegStepIndex: 0,
         traveledEdges: [],
+        passedSignalSinceStation: false,
       };
     });
 
@@ -803,6 +804,7 @@ export function stepSimulation(
             train.status = "running";
             train.lastPassedSignalSpeedKmh = undefined;
             train.lastPassedSignalAspect = undefined;
+            train.passedSignalSinceStation = false;
             train.actualTrail = [
               ...train.actualTrail,
               { timeSec: state.timeSec, km: train.km, nodeId: stop.nodeId },
@@ -864,6 +866,7 @@ export function stepSimulation(
         signalAspects,
         upcomingSteps[0]?.edgeId,
         upcomingSteps,
+        state.parkedTrainsets,
       );
 
       const curStepEndProg = curLegStep?.stopAtProgressM ?? edge.lengthM;
@@ -976,6 +979,26 @@ export function stepSimulation(
           train.activeSignalAspect = "R";
         }
       }
+      if (authority.obstacleStopDistM !== undefined) {
+        const maxObsMove = Math.max(0, authority.obstacleStopDistM - 4);
+        if (moveLeftM >= maxObsMove) {
+          moveLeftM = maxObsMove;
+          train.speedKmh = 0;
+          train.targetSpeedKmh = 0;
+          train.limitReason = "前方在線・同番線占有（閉塞停止）";
+          train.activeSignalAspect = "R";
+        }
+      }
+      if (authority.unprotectedTurnoutStopDistM !== undefined) {
+        const maxUTMove = Math.max(0, authority.unprotectedTurnoutStopDistM - 4);
+        if (moveLeftM >= maxUTMove) {
+          moveLeftM = maxUTMove;
+          train.speedKmh = 0;
+          train.targetSpeedKmh = 0;
+          train.limitReason = "分岐手前信号なし（進入不可）";
+          train.activeSignalAspect = "R";
+        }
+      }
 
       const latchSignalsOnEdge = (
         e: TrackEdge,
@@ -994,6 +1017,7 @@ export function stepSimulation(
             if (asp && asp.aspect !== "R") {
               train.lastPassedSignalSpeedKmh = asp.speedLimitKmh;
               train.lastPassedSignalAspect = asp.aspect;
+              train.passedSignalSinceStation = true;
             }
           }
         }
@@ -1190,6 +1214,7 @@ export function stepSimulation(
           train.speedKmh = 0;
           train.lastPassedSignalSpeedKmh = undefined;
           train.lastPassedSignalAspect = undefined;
+          train.passedSignalSinceStation = false;
           train.dwellRemainingSec = Math.max(20, arrivedStop.departureSec - state.timeSec);
         }
       }
