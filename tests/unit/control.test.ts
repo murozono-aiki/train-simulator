@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { signalAspectColor } from "../../src/client/format";
+import { autoGenerateTrackNetwork } from "../../src/core/autogen";
+import { generateProceduralDemandMap } from "../../src/core/demand";
 import {
   computeEffectiveSpeedLimitKmh,
   computeSignalAspects,
@@ -497,5 +499,102 @@ describe("列車制御・速度制限モデル", () => {
     };
     const autoAsp = computeSignalAspects(autoHomeGraph, [], []);
     expect(autoAsp["sig-auto"].aspect).toBe("YY");
+  });
+
+  it("自動生成路線で出発信号機が自己番線ロックや隣ホーム占有で誤って赤(R)にならず進行現示を開通する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const idle = computeSignalAspects(graph, [], []);
+
+    const starterOn = (edgeId: string) =>
+      graph.signals?.find((s) => s.edgeId === edgeId && s.direction === "forward");
+
+    for (const edgeId of ["st-2-epe1", "st-3-epe1", "st-4-epe1"]) {
+      const sig = starterOn(edgeId);
+      expect(sig).toBeDefined();
+      expect(idle[sig!.id].aspect).not.toBe("R");
+    }
+
+    // st-1-epe2 はアイドル時は隣接番線との相互排他（先行ID優先）で R になり得るが、列車接近時は確実に開通する
+    const sig1e2 = starterOn("st-1-epe2")!;
+    expect(sig1e2).toBeDefined();
+    const withApproach1e2 = computeSignalAspects(
+      graph,
+      [
+        {
+          trainId: "t-1e2",
+          number: "t-1e2",
+          trainClass: "local" as const,
+          direction: "outbound" as const,
+          cars: 4,
+          status: "stopped" as const,
+          edgeId: "st-1-epe2",
+          edgeReversed: false,
+          edgeT: 210 / 240,
+          distanceOnEdgeM: 210,
+          km: 0,
+          speedKmh: 0,
+          targetSpeedKmh: 0,
+          delaySec: 0,
+          currentStopIndex: 0,
+          dwellRemainingSec: 20,
+          pacingActive: false,
+          heldByUser: false,
+          faulted: false,
+          cancelled: false,
+          effectiveStops: [],
+          actualTrail: [],
+          signalLimitKmh: 0,
+          limitReason: "",
+          position: { x: 0, y: 0 },
+          headingRad: 0,
+          passengers: 0,
+        },
+      ],
+      [],
+    );
+    expect(withApproach1e2[sig1e2.id].aspect).not.toBe("R");
+
+    // st-2 1番線に発車待機中の自列車がいても出1Eは自己赤化しない
+    const mkPlatStopped = (id: string, edgeId: string, dM: number) => ({
+      trainId: id,
+      number: id,
+      trainClass: "local" as const,
+      direction: "outbound" as const,
+      cars: 4,
+      status: "stopped" as const,
+      edgeId,
+      edgeReversed: false,
+      edgeT: dM / 240,
+      distanceOnEdgeM: dM,
+      km: 0,
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      delaySec: 0,
+      currentStopIndex: 0,
+      dwellRemainingSec: 20,
+      pacingActive: false,
+      heldByUser: false,
+      faulted: false,
+      cancelled: false,
+      effectiveStops: [],
+      actualTrail: [],
+      signalLimitKmh: 0,
+      limitReason: "",
+      position: { x: 0, y: 0 },
+      headingRad: 0,
+      passengers: 0,
+    });
+    const sig2e1 = starterOn("st-2-epe1")!;
+    const withSelf = computeSignalAspects(graph, [mkPlatStopped("t-p1", "st-2-epe1", 210)], []);
+    expect(withSelf[sig2e1.id].aspect).not.toBe("R");
+
+    // 隣番線（2番線）の出発信号手前に他列車がいても1番線の出1Eは赤にならない
+    const withNeighbor = computeSignalAspects(
+      graph,
+      [mkPlatStopped("t-p1", "st-2-epe1", 210), mkPlatStopped("t-p2", "st-2-epe2", 210)],
+      [],
+    );
+    expect(withNeighbor[sig2e1.id].aspect).not.toBe("R");
   });
 });

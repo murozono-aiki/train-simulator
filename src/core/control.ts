@@ -206,6 +206,7 @@ interface EdgeSpan {
   minD: number;
   maxD: number;
   dir: "forward" | "backward";
+  postGuardOverlap?: boolean;
 }
 
 interface EdgeCrossingRef {
@@ -302,6 +303,7 @@ function buildRouteLocks(
   const platformKeys = new Set<string>();
   const crossingKeys = new Set<string>();
   const convergingEntryEdges = new Set<string>();
+  const originPlatformKey = platformKeyByEdge.get(originEdgeId);
 
   for (const sp of spans) {
     const e = edgeById.get(sp.edgeId);
@@ -313,7 +315,9 @@ function buildRouteLocks(
       }
     }
     const pKey = platformKeyByEdge.get(e.id);
-    if (pKey) platformKeys.add(pKey);
+    if (pKey && pKey !== originPlatformKey && !sp.postGuardOverlap) {
+      platformKeys.add(pKey);
+    }
 
     const xings = crossingsByEdge.get(e.id);
     if (xings) {
@@ -505,8 +509,8 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
         const sigD = guardSig.t * curEdge.lengthM;
         const span: EdgeSpan =
           curInDir === "forward"
-            ? { edgeId: curEdge.id, minD: Math.min(curEdge.lengthM, sigD + 2), maxD: curEdge.lengthM, dir: "forward" }
-            : { edgeId: curEdge.id, minD: 0, maxD: Math.max(0, sigD - 2), dir: "backward" };
+            ? { edgeId: curEdge.id, minD: Math.min(curEdge.lengthM, sigD + 2), maxD: curEdge.lengthM, dir: "forward", postGuardOverlap: true }
+            : { edgeId: curEdge.id, minD: 0, maxD: Math.max(0, sigD - 2), dir: "backward", postGuardOverlap: true };
         if (span.maxD > span.minD) extra.push(span);
         // 信号（出発信号・入換信号等）より手前へは結合しない
         continue;
@@ -591,13 +595,19 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
         visited: Set<string>,
       ) => {
         if (branches.length >= 16) return;
+        const prevEdge = edgeById.get(prevEdgeId);
+        const inTan = prevEdge ? edgeUnitTangentAtNode(prevEdge, cursorNodeId, true) : null;
         const candidates = (edgesByNode.get(cursorNodeId) ?? []).filter((e) => {
           if (e.id === prevEdgeId || visited.has(e.id)) return false;
           const allowed = allowedDirByEdge.get(e.id) ?? { forward: true, backward: true };
-          return (
-            (e.fromNodeId === cursorNodeId && allowed.forward) ||
-            (e.toNodeId === cursorNodeId && allowed.backward)
-          );
+          const canFwd = e.fromNodeId === cursorNodeId && allowed.forward;
+          const canBwd = e.toNodeId === cursorNodeId && allowed.backward;
+          if (!canFwd && !canBwd) return false;
+          if (inTan) {
+            const outTan = edgeUnitTangentAtNode(e, cursorNodeId, false);
+            if (inTan.x * outTan.x + inTan.y * outTan.y < -0.15) return false;
+          }
+          return true;
         });
 
         if (candidates.length === 0 || depth >= 8 || accumLen >= 3500) {
@@ -684,6 +694,19 @@ function getSignalTopologyCache(graph: TrackGraph): SignalTopologyCache {
       };
 
       walk(walkStartNodeId, edge.id, [], 0, 0, new Set([edge.id]));
+    }
+
+    if (branches.length > 1) {
+      const branchScore = (b: SignalBranchInfo) => {
+        let score = b.reachesDeadEnd ? 10 : 0;
+        for (const eid of b.edgeIds) {
+          const role = edgeById.get(eid)?.edgeRole;
+          if (role === "crossover") score += 4;
+          else if (role === "turnout") score += 2;
+        }
+        return score;
+      };
+      branches.sort((a, b) => branchScore(a) - branchScore(b));
     }
 
     // 閉塞内に分岐（複数進路）または行き止まりを含む信号は、種別指定なしでも自動で場内信号機相当として警戒(YY)扱いにする
@@ -1240,13 +1263,18 @@ export function computeSignalAspects(
     if (candidateBranches.length > 1) {
       const approachEdges = approachingRouteEdgesByIdx.get(i);
       if (approachEdges) {
-        const matched = candidateBranches.filter((b) => {
+        let maxOverlap = 0;
+        const overlaps = candidateBranches.map((b) => {
+          let count = 0;
           for (const eid of b.edgeIds) {
-            if (eid !== info.edge.id && approachEdges.has(eid)) return true;
+            if (eid !== info.edge.id && approachEdges.has(eid)) count++;
           }
-          return false;
+          if (count > maxOverlap) maxOverlap = count;
+          return count;
         });
-        if (matched.length > 0) candidateBranches = matched;
+        if (maxOverlap > 0) {
+          candidateBranches = candidateBranches.filter((_, idx) => overlaps[idx] === maxOverlap);
+        }
       }
     }
 

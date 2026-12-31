@@ -84,12 +84,30 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-add-wp").click();
     await expect(page.getByTestId("status-banner")).toContainText("経由地");
 
-    // 選択対象フィルタ・文字情報表示モード・下部ペイン拡大の確認
+    // 選択対象フィルタ（線路以外含む）・項目別の文字情報表示切替（表示／選択時のみ。非表示プルダウンは廃止）・下部ペイン拡大の確認
+    await expect(page.locator("#sel-label-mode")).toHaveCount(0);
+    await page.locator("#sel-select-filter").selectOption("non-track");
+    await expect(page.locator("#sel-select-filter")).toHaveValue("non-track");
     await page.locator("#sel-select-filter").selectOption("signal");
     await page.locator("#sel-select-filter").selectOption("all");
-    await page.locator("#sel-label-mode").selectOption("selected");
-    await page.locator("#sel-label-mode").selectOption("none");
-    await page.locator("#sel-label-mode").selectOption("all");
+
+    // 駅名のみ「表示」を維持し、列車・信号・線路を「選択時」へ独立切替して戻せること
+    await expect(page.locator("#btn-label-station")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#btn-label-station")).toHaveText("駅名:表示");
+    for (const [sel, short] of [
+      ["#btn-label-train", "列車"],
+      ["#btn-label-signal", "信号"],
+      ["#btn-label-track", "線路"],
+    ] as const) {
+      const btn = page.locator(sel);
+      await btn.click();
+      await expect(btn).toHaveAttribute("aria-pressed", "false");
+      await expect(btn).toHaveText(`${short}:選択時`);
+      await expect(page.locator("#btn-label-station")).toHaveAttribute("aria-pressed", "true");
+      await btn.click();
+      await expect(btn).toHaveAttribute("aria-pressed", "true");
+      await expect(btn).toHaveText(`${short}:表示`);
+    }
     await page.locator("#btn-expand-bottom").click();
     await expect(page.locator("#btn-expand-bottom")).toHaveText("標準");
     await page.locator("#btn-expand-bottom").click();

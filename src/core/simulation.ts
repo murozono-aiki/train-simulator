@@ -47,6 +47,30 @@ const RECOVERY_HOLD_REQUIRED_SEC = 120;
 const PLATFORM_STOP_MARGIN_M = 28;
 const DEPOT_BUMPER_MARGIN_M = 30;
 
+/**
+ * 物理ホームエッジ上での停止目標進行距離 [m] を算出する。
+ * 前方に出発信号機等がある場合は、信号位置の確実に手前（18m）で停止できるようクランプする。
+ */
+function computePlatformStopProgressM(
+  graph: TrackGraph,
+  edge: TrackEdge,
+  reversed: boolean,
+): number {
+  let stopProg = Math.max(0, edge.lengthM - PLATFORM_STOP_MARGIN_M);
+  const signals = graph.signals;
+  if (signals && signals.length > 0) {
+    const matchDir: "forward" | "backward" = reversed ? "backward" : "forward";
+    for (const s of signals) {
+      if (s.edgeId !== edge.id || s.direction !== matchDir) continue;
+      const sigProg = reversed ? edge.lengthM - s.t * edge.lengthM : s.t * edge.lengthM;
+      if (sigProg >= 40) {
+        stopProg = Math.min(stopProg, Math.max(20, sigProg - 18));
+      }
+    }
+  }
+  return stopProg;
+}
+
 type LegStep = {
   edgeId: string;
   reversed: boolean;
@@ -85,7 +109,7 @@ function findPlatformContinuation(
     edge: pair,
     reversed,
     toNodeId,
-    stopAtProgressM: Math.max(0, pair.lengthM - PLATFORM_STOP_MARGIN_M),
+    stopAtProgressM: computePlatformStopProgressM(graph, pair, reversed),
   };
 }
 
@@ -518,6 +542,33 @@ export function stepSimulation(
     const firstStep = leg[0];
     const nextEdge = edgeById.get(firstStep.edgeId);
     if (!nextEdge || nextEdge.edgeRole !== "platform") return false;
+    // 同一ホーム半エッジ・同一方向への続行発車（例: 出庫回送→始発列車）
+    if (nextEdge.id === arrivedEdge.id && firstStep.reversed === arrivedReversed) {
+      train.edgeId = arrivedEdge.id;
+      train.edgeReversed = arrivedReversed;
+      train.distanceOnEdgeM = arrivedReversed ? arrivedEdge.lengthM - arrivedProgM : arrivedProgM;
+      train.currentLegStepIndex = 0;
+      const opp = graph.edges.find(
+        (e) =>
+          e.id !== arrivedEdge.id &&
+          e.edgeRole === "platform" &&
+          e.stationGroupId === arrivedEdge.stationGroupId &&
+          e.platformNumber === arrivedEdge.platformNumber &&
+          (e.fromNodeId === firstStep.fromNodeId || e.toNodeId === firstStep.fromNodeId),
+      );
+      train.traveledEdges = opp
+        ? [{ edgeId: opp.id, reversed: opp.fromNodeId === firstStep.fromNodeId, lengthM: opp.lengthM }]
+        : [];
+      const lut = getCachedArcLengthTable(arrivedEdge);
+      const samp = sampleByDistance(lut, train.distanceOnEdgeM);
+      train.edgeT = samp.t;
+      train.position = samp.point;
+      train.headingRad = Math.atan2(
+        train.edgeReversed ? -samp.tangent.y : samp.tangent.y,
+        train.edgeReversed ? -samp.tangent.x : samp.tangent.x,
+      );
+      return true;
+    }
     if (
       nextEdge.id === arrivedEdge.id ||
       nextEdge.stationGroupId !== arrivedEdge.stationGroupId ||
@@ -659,7 +710,7 @@ export function stepSimulation(
         return true;
       }
       if (edge.edgeRole === "platform") {
-        const headProg = Math.max(0, edge.lengthM - PLATFORM_STOP_MARGIN_M);
+        const headProg = computePlatformStopProgressM(graph, edge, firstStep.reversed);
         train.edgeId = edge.id;
         train.edgeReversed = firstStep.reversed;
         train.distanceOnEdgeM = firstStep.reversed ? edge.lengthM - headProg : headProg;
@@ -1018,6 +1069,9 @@ export function stepSimulation(
               train.lastPassedSignalSpeedKmh = asp.speedLimitKmh;
               train.lastPassedSignalAspect = asp.aspect;
               train.passedSignalSinceStation = true;
+            } else if (train.speedKmh > 0.1) {
+              // 進行現示で進入した直後の1サブステップで信号が占有赤復帰した場合も通過済み防護フラグを維持する
+              train.passedSignalSinceStation = true;
             }
           }
         }
@@ -1198,17 +1252,29 @@ export function stepSimulation(
           }
         } else {
           // 途中駅折返しなら到着した瞬間に前照灯・向きを反転し、最後尾＝ホーム端に据え置く
+          let turnedBack = false;
           if (edge.edgeRole === "platform") {
             const arrProg = train.edgeReversed
               ? edge.lengthM - train.distanceOnEdgeM
               : train.distanceOnEdgeM;
-            applyInPlacePlatformTurnback(
+            turnedBack = applyInPlacePlatformTurnback(
               train,
               edge,
               train.edgeReversed,
               arrProg,
               train.currentStopIndex,
             );
+          }
+          if (!turnedBack) {
+            const nextLeg = train.legPaths?.[train.currentStopIndex];
+            if (
+              nextLeg &&
+              nextLeg.length > 0 &&
+              nextLeg[0].edgeId === train.edgeId &&
+              nextLeg[0].reversed === train.edgeReversed
+            ) {
+              train.currentLegStepIndex = 0;
+            }
           }
           train.status = "stopped";
           train.speedKmh = 0;

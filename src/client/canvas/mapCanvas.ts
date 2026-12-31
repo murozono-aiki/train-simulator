@@ -50,8 +50,14 @@ export type CanvasTool =
   | "pick-waypoint"
   | "delete";
 
-export type SelectTargetFilter = "all" | "track" | "station" | "signal" | "train";
-export type MapLabelMode = "all" | "selected" | "none";
+export type SelectTargetFilter = "all" | "non-track" | "track" | "station" | "signal" | "train";
+export type LabelVisibilityMode = "always" | "selected";
+export interface MapLabelSettings {
+  station: LabelVisibilityMode;
+  train: LabelVisibilityMode;
+  signal: LabelVisibilityMode;
+  track: LabelVisibilityMode;
+}
 
 export interface BuildTrackEvent {
   startSnap: SnapTarget | null;
@@ -66,7 +72,7 @@ export interface BuildTrackEvent {
 export interface MapCanvasOptions {
   tool: CanvasTool;
   selectFilter: SelectTargetFilter;
-  labelMode: MapLabelMode;
+  labelSettings: MapLabelSettings;
   buildTrackCount: number;
   buildStationTrackCount: number;
   buildStationArrangement: "island" | "side" | "none";
@@ -614,9 +620,9 @@ export class MapCanvasRenderer {
       // select モード（selectFilter で選択対象を絞り込み可能）
       this.canvas.setPointerCapture(e.pointerId);
       const filter = this.opts.selectFilter;
-      const allowSignal = filter === "all" || filter === "signal";
-      const allowTrain = filter === "all" || filter === "train";
-      const allowStation = filter === "all" || filter === "station";
+      const allowSignal = filter === "all" || filter === "non-track" || filter === "signal";
+      const allowTrain = filter === "all" || filter === "non-track" || filter === "train";
+      const allowStation = filter === "all" || filter === "non-track" || filter === "station";
       const allowTrack = filter === "all" || filter === "track";
 
       // 信号機ヒットテスト
@@ -679,11 +685,17 @@ export class MapCanvasRenderer {
       // 駅・車庫・ノード
       if (allowStation) {
         for (const node of this.latestGraph.nodes) {
-          if (filter === "station" && node.kind !== "station" && node.kind !== "depot" && !node.stationGroupId && !node.depotGroupId) {
+          if (
+            (filter === "station" || filter === "non-track") &&
+            node.kind !== "station" &&
+            node.kind !== "depot" &&
+            !node.stationGroupId &&
+            !node.depotGroupId
+          ) {
             continue;
           }
           const sp = this.worldToScreen(node.position.x, node.position.y);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" ? 18 : 11)) {
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" || filter === "non-track" ? 18 : 11)) {
             this.opts.onSelectNode(node.id);
             this.dragMode = "node";
             this.dragId = node.id;
@@ -958,8 +970,8 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 広域地名ラベル（通常表示モードのみ）
-      if (this.opts.labelMode === "all") {
+      // 広域地名ラベル（駅名「表示」モードのみ）
+      if (this.opts.labelSettings.station === "always") {
         ctx.save();
         ctx.font = `${Math.max(10.5 / this.zoom, 170)}px sans-serif`;
         ctx.fillStyle = "rgba(65, 72, 80, 0.65)";
@@ -1221,13 +1233,11 @@ export class MapCanvasRenderer {
       }
     }
 
-    // 文字情報表示モードに従ったラベル表示
+    // 文字情報表示設定（線路）に従ったラベル表示
     const showEdgeLabel =
-      this.opts.labelMode === "all"
+      this.opts.labelSettings.track === "always"
         ? isSelected || edge.minCurveRadiusM < 160 || (isCrossover && this.zoom >= 0.08)
-        : this.opts.labelMode === "selected"
-          ? isSelected
-          : false;
+        : isSelected;
     if (showEdgeLabel) {
       const midSample = lut.samples[Math.floor(lut.samples.length / 2)];
       const rText =
@@ -1367,7 +1377,6 @@ export class MapCanvasRenderer {
   }
 
   private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
-    if (this.opts.labelMode === "none") return;
     const groups = this.cachedDisplayGroups;
     const fs = Math.max(10 / this.zoom, 118);
     ctx.save();
@@ -1375,7 +1384,7 @@ export class MapCanvasRenderer {
     ctx.textAlign = "center";
 
     for (const g of groups) {
-      if (this.opts.labelMode === "selected" && g.id !== this.opts.selectedStationGroupId) {
+      if (this.opts.labelSettings.station === "selected" && g.id !== this.opts.selectedStationGroupId) {
         continue;
       }
       let text: string;
@@ -1586,9 +1595,8 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 列車ラベル（文字情報表示モードに対応）
-      const showTrainLabel =
-        this.opts.labelMode === "all" || (this.opts.labelMode === "selected" && isSelected);
+      // 列車ラベル（文字情報表示設定「列車」に対応）
+      const showTrainLabel = this.opts.labelSettings.train === "always" || isSelected;
       if (showTrainLabel) {
         const fs = Math.max(8.5 / this.zoom, 88);
         ctx.save();
@@ -1726,11 +1734,9 @@ export class MapCanvasRenderer {
         ctx.restore();
 
         const showSigLabel =
-          this.opts.labelMode === "all"
+          this.opts.labelSettings.signal === "always"
             ? isSelected || this.zoom >= 0.14
-            : this.opts.labelMode === "selected"
-              ? isSelected
-              : false;
+            : isSelected;
         if (showSigLabel) {
           const txt = `${item.fwd.name}:${signalAspectShortLabel(fwdCode)} / ${item.bwd.name}:${signalAspectShortLabel(bwdCode)}`;
           ctx.font = "bold 9px monospace";
@@ -1820,13 +1826,11 @@ export class MapCanvasRenderer {
 
       ctx.restore();
 
-      // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示モード対応）
+      // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示設定「信号」対応）
       const showSingleSigLabel =
-        this.opts.labelMode === "all"
+        this.opts.labelSettings.signal === "always"
           ? isSelected || this.zoom >= 0.14
-          : this.opts.labelMode === "selected"
-            ? isSelected
-            : false;
+          : isSelected;
       if (showSingleSigLabel) {
         const speedTxt = code === "R" ? "0" : String(aspectInfo?.speedLimitKmh ?? "");
         const txt = `${sig.name} ${signalAspectShortLabel(code)}${speedTxt}`;

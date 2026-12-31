@@ -278,6 +278,22 @@ button.active {
   margin-left: 4px;
 }
 
+.label-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  margin-left: 4px;
+  border-left: 1px solid var(--border);
+}
+
+.btn-label-toggle {
+  font-size: 0.72rem;
+  padding: 2px 6px;
+  min-height: 26px;
+  white-space: nowrap;
+}
+
 /* モバイルタブ */
 .mobile-tabs {
   display: none;

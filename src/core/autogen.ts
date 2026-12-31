@@ -835,7 +835,7 @@ export function autoGenerateTrackNetwork(demandMap: DemandMap): TrackGraph {
     }
 
     const exitDir: "forward" | "backward" = isEastHalf ? "forward" : "backward";
-    const sigT = isEastHalf ? 0.82 : 0.18;
+    const sigT = isEastHalf ? 0.96 : 0.04;
     const pNum = pe.platformNumber ?? 1;
 
     // 実物と同様、出発信号機は発車方向のみの単方向信号（背面進入可・両方向矢印表示）として設置する

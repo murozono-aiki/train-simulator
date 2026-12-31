@@ -83,7 +83,7 @@ import {
   MapCanvasRenderer,
   type BuildTrackEvent,
   type CanvasTool,
-  type MapLabelMode,
+  type MapLabelSettings,
   type SelectTargetFilter,
 } from "./canvas/mapCanvas";
 import { openAuthModal } from "./components/authModal";
@@ -119,7 +119,12 @@ class SujimiaApp {
 
   private tool: CanvasTool = "select";
   private selectFilter: SelectTargetFilter = "all";
-  private labelMode: MapLabelMode = "all";
+  private labelSettings: MapLabelSettings = {
+    station: "always",
+    train: "always",
+    signal: "always",
+    track: "always",
+  };
   private buildTrackCount = 2;
   private buildStationTrackCount = 2;
   private buildStationArrangement: "island" | "side" | "none" = "island";
@@ -747,6 +752,7 @@ class SujimiaApp {
                 <span class="tool-opts" data-tool-opts="select">
                   <select id="sel-select-filter" aria-label="選択対象フィルタ">
                     <option value="all" selected>対象: すべて</option>
+                    <option value="non-track">対象: 線路以外</option>
                     <option value="track">対象: 線路</option>
                     <option value="station">対象: 駅・車庫</option>
                     <option value="signal">対象: 信号</option>
@@ -805,11 +811,12 @@ class SujimiaApp {
                 <label class="tool-label"><input type="checkbox" id="chk-signals" checked/>信号</label>
                 <label class="tool-label"><input type="checkbox" id="chk-guides" checked/>接円</label>
                 <label class="tool-label"><input type="checkbox" id="chk-blocks" checked/>閉塞</label>
-                <select id="sel-label-mode" aria-label="文字情報表示">
-                  <option value="all" selected>文字: 通常</option>
-                  <option value="selected">文字: 選択時のみ</option>
-                  <option value="none">文字: 非表示</option>
-                </select>
+                <span class="label-toggle-group" role="group" aria-label="文字情報表示（表示／選択時のみ）">
+                  <button type="button" id="btn-label-station" class="btn-label-toggle active" data-label-key="station" aria-pressed="true" title="駅名・地名の表示切替（クリックで「選択時のみ」へ）">駅名:表示</button>
+                  <button type="button" id="btn-label-train" class="btn-label-toggle active" data-label-key="train" aria-pressed="true" title="列車情報の表示切替（クリックで「選択時のみ」へ）">列車:表示</button>
+                  <button type="button" id="btn-label-signal" class="btn-label-toggle active" data-label-key="signal" aria-pressed="true" title="信号現示文字の表示切替（クリックで「選択時のみ」へ）">信号:表示</button>
+                  <button type="button" id="btn-label-track" class="btn-label-toggle active" data-label-key="track" aria-pressed="true" title="線路・曲線情報の表示切替（クリックで「選択時のみ」へ）">線路:表示</button>
+                </span>
                 <button type="button" id="btn-zoom-in" aria-label="拡大">＋</button>
                 <button type="button" id="btn-zoom-out" aria-label="縮小">－</button>
                 <button type="button" id="btn-zoom-reset">全体</button>
@@ -958,10 +965,26 @@ class SujimiaApp {
       this.canvasRenderer?.updateOptions({ selectFilter: this.selectFilter, tool: "select" });
       this.syncToolStrip();
     });
-    this.root.querySelector("#sel-label-mode")?.addEventListener("change", (e) => {
-      this.labelMode = (e.target as HTMLSelectElement).value as MapLabelMode;
-      this.canvasRenderer?.updateOptions({ labelMode: this.labelMode });
-      this.renderCanvas();
+    const labelPrefixes: Record<keyof MapLabelSettings, { short: string; full: string }> = {
+      station: { short: "駅名", full: "駅名・地名" },
+      train: { short: "列車", full: "列車情報" },
+      signal: { short: "信号", full: "信号現示文字" },
+      track: { short: "線路", full: "線路・曲線情報" },
+    };
+    this.root.querySelectorAll<HTMLButtonElement>("[data-label-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.labelKey as keyof MapLabelSettings;
+        const next = this.labelSettings[key] === "always" ? "selected" : "always";
+        this.labelSettings = { ...this.labelSettings, [key]: next };
+        const meta = labelPrefixes[key];
+        const isAlways = next === "always";
+        btn.textContent = `${meta.short}:${isAlways ? "表示" : "選択時"}`;
+        btn.classList.toggle("active", isAlways);
+        btn.setAttribute("aria-pressed", String(isAlways));
+        btn.title = `${meta.full}の表示切替（クリックで「${isAlways ? "選択時のみ" : "表示"}」へ）`;
+        this.canvasRenderer?.updateOptions({ labelSettings: { ...this.labelSettings } });
+        this.renderCanvas();
+      });
     });
     this.root.querySelector("#btn-zoom-in")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(1.22));
     this.root.querySelector("#btn-zoom-out")?.addEventListener("click", () => this.canvasRenderer?.zoomBy(0.82));
@@ -1128,7 +1151,7 @@ class SujimiaApp {
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       selectFilter: this.selectFilter,
-      labelMode: this.labelMode,
+      labelSettings: { ...this.labelSettings },
       buildTrackCount: this.buildTrackCount,
       buildStationTrackCount: this.buildStationTrackCount,
       buildStationArrangement: this.buildStationArrangement,
@@ -1181,7 +1204,7 @@ class SujimiaApp {
     this.canvasRenderer = new MapCanvasRenderer(canvas, {
       tool: this.tool,
       selectFilter: this.selectFilter,
-      labelMode: this.labelMode,
+      labelSettings: { ...this.labelSettings },
       buildTrackCount: this.buildTrackCount,
       buildStationTrackCount: this.buildStationTrackCount,
       buildStationArrangement: this.buildStationArrangement,
@@ -1857,7 +1880,7 @@ class SujimiaApp {
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       selectFilter: this.selectFilter,
-      labelMode: this.labelMode,
+      labelSettings: { ...this.labelSettings },
       buildTrackCount: this.buildTrackCount,
       buildStationTrackCount: this.buildStationTrackCount,
       buildStationArrangement: this.buildStationArrangement,

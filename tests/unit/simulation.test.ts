@@ -755,4 +755,15 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     }
     expect(overlapCount).toBe(0);
   });
+
+  it("デフォルト自動生成マップ・ダイヤで出発信号が青になって全列車が運行完了し永久スタックしない", () => {
+    let s = createInitialSimulationState(demand, graph, timetable, 20261230);
+    for (let i = 0; i < 18; i++) {
+      s = stepSimulation(s, graph, 600);
+    }
+    const stuck = s.trains.filter((t) => t.status === "running" && t.speedKmh < 1);
+    expect(stuck.length).toBe(0);
+    expect(s.kpi.completedTrainCount).toBeGreaterThanOrEqual(6);
+    expect(s.kpi.completedTrainCount).toBe(s.trains.length);
+  });
 });
