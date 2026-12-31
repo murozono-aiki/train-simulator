@@ -1865,11 +1865,18 @@ export function evaluateControlAuthority(
           if (o.edgeId) {
             const pk = cache.platformKeyByEdge.get(o.edgeId);
             if (pk) occPlatformSet.add(pk);
-          }
-          if (o.traveledEdges) {
-            for (let ti = 0; ti < o.traveledEdges.length; ti++) {
-              const pk = cache.platformKeyByEdge.get(o.traveledEdges[ti].edgeId);
-              if (pk) occPlatformSet.add(pk);
+            const oEdge = cache.edgeById.get(o.edgeId);
+            if (oEdge && o.traveledEdges && o.traveledEdges.length > 0) {
+              const oLen = computeTrainLengthM(o.cars);
+              const oHeadProg = o.edgeReversed ? oEdge.lengthM - o.distanceOnEdgeM : o.distanceOnEdgeM;
+              let remTail = oLen - oHeadProg;
+              for (let ti = 0; ti < o.traveledEdges.length && remTail > 0; ti++) {
+                const pe = cache.edgeById.get(o.traveledEdges[ti].edgeId);
+                if (!pe) break;
+                const pkPrev = cache.platformKeyByEdge.get(pe.id);
+                if (pkPrev) occPlatformSet.add(pkPrev);
+                remTail -= pe.lengthM;
+              }
             }
           }
         }

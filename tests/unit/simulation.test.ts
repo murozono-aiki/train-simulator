@@ -766,4 +766,65 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(s.kpi.completedTrainCount).toBeGreaterThanOrEqual(6);
     expect(s.kpi.completedTrainCount).toBe(s.trains.length);
   });
+
+  it("遅延発生時、先行列車がすでにホームを抜けて次区間へ進出済みなのにホーム手前スロートで誤停止しない", () => {
+    let s = createInitialSimulationState(demand, graph, timetable, 20261230);
+    let falseThroatStops = 0;
+
+    for (let sec = 0; sec < 3600; sec++) {
+      if (sec === 900) {
+        s = triggerRandomIncident(s, graph, "PASSENGER_SURGE");
+      }
+      s = stepSimulation(s, graph, 1);
+
+      for (const tr of s.trains) {
+        if (tr.status !== "running" || !tr.edgeId || tr.speedKmh >= 5) continue;
+        if (!tr.edgeId.includes("-thw-") && !tr.edgeId.includes("-the-")) continue;
+        if (!tr.limitReason.includes("同番線占有") && !tr.limitReason.includes("停止現示")) continue;
+
+        const nextStep = tr.legPaths?.[tr.currentStopIndex]?.[(tr.currentLegStepIndex ?? 0) + 1];
+        if (!nextStep) continue;
+        const nextEdge = graph.edges.find((e) => e.id === nextStep.edgeId);
+        if (!nextEdge || nextEdge.edgeRole !== "platform" || !nextEdge.stationGroupId) continue;
+
+        // 実際にそのホーム（stationGroupId + platformNumber）上に物理的に在線している他列車がいないのに停止していないか
+        const physicallyOccupied = s.trains.some((o) => {
+          if (o.trainId === tr.trainId || o.cancelled || o.status === "scheduled" || o.status === "returned") {
+            return false;
+          }
+          if (!o.edgeId) return false;
+          const oEdge = graph.edges.find((e) => e.id === o.edgeId);
+          if (!oEdge) return false;
+          if (
+            oEdge.edgeRole === "platform" &&
+            oEdge.stationGroupId === nextEdge.stationGroupId &&
+            oEdge.platformNumber === nextEdge.platformNumber
+          ) {
+            return true;
+          }
+          const oLen = computeTrainLengthM(o.cars);
+          const oHeadProg = o.edgeReversed ? oEdge.lengthM - o.distanceOnEdgeM : o.distanceOnEdgeM;
+          let remTail = oLen - oHeadProg;
+          for (const te of o.traveledEdges ?? []) {
+            if (remTail <= 0) break;
+            const pe = graph.edges.find((e) => e.id === te.edgeId);
+            if (!pe) break;
+            if (
+              pe.edgeRole === "platform" &&
+              pe.stationGroupId === nextEdge.stationGroupId &&
+              pe.platformNumber === nextEdge.platformNumber
+            ) {
+              return true;
+            }
+            remTail -= pe.lengthM;
+          }
+          return false;
+        });
+
+        if (!physicallyOccupied) falseThroatStops++;
+      }
+    }
+
+    expect(falseThroatStops).toBe(0);
+  });
 });
