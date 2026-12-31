@@ -30,9 +30,12 @@ import {
   triggerRandomIncident,
 } from "../core/simulation";
 import {
+  addMissingDepotDeadhead,
   alignTrainsetTurnbackPlatforms,
   appendDutyTrip,
   applyClassPresetsToTrains,
+  applyConnectionProposal,
+  applyOvertakeProposal,
   applyPatternToTimetable,
   assignTrainToTrainset,
   auditTimetableWarnings,
@@ -40,24 +43,30 @@ import {
   autoResolveDepotSlotOverlaps,
   buildStationTimetable,
   changeTrainStopPlatform,
+  computeTimetableComparisonMetrics,
   computeTrainLegMargins,
   createCustomTrainSchedule,
   createTrainset,
   deletePatternGroup,
   deleteTrainsBatch,
   deleteTrainset,
+  detectOvertakeAndConnectionCandidates,
   duplicateTrainsWithInterval,
   ensureClassPresets,
   ensureTrainsets,
   evaluateTimetableKpis,
   exportStationTimetableCsv,
+  fadePatternGroupBoundaries,
   findAvailableDepotSlot,
   generatePatternPreviewTrains,
   getTrainsetDuties,
   getUnassignedTrains,
   reorderTrainInDuty,
+  replacePatternGroupClass,
+  resolveUncertainPlatforms,
   shiftTrainsBatch,
   suggestTrainNumber,
+  thinPatternGroup,
   updateClassStationRule,
   updateTrainIdentity,
   updateTrainsetSpec,
@@ -94,6 +103,7 @@ import type {
   IncidentType,
   ManualDriveMode,
   ManualOperationScope,
+  OvertakeConnectionCandidate,
   PatternTimetableRule,
   Point2D,
   RouteWaypoint,
@@ -101,16 +111,23 @@ import type {
   SignalAspectPreset,
   SimulationState,
   Timetable,
+  TimetableComparisonMetrics,
   TnetDocument,
   TrackGraph,
   TrackSignal,
   TrainClass,
   TrainSchedule,
+  TrainStop,
   TurnbackAssignmentOption,
   TurnoutNumber,
 } from "../core/types";
 import { api, type AuthCredentialMeta, type AuthUser } from "./api";
-import { extractDiagramLines, renderDiagramDynamicLayerHtml, renderDiagramSvg } from "./canvas/diagramSvg";
+import {
+  extractDiagramLines,
+  renderDiagramDragGhostHtml,
+  renderDiagramDynamicLayerHtml,
+  renderDiagramSvg,
+} from "./canvas/diagramSvg";
 import { renderBoxDutySvg } from "./canvas/boxDutySvg";
 import { renderReachabilitySvg } from "./canvas/reachabilitySvg";
 import {
@@ -142,6 +159,7 @@ import "./styles/main.css";
 
 const DRAFT_STORAGE_KEY = "sujimia_local_draft_v4";
 const UI_PREFS_STORAGE_KEY = "sujimia_ui_prefs_v1";
+const TT_BASELINE_STORAGE_KEY = "sujimia_tt_baseline_v1";
 
 type BottomTab = "diagram" | "timetable" | "dispatch" | "track";
 type WorkspaceView = "map" | "diagram" | "timetable" | "dispatch" | "track";
@@ -224,6 +242,21 @@ class SujimiaApp {
   private pendingFocusSelector: string | null = null;
   private diagramLineMode = "all";
   private diagramTimePreset: "all" | "early" | "am" | "day" | "pm" | "late" = "all";
+  private diagramSnapMode: "30s" | "60s" | "physics" = "60s";
+  private diagramShowOvertakes = true;
+  private diagramShowMarginAlerts = true;
+  private selectedOvertakeCandId: string | null = null;
+  private lastOvertakeCandidates: OvertakeConnectionCandidate[] = [];
+  private suppressNextDiagramClick = false;
+  private autoFillPlatformPolicy: "free-first" | "keep-fixed" = "free-first";
+  private autoFillPreserveManual = true;
+  private autoFillAutoPairTurnback = false;
+  private baselineSnapshot: {
+    savedAt: string;
+    label: string;
+    timetable: Timetable;
+    metrics: TimetableComparisonMetrics;
+  } | null = null;
   private selectedTrainsetId: string | null = null;
   private mobileTab: MobileTab = "map";
   private bottomCollapsed = false;
@@ -406,6 +439,7 @@ class SujimiaApp {
 
     this.restoreLocalDraft();
     this.restoreUiPrefs();
+    this.restoreBaselineSnapshot();
     this.invalidateAnalysisCache();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
 
@@ -575,6 +609,31 @@ class SujimiaApp {
       }
     } catch {
       // 不正値時は既定値を使用
+    }
+  }
+
+  private saveBaselineSnapshotToStorage() {
+    try {
+      if (!this.baselineSnapshot) {
+        localStorage.removeItem(TT_BASELINE_STORAGE_KEY);
+      } else {
+        localStorage.setItem(TT_BASELINE_STORAGE_KEY, JSON.stringify(this.baselineSnapshot));
+      }
+    } catch {
+      // 容量超過・無効環境ではメモリ保持のみ
+    }
+  }
+
+  private restoreBaselineSnapshot() {
+    try {
+      const raw = localStorage.getItem(TT_BASELINE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as typeof this.baselineSnapshot;
+      if (parsed && parsed.timetable && Array.isArray(parsed.timetable.trains) && parsed.metrics) {
+        this.baselineSnapshot = parsed;
+      }
+    } catch {
+      // 無視
     }
   }
 
@@ -1601,7 +1660,7 @@ class SujimiaApp {
                 <span class="tool-opts" data-tool-opts="select">
                   <select id="sel-select-filter" aria-label="選択対象フィルタ">
                     <option value="all" selected>対象: すべて</option>
-                    <option value="non-track">対象: 線路以外</option>
+                    <option value="non-track">対象: 線路以外（路線編集ロック）</option>
                     <option value="track">対象: 線路</option>
                     <option value="station">対象: 駅・車庫</option>
                     <option value="signal">対象: 信号</option>
@@ -1948,6 +2007,16 @@ class SujimiaApp {
       this.canvasRenderer?.updateOptions({ selectFilter: this.selectFilter, tool: "select" });
       this.saveUiPrefs();
       this.syncToolStrip();
+      if (this.isViewVisible("track")) {
+        this.renderTrackEditorPane();
+        this.dirtyPanels.track = false;
+      } else {
+        this.markPanelsDirty(["track"]);
+      }
+      this.renderCanvas();
+      if (this.selectFilter === "non-track") {
+        this.setBanner("選択対象を「線路以外」にしました。分岐点ドラッグを含む一切の路線形状編集がロックされます。", "info");
+      }
     });
     const labelPrefixes: Record<keyof MapLabelSettings, { short: string; full: string }> = {
       station: { short: "駅名", full: "駅名・地名" },
@@ -2290,6 +2359,10 @@ class SujimiaApp {
     this.root.querySelectorAll<HTMLElement>("[data-tool-opts]").forEach((el) => {
       el.classList.toggle("hidden", el.dataset.toolOpts !== this.tool);
     });
+    const sf = this.root.querySelector("#sel-select-filter") as HTMLSelectElement | null;
+    if (sf && sf.value !== this.selectFilter) {
+      sf.value = this.selectFilter;
+    }
     this.canvasRenderer?.updateOptions({
       tool: this.tool,
       selectFilter: this.selectFilter,
@@ -2797,7 +2870,12 @@ class SujimiaApp {
     this.resetSimulation();
   }
 
+  private isTrackEditingLocked(): boolean {
+    return this.tool === "select" && this.selectFilter === "non-track";
+  }
+
   private updateEdgeControlPoint(edgeId: string, which: "p1" | "p2", worldPos: Point2D) {
+    if (this.isTrackEditingLocked()) return;
     this.trackGraph = {
       ...this.trackGraph,
       edges: this.trackGraph.edges.map((e) =>
@@ -2825,6 +2903,7 @@ class SujimiaApp {
   }
 
   private moveNodeAndEndpoints(nodeId: string, worldPos: Point2D) {
+    if (this.isTrackEditingLocked()) return;
     const oldNode = this.trackGraph.nodes.find((n) => n.id === nodeId);
     if (!oldNode) return;
     const dx = worldPos.x - oldNode.position.x;
@@ -3230,6 +3309,18 @@ class SujimiaApp {
         this.diagramLineMode = "all";
       }
 
+      const activeTt = this.simState?.timetable ?? this.timetable;
+      const viewRange = this.getDiagramViewRange();
+      const overtakeCandidates = this.diagramShowOvertakes
+        ? detectOvertakeAndConnectionCandidates(this.trackGraph, activeTt, viewRange)
+        : [];
+      this.lastOvertakeCandidates = overtakeCandidates;
+      const selectedCand =
+        overtakeCandidates.find((c) => c.id === this.selectedOvertakeCandId) ?? null;
+      if (!selectedCand && this.selectedOvertakeCandId) {
+        this.selectedOvertakeCandId = null;
+      }
+
       const modeButtons = [
         { id: "all", label: "全線（分岐対応）" },
         { id: "mainline", label: plan.mainline.name },
@@ -3255,6 +3346,30 @@ class SujimiaApp {
         )
         .join("");
 
+      const proposalBarHtml = selectedCand
+        ? `<div id="diagram-overtake-proposal-bar" class="diagram-proposal-bar">
+             <span>
+               <strong>${selectedCand.kind === "overtake" ? "待避候補" : "緩急接続候補"}</strong>:
+               ${escapeHtml(selectedCand.slowNumber)}（${trainClassLabel(selectedCand.slowClass)}） ×
+               ${escapeHtml(selectedCand.fastNumber)}（${trainClassLabel(selectedCand.fastClass)}）
+               ／ 区間: ${escapeHtml(selectedCand.precedeStationName)} → ${escapeHtml(selectedCand.nextStationName)}
+             </span>
+             <div class="btn-row">
+               ${
+                 selectedCand.canOvertakeAtPrecede
+                   ? `<button type="button" id="btn-apply-overtake-prop" class="primary">直前駅（${escapeHtml(selectedCand.precedeStationName)}）で待避</button>`
+                   : ""
+               }
+               ${
+                 selectedCand.canConnectAtNext
+                   ? `<button type="button" id="btn-apply-connect-prop">次駅（${escapeHtml(selectedCand.nextStationName)}）で接続</button>`
+                   : ""
+               }
+               <button type="button" id="btn-close-overtake-prop">閉じる</button>
+             </div>
+           </div>`
+        : "";
+
       el.innerHTML = `
         <div class="diagram-toolbar">
           <div class="btn-row">
@@ -3265,16 +3380,31 @@ class SujimiaApp {
             <span style="font-size:0.72rem;color:var(--ink-muted)">時間帯:</span>
             ${timeButtons}
           </div>
+          <div class="btn-row">
+            <label class="tool-label">スナップ
+              <select id="sel-diagram-snap" aria-label="スジ図ドラッグスナップ" style="min-height:22px;padding:1px 4px;font-size:0.72rem">
+                <option value="30s" ${this.diagramSnapMode === "30s" ? "selected" : ""}>30秒</option>
+                <option value="60s" ${this.diagramSnapMode === "60s" ? "selected" : ""}>60秒</option>
+                <option value="physics" ${this.diagramSnapMode === "physics" ? "selected" : ""}>物理基準＋余裕</option>
+              </select>
+            </label>
+            <label class="tool-label"><input type="checkbox" id="chk-diagram-overtakes" ${this.diagramShowOvertakes ? "checked" : ""}/>待避・接続候補(${overtakeCandidates.length})</label>
+            <label class="tool-label"><input type="checkbox" id="chk-diagram-margin-alerts" ${this.diagramShowMarginAlerts ? "checked" : ""}/>勾配/余裕警告</label>
+          </div>
         </div>
+        ${proposalBarHtml}
         <div class="diagram-wrap" data-scroll-key="diagram-wrap">${renderDiagramSvg({
           graph: this.trackGraph,
-          timetable: this.simState?.timetable ?? this.timetable,
+          timetable: activeTt,
           sim: this.simState,
           conflicts: evalRes.conflicts,
           selectedTrainId: this.selectedTrainId,
           lineMode: this.diagramLineMode,
-          viewRange: this.getDiagramViewRange(),
+          viewRange,
           previewTrains: this.patternPreviewTrains,
+          showMarginAlerts: this.diagramShowMarginAlerts,
+          overtakeCandidates,
+          selectedOvertakeCandidateId: this.selectedOvertakeCandId,
         })}</div>
       `;
 
@@ -3290,6 +3420,52 @@ class SujimiaApp {
           this.diagramTimePreset = (btn.dataset.diagramTime ?? "all") as typeof this.diagramTimePreset;
           this.renderDiagramPane();
         });
+      });
+
+      el.querySelector("#sel-diagram-snap")?.addEventListener("change", (e) => {
+        this.diagramSnapMode = (e.target as HTMLSelectElement).value as typeof this.diagramSnapMode;
+      });
+      el.querySelector("#chk-diagram-overtakes")?.addEventListener("change", (e) => {
+        this.diagramShowOvertakes = (e.target as HTMLInputElement).checked;
+        if (!this.diagramShowOvertakes) this.selectedOvertakeCandId = null;
+        this.renderDiagramPane();
+      });
+      el.querySelector("#chk-diagram-margin-alerts")?.addEventListener("change", (e) => {
+        this.diagramShowMarginAlerts = (e.target as HTMLInputElement).checked;
+        this.renderDiagramPane();
+      });
+
+      el.querySelector("#btn-apply-overtake-prop")?.addEventListener("click", () => {
+        if (!selectedCand) return;
+        const res = applyOvertakeProposal(this.trackGraph, this.timetable, selectedCand);
+        if (!res.applied) {
+          this.setBanner(res.message, "warn");
+          return;
+        }
+        this.pushUndoSnapshot(`待避設定（${selectedCand.slowNumber}）`);
+        this.timetable = res.timetable;
+        this.selectedOvertakeCandId = null;
+        this.resetSimulation();
+        this.setBanner(res.message, "ok");
+      });
+
+      el.querySelector("#btn-apply-connect-prop")?.addEventListener("click", () => {
+        if (!selectedCand) return;
+        const res = applyConnectionProposal(this.trackGraph, this.timetable, selectedCand);
+        if (!res.applied) {
+          this.setBanner(res.message, "warn");
+          return;
+        }
+        this.pushUndoSnapshot(`緩急接続設定（${selectedCand.slowNumber}）`);
+        this.timetable = res.timetable;
+        this.selectedOvertakeCandId = null;
+        this.resetSimulation();
+        this.setBanner(res.message, "ok");
+      });
+
+      el.querySelector("#btn-close-overtake-prop")?.addEventListener("click", () => {
+        this.selectedOvertakeCandId = null;
+        this.renderDiagramPane();
       });
 
       this.bindDiagramTrainClicks(el);
@@ -3330,15 +3506,24 @@ class SujimiaApp {
     const wrapTop = wrap.scrollTop;
     const wrapLeft = wrap.scrollLeft;
     const evalRes = this.getEval();
+    const activeTt = this.simState?.timetable ?? this.timetable;
+    const viewRange = this.getDiagramViewRange();
+    const overtakeCandidates = this.diagramShowOvertakes
+      ? detectOvertakeAndConnectionCandidates(this.trackGraph, activeTt, viewRange)
+      : [];
+    this.lastOvertakeCandidates = overtakeCandidates;
     wrap.innerHTML = renderDiagramSvg({
       graph: this.trackGraph,
-      timetable: this.simState?.timetable ?? this.timetable,
+      timetable: activeTt,
       sim: this.simState,
       conflicts: evalRes.conflicts,
       selectedTrainId: this.selectedTrainId,
       lineMode: this.diagramLineMode,
-      viewRange: this.getDiagramViewRange(),
+      viewRange,
       previewTrains: this.patternPreviewTrains,
+      showMarginAlerts: this.diagramShowMarginAlerts,
+      overtakeCandidates,
+      selectedOvertakeCandidateId: this.selectedOvertakeCandId,
     });
     this.bindDiagramTrainClicks(wrap);
     wrap.scrollTop = wrapTop;
@@ -3351,7 +3536,163 @@ class SujimiaApp {
     const wrap = container.classList.contains("diagram-wrap")
       ? container
       : container.querySelector<HTMLElement>(".diagram-wrap") ?? container;
+    if (wrap.dataset.diagramBound === "1") return;
+    wrap.dataset.diagramBound = "1";
+
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const elTarget = e.target as Element | null;
+      if (elTarget?.closest("[data-overtake-cand-id]")) return;
+      const stopHandle = elTarget?.closest<SVGElement>("[data-drag-stop-idx]");
+      const lineHandle = elTarget?.closest<SVGElement>("[data-drag-train-id]");
+      const handle = stopHandle ?? lineHandle;
+      if (!handle) return;
+
+      const trainId = handle.dataset.dragTrainId;
+      if (!trainId) return;
+      const train = this.timetable.trains.find((t) => t.id === trainId);
+      if (!train || train.stops.length < 2) return;
+
+      const svg = wrap.querySelector<SVGSVGElement>("#diagram-svg");
+      const previewLayer = wrap.querySelector<SVGGElement>("#diagram-preview-layer");
+      if (!svg || !previewLayer) return;
+
+      const minT = Number(svg.dataset.minT);
+      const maxT = Number(svg.dataset.maxT);
+      const plotW = Number(svg.dataset.plotW);
+      if (!Number.isFinite(minT) || !Number.isFinite(maxT) || !Number.isFinite(plotW) || plotW <= 0) return;
+
+      const svgRect = svg.getBoundingClientRect();
+      const svgWidth = Number(svg.getAttribute("width")) || svgRect.width || 1;
+      const stopIdx = stopHandle ? Number(stopHandle.dataset.dragStopIdx) : null;
+      const startClientX = e.clientX;
+      const origPreviewHtml = previewLayer.innerHTML;
+      const legMargins = stopIdx !== null && stopIdx > 0 ? computeTrainLegMargins(this.trackGraph, train) : [];
+      const physTargetArrSec =
+        stopIdx !== null && stopIdx > 0 && legMargins[stopIdx - 1]
+          ? train.stops[stopIdx - 1].departureSec + Math.round(legMargins[stopIdx - 1].basePhysicsSec * 1.1)
+          : null;
+
+      let dragged = false;
+      let lastDeltaSec = 0;
+      let snappedByPhysics = false;
+
+      const onMove = (me: PointerEvent) => {
+        const dxPx = me.clientX - startClientX;
+        if (!dragged && Math.abs(dxPx) < 5) return;
+        dragged = true;
+
+        const dxSvg = dxPx * (svgWidth / Math.max(1, svgRect.width));
+        const rawDelta = (dxSvg / plotW) * (maxT - minT);
+
+        let deltaSec = 0;
+        snappedByPhysics = false;
+        if (this.diagramSnapMode === "30s") {
+          deltaSec = Math.round(rawDelta / 30) * 30;
+        } else if (this.diagramSnapMode === "60s") {
+          deltaSec = Math.round(rawDelta / 60) * 60;
+        } else {
+          if (stopIdx !== null && physTargetArrSec !== null) {
+            const origArr = train.stops[stopIdx].arrivalSec;
+            const candArr = origArr + rawDelta;
+            if (Math.abs(candArr - physTargetArrSec) <= 90) {
+              deltaSec = Math.round(physTargetArrSec - origArr);
+              snappedByPhysics = true;
+            } else {
+              deltaSec = Math.round(rawDelta / 30) * 30;
+            }
+          } else {
+            deltaSec = Math.round(rawDelta / 30) * 30;
+          }
+        }
+
+        if (deltaSec === lastDeltaSec) return;
+        lastDeltaSec = deltaSec;
+
+        // ドラッグ中は #diagram-preview-layer のみ差分更新（detectNetworkConflicts は実行しない）
+        const ghostStops: TrainStop[] = train.stops.map((s, idx) => {
+          const applyHere =
+            stopIdx === null || idx === stopIdx || (this.cascadeTimeEdit && idx > stopIdx);
+          if (!applyHere) return s;
+          return {
+            ...s,
+            arrivalSec: Math.max(3 * 3600, Math.min(26 * 3600, s.arrivalSec + deltaSec)),
+            departureSec: Math.max(3 * 3600, Math.min(26 * 3600, s.departureSec + deltaSec)),
+          };
+        });
+        const sign = deltaSec >= 0 ? "+" : "";
+        const anchorStop = ghostStops[stopIdx ?? 0];
+        const snapNote = snappedByPhysics ? " [物理+10%]" : "";
+        const labelText = `${train.number} ${formatHm(anchorStop.departureSec)} (${sign}${deltaSec}s${snapNote})`;
+        previewLayer.innerHTML = renderDiagramDragGhostHtml({
+          graph: this.trackGraph,
+          timetable: this.timetable,
+          ghostStops,
+          lineMode: this.diagramLineMode,
+          viewRange: this.getDiagramViewRange(),
+          labelText,
+        });
+      };
+
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (dragged && lastDeltaSec !== 0) {
+          this.suppressNextDiagramClick = true;
+          this.pushUndoSnapshot(`スジ図ドラッグ調整（${train.number}）`);
+          if (stopIdx === null) {
+            this.timetable = shiftTrainsBatch(this.timetable, [train.id], lastDeltaSec);
+          } else {
+            const orig = train.stops[stopIdx];
+            const nextArr = Math.max(3 * 3600, Math.min(26 * 3600, orig.arrivalSec + lastDeltaSec));
+            const nextDep = Math.max(3 * 3600, Math.min(26 * 3600, orig.departureSec + lastDeltaSec));
+            const patch = orig.pass
+              ? { pass: true, passTimeSpecified: true, arrivalSec: nextArr, departureSec: nextArr }
+              : { arrivalSec: nextArr, departureSec: nextDep };
+            this.timetable = updateTrainStopTimes(this.timetable, train.id, stopIdx, patch, this.cascadeTimeEdit);
+          }
+          this.selectedTrainId = train.id;
+          this.resetSimulation();
+          const sign = lastDeltaSec >= 0 ? "+" : "";
+          const snapLbl =
+            this.diagramSnapMode === "30s"
+              ? "30秒"
+              : this.diagramSnapMode === "60s"
+                ? "60秒"
+                : snappedByPhysics
+                  ? "物理基準＋余裕"
+                  : "物理(30秒)";
+          this.setBanner(
+            `スジ図ドラッグで ${train.number} を ${sign}${lastDeltaSec}秒 調整しました（スナップ: ${snapLbl}）。`,
+            "ok",
+          );
+        } else if (dragged) {
+          previewLayer.innerHTML = origPreviewHtml;
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+
     wrap.addEventListener("click", (e) => {
+      if (this.suppressNextDiagramClick) {
+        this.suppressNextDiagramClick = false;
+        return;
+      }
+      const candTarget = (e.target as Element | null)?.closest<SVGElement>("[data-overtake-cand-id]");
+      if (candTarget) {
+        const cid = candTarget.dataset.overtakeCandId ?? null;
+        this.selectedOvertakeCandId = this.selectedOvertakeCandId === cid ? null : cid;
+        const found = this.lastOvertakeCandidates.find((c) => c.id === cid);
+        if (found) this.selectedTrainId = found.slowTrainId;
+        this.refreshSelectedHighlightOnly();
+        this.renderCanvas();
+        this.renderDiagramPane();
+        return;
+      }
       const target = (e.target as Element | null)?.closest<SVGElement>("[data-train-id]");
       if (!target) return;
       this.selectedTrainId = target.dataset.trainId ?? null;
@@ -3359,6 +3700,91 @@ class SujimiaApp {
       this.markPanelsDirty(["timetable"]);
       this.renderCanvas();
       this.refreshDiagramSvgOnly();
+    });
+  }
+
+  private buildTimetableCompareBarHtml(): string {
+    const cur = computeTimetableComparisonMetrics(
+      this.demandMap,
+      this.trackGraph,
+      this.timetable,
+      this.getEval(),
+      this.getDiagnostics(),
+    );
+    if (!this.baselineSnapshot) {
+      return `
+        <div id="tt-compare-bar" class="tt-compare-bar">
+          <span>ダイヤ案比較（Before / After）: 改正前の基準案を保存すると編成数・警告数・達成率の差分比較と差し戻しが可能です。</span>
+          <div class="btn-row">
+            <button type="button" id="btn-tt-save-baseline">基準案を保存</button>
+          </div>
+        </div>
+      `;
+    }
+    const base = this.baselineSnapshot.metrics;
+    const fmtDiff = (after: number, before: number, lowerIsBetter: boolean, unit = "") => {
+      const d = after - before;
+      if (d === 0) return `<span>(±0)</span>`;
+      const better = lowerIsBetter ? d < 0 : d > 0;
+      const cls = better ? "compare-diff-better" : "compare-diff-worse";
+      return `<span class="${cls}">(${d > 0 ? "+" : ""}${d}${unit})</span>`;
+    };
+    const warnTip = `時隔:${cur.warnings.headway} 番線:${cur.warnings.platform} 折返:${cur.warnings.turnback} 物理:${cur.warnings.physics} 未確定:${cur.warnings.uncertainPlatform}`;
+    return `
+      <div id="tt-compare-bar" class="tt-compare-bar">
+        <div class="tt-compare-metrics">
+          <strong>比較中（基準: ${escapeHtml(this.baselineSnapshot.savedAt)}）</strong>
+          <span class="tt-compare-chip">列車 ${base.trainCount}→${cur.trainCount} ${fmtDiff(cur.trainCount, base.trainCount, false)}</span>
+          <span class="tt-compare-chip">必要編成 ${base.requiredFleetCount}→${cur.requiredFleetCount} ${fmtDiff(cur.requiredFleetCount, base.requiredFleetCount, true)}</span>
+          <span class="tt-compare-chip" title="${escapeHtml(warnTip)}">警告 ${base.warnings.total}→${cur.warnings.total} ${fmtDiff(cur.warnings.total, base.warnings.total, true)}</span>
+          <span class="tt-compare-chip">時間達成 ${base.travelTimeAchieveRate}%→${cur.travelTimeAchieveRate}% ${fmtDiff(cur.travelTimeAchieveRate, base.travelTimeAchieveRate, false, "%")}</span>
+          <span class="tt-compare-chip">輸送達成 ${base.transportAchieveRate}%→${cur.transportAchieveRate}% ${fmtDiff(cur.transportAchieveRate, base.transportAchieveRate, false, "%")}</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-tt-save-baseline">基準案を更新</button>
+          <button type="button" id="btn-tt-rollback-baseline" class="danger">基準案へ差し戻す</button>
+          <button type="button" id="btn-tt-clear-baseline">比較解除</button>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindTimetableCompareBar(el: HTMLElement) {
+    el.querySelector("#btn-tt-save-baseline")?.addEventListener("click", () => {
+      const metrics = computeTimetableComparisonMetrics(
+        this.demandMap,
+        this.trackGraph,
+        this.timetable,
+        this.getEval(),
+        this.getDiagnostics(),
+      );
+      const now = new Date();
+      const stamp = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+      this.baselineSnapshot = {
+        savedAt: stamp,
+        label: `基準案 (${stamp})`,
+        timetable: structuredClone(this.timetable),
+        metrics,
+      };
+      this.saveBaselineSnapshotToStorage();
+      this.renderTimetablePane();
+      this.setBanner(`現在のダイヤ（${metrics.trainCount}本・必要${metrics.requiredFleetCount}編成・警告${metrics.warnings.total}件）を基準案として保存しました。`, "ok");
+    });
+
+    el.querySelector("#btn-tt-rollback-baseline")?.addEventListener("click", () => {
+      if (!this.baselineSnapshot) return;
+      this.pushUndoSnapshot("基準案へ差し戻し");
+      this.timetable = structuredClone(this.baselineSnapshot.timetable);
+      this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
+      this.resetSimulation();
+      this.setBanner(`基準案（${this.baselineSnapshot.savedAt}保存）へダイヤを差し戻しました。`, "ok");
+    });
+
+    el.querySelector("#btn-tt-clear-baseline")?.addEventListener("click", () => {
+      this.baselineSnapshot = null;
+      this.saveBaselineSnapshotToStorage();
+      this.renderTimetablePane();
+      this.setBanner("ダイヤ比較スナップショットを解除しました。", "info");
     });
   }
 
@@ -3577,7 +4003,7 @@ class SujimiaApp {
                 marginCell = `<span class="num" style="color:${col};font-size:0.7rem" title="前駅からの設定所要 ${m.scheduledSec}秒 / 物理基準 ${m.basePhysicsSec}秒">${sign}${m.marginSec}s (${sign}${m.marginPct}%)</span>`;
               }
               return `<tr>
-                <td>${escapeHtml(node?.name ?? s.nodeId)}${s.switchback ? ` <span class="status-tag warn" title="スイッチバック折返し停車（通過不可）">[SB⇄]</span>` : ""}${node?.kind === "depot" ? ` [車庫${node.stablingSlot ? ` ${node.stablingSlot}番` : ""}]` : ""}</td>
+                <td>${escapeHtml(node?.name ?? s.nodeId)}${s.switchback ? ` <span class="status-tag warn" title="スイッチバック折返し停車（通過不可）">[SB⇄]</span>` : ""}${s.platformUncertain ? ` <span class="status-tag warn" data-uncertain-plat="1" title="OuDia取込時は番線情報がないため仮割当です">未確定番線</span>` : ""}${s.manuallyPinned ? ` <span title="手入力固定時刻（手入力・SB保護ON時は以降自動で維持）" style="font-size:0.68rem;color:var(--accent)">📌</span>` : ""}${node?.kind === "depot" ? ` [車庫${node.stablingSlot ? ` ${node.stablingSlot}番` : ""}]` : ""}</td>
                 <td>${arrCell}</td>
                 <td>${depCell}</td>
                 <td style="text-align:center">${marginCell}</td>
@@ -3668,9 +4094,22 @@ class SujimiaApp {
         ? warpConflicts.filter((c) => c.trainIds.includes(selectedTrain.id))
         : [];
       const batchCount = this.selectedBatchTrainIds.size;
+      const uncertainPlatCount = this.timetable.trains.reduce(
+        (sum, tr) => sum + tr.stops.filter((s) => s.platformUncertain).length,
+        0,
+      );
 
       el.innerHTML = `
         ${subtabHtml}
+        ${this.buildTimetableCompareBarHtml()}
+        ${
+          uncertainPlatCount > 0
+            ? `<div class="warning-box" style="margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
+                 <span>OuDia取込による未確定番線（複数番線駅）が <strong>${uncertainPlatCount}</strong> 箇所あります。</span>
+                 <button type="button" id="btn-resolve-uncertain-plats" class="primary" style="min-height:24px;padding:1px 8px">未確定番線を自動補完</button>
+               </div>`
+            : ""
+        }
         ${
           diagnostics.length > 0
             ? `<div class="diag-bar ${errDiagCount > 0 ? "is-error" : "is-warn"}">
@@ -3778,10 +4217,22 @@ class SujimiaApp {
             </div>
             ${
               selectedTrain && idDraft
-                ? `<div class="btn-row" style="margin-bottom:5px">
-                     <label class="tool-label">列車番号 <input type="text" id="inp-edit-tr-num" value="${escapeHtml(idDraft.number)}" style="width:76px;min-height:24px;padding:1px 4px"/></label>
-                     <label class="tool-label">割当編成 <select id="sel-edit-tr-set" style="min-height:24px;padding:1px 4px">${assignOptions}</select></label>
-                     <button type="button" id="btn-apply-tr-id" style="min-height:24px;padding:1px 8px">番号・割当更新</button>
+                ? `<div class="btn-row" style="margin-bottom:5px;justify-content:space-between">
+                     <div class="btn-row">
+                       <label class="tool-label">列車番号 <input type="text" id="inp-edit-tr-num" value="${escapeHtml(idDraft.number)}" style="width:76px;min-height:24px;padding:1px 4px"/></label>
+                       <label class="tool-label">割当編成 <select id="sel-edit-tr-set" style="min-height:24px;padding:1px 4px">${assignOptions}</select></label>
+                       <button type="button" id="btn-apply-tr-id" style="min-height:24px;padding:1px 8px">番号・割当更新</button>
+                     </div>
+                     <div class="btn-row" style="font-size:0.71rem">
+                       <label class="tool-label">以降自動:
+                         <select id="sel-autofill-plat-policy" aria-label="自動補完の番線方針" style="min-height:22px;padding:1px 4px;font-size:0.71rem">
+                           <option value="free-first" ${this.autoFillPlatformPolicy === "free-first" ? "selected" : ""}>空き番線優先</option>
+                           <option value="keep-fixed" ${this.autoFillPlatformPolicy === "keep-fixed" ? "selected" : ""}>番線固定</option>
+                         </select>
+                       </label>
+                       <label class="tool-label"><input type="checkbox" id="chk-autofill-preserve" ${this.autoFillPreserveManual ? "checked" : ""}/>手入力・SB保護</label>
+                       <label class="tool-label"><input type="checkbox" id="chk-autofill-pair" ${this.autoFillAutoPairTurnback ? "checked" : ""}/>折返し自動ペア</label>
+                     </div>
                    </div>
                    <div data-scroll-key="stop-table" class="panel-scroll-box">
                      <table class="ledger-table">
@@ -3828,7 +4279,26 @@ class SujimiaApp {
       `;
 
       this.bindTimetableSubTabButtons(el);
+      this.bindTimetableCompareBar(el);
       this.bindAutoAlignTurnbackButton(el);
+
+      el.querySelector("#btn-resolve-uncertain-plats")?.addEventListener("click", () => {
+        this.pushUndoSnapshot("未確定番線の自動補完");
+        const res = resolveUncertainPlatforms(this.trackGraph, this.timetable);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(`未確定番線 ${res.resolvedStops} 箇所（${res.affectedTrains}本）を空き番線・方向基準で自動補完しました。`, "ok");
+      });
+
+      el.querySelector("#sel-autofill-plat-policy")?.addEventListener("change", (e) => {
+        this.autoFillPlatformPolicy = (e.target as HTMLSelectElement).value as typeof this.autoFillPlatformPolicy;
+      });
+      el.querySelector("#chk-autofill-preserve")?.addEventListener("change", (e) => {
+        this.autoFillPreserveManual = (e.target as HTMLInputElement).checked;
+      });
+      el.querySelector("#chk-autofill-pair")?.addEventListener("change", (e) => {
+        this.autoFillAutoPairTurnback = (e.target as HTMLInputElement).checked;
+      });
 
       const ctClassEl = el.querySelector("#ct-class") as HTMLSelectElement;
       const ctStartEl = el.querySelector("#ct-start") as HTMLSelectElement;
@@ -4070,12 +4540,15 @@ class SujimiaApp {
         if (!selectedTrain) return;
         this.pushUndoSnapshot(`時刻・ホーム自動入力（${selectedTrain.number}）`);
         const res = autoFillTrainFromStop(this.trackGraph, this.timetable, selectedTrain.id, 0, {
-          autoAssignPlatforms: true,
+          platformPolicy: this.autoFillPlatformPolicy,
+          preserveManualAndSwitchback: this.autoFillPreserveManual,
+          autoPairTurnback: this.autoFillAutoPairTurnback,
         });
         this.timetable = res.timetable;
         this.resetSimulation();
+        const pairNote = res.pairedTrainNumber ? `／折返し編成自動ペア: ${res.pairedTrainNumber}` : "";
         this.setBanner(
-          `列車 ${selectedTrain.number} の発着・通過時刻（${res.updatedStops}駅）と空きホーム（変更${res.reassignedPlatforms}件）を自動入力しました。`,
+          `列車 ${selectedTrain.number} の発着・通過時刻（${res.updatedStops}駅）とホーム（変更${res.reassignedPlatforms}件）を自動入力しました${pairNote}。`,
           "ok",
         );
       });
@@ -4086,12 +4559,15 @@ class SujimiaApp {
           const idx = Number(btn.dataset.autofillFrom);
           this.pushUndoSnapshot(`途中駅以降自動入力（${selectedTrain.number}）`);
           const res = autoFillTrainFromStop(this.trackGraph, this.timetable, selectedTrain.id, idx, {
-            autoAssignPlatforms: true,
+            platformPolicy: this.autoFillPlatformPolicy,
+            preserveManualAndSwitchback: this.autoFillPreserveManual,
+            autoPairTurnback: this.autoFillAutoPairTurnback,
           });
           this.timetable = res.timetable;
           this.resetSimulation();
+          const pairNote = res.pairedTrainNumber ? `／折返し編成自動ペア: ${res.pairedTrainNumber}` : "";
           this.setBanner(
-            `列車 ${selectedTrain.number} の${idx + 1}駅目以降 ${res.updatedStops} 駅の時刻と空きホーム（変更${res.reassignedPlatforms}件）を自動入力しました。`,
+            `列車 ${selectedTrain.number} の${idx + 1}駅目以降 ${res.updatedStops} 駅の時刻とホーム（変更${res.reassignedPlatforms}件）を自動入力しました${pairNote}。`,
             "ok",
           );
         });
@@ -4415,6 +4891,14 @@ class SujimiaApp {
           <td class="num">${formatHm(p.minDep)}〜${formatHm(p.maxDep)}</td>
           <td class="action-cell">
             <button type="button" data-pat-edit="${escapeHtml(p.id)}">再読込</button>
+            <button type="button" data-pat-thin="${escapeHtml(p.id)}" title="2本に1本を残して間引き">2本に1本間引き</button>
+            <select data-pat-cls-sel="${escapeHtml(p.id)}" aria-label="置換先種別" style="min-height:22px;padding:1px 3px;font-size:0.7rem">
+              <option value="local" ${p.cls === "local" ? "selected" : ""}>普通</option>
+              <option value="rapid" ${p.cls === "rapid" ? "selected" : ""}>快速</option>
+              <option value="express" ${p.cls === "express" ? "selected" : ""}>特急</option>
+            </select>
+            <button type="button" data-pat-cls-apply="${escapeHtml(p.id)}">種別置換</button>
+            <button type="button" data-pat-fade="${escapeHtml(p.id)}" title="フォームの初回〜最終発車時刻外を整理">境界整理</button>
             <button type="button" data-pat-del="${escapeHtml(p.id)}" class="danger">グループ削除</button>
           </td>
         </tr>`,
@@ -4426,6 +4910,7 @@ class SujimiaApp {
 
     el.innerHTML = `
       ${subtabHtml}
+      ${this.buildTimetableCompareBarHtml()}
       <div class="stack-split">
         <div class="panel-section">
           <h3>パターンダイヤ生成・一括展開</h3>
@@ -4481,6 +4966,7 @@ class SujimiaApp {
     `;
 
     this.bindTimetableSubTabButtons(el);
+    this.bindTimetableCompareBar(el);
     const startSel = el.querySelector("#pat-start") as HTMLSelectElement;
     const endSel = el.querySelector("#pat-end") as HTMLSelectElement;
     startSel.value = this.patternDraft.startNodeId;
@@ -4568,6 +5054,45 @@ class SujimiaApp {
           lastDepSec: info.maxDep,
         };
         this.renderTimetablePane();
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-pat-thin]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.patThin!;
+        this.pushUndoSnapshot(`パターン間引き（${pid}）`);
+        const res = thinPatternGroup(this.timetable, pid, 2);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(`パターングループ「${pid}」を2本に1本間引きしました（${res.removedCount}本削減）。`, "ok");
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-pat-cls-apply]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.patClsApply!;
+        const sel = el.querySelector<HTMLSelectElement>(`[data-pat-cls-sel="${CSS.escape(pid)}"]`);
+        const nextCls = (sel?.value ?? "rapid") as TrainClass;
+        this.pushUndoSnapshot(`パターン種別置換（${pid}→${trainClassLabel(nextCls)}）`);
+        const res = replacePatternGroupClass(this.trackGraph, this.timetable, pid, nextCls);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(`パターングループ「${pid}」の ${res.updatedCount} 本を「${trainClassLabel(nextCls)}」へ一括置換しました。`, "ok");
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>("[data-pat-fade]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.patFade!;
+        const rule = readDraft();
+        this.pushUndoSnapshot(`パターン境界整理（${pid}）`);
+        const res = fadePatternGroupBoundaries(this.timetable, pid, rule.firstDepSec, rule.lastDepSec);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(
+          `パターングループ「${pid}」の ${formatHm(rule.firstDepSec)}〜${formatHm(rule.lastDepSec)} 境界外列車 ${res.removedCount} 本を整理しました。`,
+          "ok",
+        );
       });
     });
 
@@ -4722,6 +5247,14 @@ class SujimiaApp {
     const dutyDiags = diagnostics.filter((d) => d.kind === "duty_continuity" || d.kind === "turnback");
     const trainsets = ensureTrainsets(this.trackGraph, this.timetable);
     const unassigned = getUnassignedTrains(this.trackGraph, this.timetable);
+    const metrics = computeTimetableComparisonMetrics(
+      this.demandMap,
+      this.trackGraph,
+      this.timetable,
+      this.getEval(),
+      diagnostics,
+    );
+    const tsById = new Map(trainsets.map((ts) => [ts.id, ts]));
     const activeTrId = this.boxSelectedTrainId ?? this.selectedTrainId;
     const activeTr = this.timetable.trains.find((t) => t.id === activeTrId) ?? null;
 
@@ -4746,11 +5279,37 @@ class SujimiaApp {
       )
       .join("");
 
+    const depotGapButtons = [
+      ...metrics.missingOutboundDepotIds.map((tsId) => {
+        const lbl = tsById.get(tsId)?.dutyNumber ?? tsId;
+        return `<button type="button" data-fix-depot-out="${escapeHtml(tsId)}" style="min-height:22px;padding:1px 6px;font-size:0.7rem">${escapeHtml(lbl)} 出庫回送追加</button>`;
+      }),
+      ...metrics.missingInboundDepotIds.map((tsId) => {
+        const lbl = tsById.get(tsId)?.dutyNumber ?? tsId;
+        return `<button type="button" data-fix-depot-in="${escapeHtml(tsId)}" style="min-height:22px;padding:1px 6px;font-size:0.7rem">${escapeHtml(lbl)} 入庫回送追加</button>`;
+      }),
+    ].join("");
+
     el.innerHTML = `
       ${subtabHtml}
+      ${this.buildTimetableCompareBarHtml()}
+      <div id="box-duty-fleet-summary" class="box-fleet-summary">
+        <span>必要編成数(ピーク): <strong>${metrics.requiredFleetCount}</strong>編成（最大同時在線 ${metrics.maxSimultaneousTrains}本）</span>
+        <span>割当済稼働編成: <strong>${metrics.assignedTrainsetCount}</strong> / 全${trainsets.length}編成</span>
+        <span>未割当スジ: <strong>${metrics.unassignedTrainCount}</strong>本</span>
+        <span>出庫欠損: <strong>${metrics.missingOutboundDepotIds.length}</strong>件 ／ 入庫欠損: <strong>${metrics.missingInboundDepotIds.length}</strong>件</span>
+        <span class="status-tag ${dutyDiags.length > 0 ? "warn" : "ok"}">運用警告 ${dutyDiags.length}件</span>
+      </div>
+      ${
+        depotGapButtons
+          ? `<div id="box-duty-depot-gaps" class="box-depot-gaps">
+               <strong>出庫/入庫回送の欠損補完:</strong>
+               ${depotGapButtons}
+             </div>`
+          : ""
+      }
       <div class="btn-row" style="margin-bottom:6px;justify-content:space-between">
         <span style="font-size:0.74rem;color:var(--ink-muted)">帯グラフ（箱ダイヤ）をクリックして列車を選択し、運用編成を付け替えできます（赤枠: 駅不一致/時刻逆転、橙枠: 番線不一致/折返し不足）</span>
-        <span class="status-tag ${dutyDiags.length > 0 ? "warn" : "ok"}">運用警告 ${dutyDiags.length}件</span>
       </div>
       ${
         activeTr
@@ -4782,6 +5341,35 @@ class SujimiaApp {
     `;
 
     this.bindTimetableSubTabButtons(el);
+    this.bindTimetableCompareBar(el);
+    el.querySelectorAll<HTMLButtonElement>("[data-fix-depot-out]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tsId = btn.dataset.fixDepotOut!;
+        const res = addMissingDepotDeadhead(this.trackGraph, this.timetable, tsId, "outbound");
+        if (res.error) {
+          this.setBanner(res.error, "warn");
+          return;
+        }
+        this.pushUndoSnapshot(`出庫回送補完（${tsId}）`);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(`編成 ${tsId} に出庫回送（${res.createdTrainNumber}）を追加しました。`, "ok");
+      });
+    });
+    el.querySelectorAll<HTMLButtonElement>("[data-fix-depot-in]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tsId = btn.dataset.fixDepotIn!;
+        const res = addMissingDepotDeadhead(this.trackGraph, this.timetable, tsId, "inbound");
+        if (res.error) {
+          this.setBanner(res.error, "warn");
+          return;
+        }
+        this.pushUndoSnapshot(`入庫回送補完（${tsId}）`);
+        this.timetable = res.timetable;
+        this.resetSimulation();
+        this.setBanner(`編成 ${tsId} に入庫回送（${res.createdTrainNumber}）を追加しました。`, "ok");
+      });
+    });
     el.querySelectorAll<SVGElement>("[data-box-train-id]").forEach((node) => {
       node.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -7051,16 +7639,25 @@ class SujimiaApp {
       const xoCount =
         this.trackGraph.edges.filter((e) => e.edgeRole === "crossover").length +
         this.trackGraph.crossovers.length;
+      const trackLocked = this.isTrackEditingLocked();
+      const lockAttr = trackLocked ? "disabled" : "";
+      const trackLockBannerHtml = trackLocked
+        ? `<div id="track-edit-lock-banner" class="warning-box" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+             <span><strong>路線編集ロック中</strong>:「選択・編集」が「線路以外」のため、マップ上のドラッグおよび配線形状の変更は無効化されています。</span>
+             <button type="button" id="btn-unlock-track-edit" class="primary">ロック解除（対象: すべて）</button>
+           </div>`
+        : "";
 
       el.innerHTML = `
         <div class="desktop-rec-note">
           精密なベジェ制御点調整・自由配線・信号機設置はデスクトップ画面での操作を推奨します。
         </div>
+        ${trackLockBannerHtml}
         <div class="edit-grid">
           <div class="panel-section">
             <h3>自動生成・初期化</h3>
             <div class="btn-row" style="margin-bottom:6px">
-              <button type="button" id="btn-auto-track" class="primary">路線を自動生成</button>
+              <button type="button" id="btn-auto-track" class="primary" ${lockAttr}>路線を自動生成</button>
               <button type="button" id="btn-auto-timetable">ダイヤを自動生成</button>
               <button type="button" id="btn-clear-timetable">ダイヤ初期化</button>
             </div>
@@ -7080,10 +7677,10 @@ class SujimiaApp {
               selectedEdge && edDraft
                 ? `<div class="field-grid">
                     <div class="field"><label for="ed-tracks">線路数 (1〜12)</label>
-                      <input id="ed-tracks" type="number" min="1" max="12" step="1" value="${escapeHtml(edDraft.tracks)}"/>
+                      <input id="ed-tracks" type="number" min="1" max="12" step="1" value="${escapeHtml(edDraft.tracks)}" ${lockAttr}/>
                     </div>
                     <div class="field"><label for="ed-role">役割</label>
-                      <select id="ed-role">
+                      <select id="ed-role" ${lockAttr}>
                         <option value="mainline" ${edDraft.edgeRole === "mainline" ? "selected" : ""}>本線/支線</option>
                         <option value="crossover" ${edDraft.edgeRole === "crossover" ? "selected" : ""}>渡り線</option>
                         <option value="turnout" ${edDraft.edgeRole === "turnout" ? "selected" : ""}>分岐器側線</option>
@@ -7093,30 +7690,30 @@ class SujimiaApp {
                       </select>
                     </div>
                     <div class="field"><label for="ed-control">制御方式</label>
-                      <select id="ed-control">
+                      <select id="ed-control" ${lockAttr}>
                         ${(["ATS", "ATC", "CBTC"] as ControlSystem[]).map((c) => `<option value="${c}" ${edDraft.controlSystem === c ? "selected" : ""}>${controlLabel(c)}</option>`).join("")}
                       </select>
                     </div>
-                    <div class="field"><label for="ed-maxspd">最高速度 (km/h)</label><input id="ed-maxspd" type="number" min="15" max="160" value="${escapeHtml(edDraft.maxSpeedKmh)}"/></div>
+                    <div class="field"><label for="ed-maxspd">最高速度 (km/h)</label><input id="ed-maxspd" type="number" min="15" max="160" value="${escapeHtml(edDraft.maxSpeedKmh)}" ${lockAttr}/></div>
                     <div class="field"><label for="ed-turnout">分岐器番数</label>
-                      <select id="ed-turnout">
+                      <select id="ed-turnout" ${lockAttr}>
                         <option value="" ${edDraft.turnoutNumber === "" ? "selected" : ""}>なし</option>
                         ${([8, 10, 12, 16] as TurnoutNumber[]).map((n) => `<option value="${n}" ${edDraft.turnoutNumber === String(n) ? "selected" : ""}>#${n}</option>`).join("")}
                       </select>
                     </div>
-                    <div class="field"><label for="ed-slow">臨時徐行 (km/h)</label><input id="ed-slow" type="number" min="15" max="130" value="${escapeHtml(edDraft.tempSlowLimitKmh)}"/></div>
-                    <div class="field"><label for="ed-p1x">P1.x (m)</label><input id="ed-p1x" type="number" step="50" value="${escapeHtml(edDraft.p1x)}"/></div>
-                    <div class="field"><label for="ed-p1y">P1.y (m)</label><input id="ed-p1y" type="number" step="50" value="${escapeHtml(edDraft.p1y)}"/></div>
-                    <div class="field"><label for="ed-p2x">P2.x (m)</label><input id="ed-p2x" type="number" step="50" value="${escapeHtml(edDraft.p2x)}"/></div>
-                    <div class="field"><label for="ed-p2y">P2.y (m)</label><input id="ed-p2y" type="number" step="50" value="${escapeHtml(edDraft.p2y)}"/></div>
+                    <div class="field"><label for="ed-slow">臨時徐行 (km/h)</label><input id="ed-slow" type="number" min="15" max="130" value="${escapeHtml(edDraft.tempSlowLimitKmh)}" ${lockAttr}/></div>
+                    <div class="field"><label for="ed-p1x">P1.x (m)</label><input id="ed-p1x" type="number" step="50" value="${escapeHtml(edDraft.p1x)}" ${lockAttr}/></div>
+                    <div class="field"><label for="ed-p1y">P1.y (m)</label><input id="ed-p1y" type="number" step="50" value="${escapeHtml(edDraft.p1y)}" ${lockAttr}/></div>
+                    <div class="field"><label for="ed-p2x">P2.x (m)</label><input id="ed-p2x" type="number" step="50" value="${escapeHtml(edDraft.p2x)}" ${lockAttr}/></div>
+                    <div class="field"><label for="ed-p2y">P2.y (m)</label><input id="ed-p2y" type="number" step="50" value="${escapeHtml(edDraft.p2y)}" ${lockAttr}/></div>
                   </div>
                   <div class="btn-row">
-                    <button type="button" id="btn-apply-edge" class="primary">反映</button>
-                    <button type="button" id="btn-test-tight">急曲線テスト</button>
+                    <button type="button" id="btn-apply-edge" class="primary" ${lockAttr}>反映</button>
+                    <button type="button" id="btn-test-tight" ${lockAttr}>急曲線テスト</button>
                   </div>
                   ${
                     curveCheck?.warning && curveCheck.suggestedCorrection
-                      ? `<div class="warning-box">${escapeHtml(curveCheck.warning.message)} ${escapeHtml(curveCheck.suggestedCorrection.description)} <button type="button" id="btn-apply-correction" class="primary">補正案を適用</button></div>`
+                      ? `<div class="warning-box">${escapeHtml(curveCheck.warning.message)} ${escapeHtml(curveCheck.suggestedCorrection.description)} <button type="button" id="btn-apply-correction" class="primary" ${lockAttr}>補正案を適用</button></div>`
                       : `<div class="info-box">最小半径 R=${Number.isFinite(selectedEdge.minCurveRadiusM) && selectedEdge.minCurveRadiusM < 20000 ? `${Math.round(selectedEdge.minCurveRadiusM)}m` : "直線"} / 全長 ${selectedEdge.lengthM}m</div>`
                   }`
                 : ""
@@ -7132,33 +7729,33 @@ class SujimiaApp {
             ${
               selectedGroup?.kind === "station" && grpDraft
                 ? `<div class="field-grid">
-                     <div class="field"><label for="ed-group-name">駅名</label><input id="ed-group-name" type="text" value="${escapeHtml(grpDraft.name)}"/></div>
-                     <div class="field"><label for="ed-group-tracks">番線数 (1〜12)</label><input id="ed-group-tracks" type="number" min="1" max="12" step="1" value="${escapeHtml(grpDraft.tracks)}"/></div>
+                     <div class="field"><label for="ed-group-name">駅名</label><input id="ed-group-name" type="text" value="${escapeHtml(grpDraft.name)}" ${lockAttr}/></div>
+                     <div class="field"><label for="ed-group-tracks">番線数 (1〜12)</label><input id="ed-group-tracks" type="number" min="1" max="12" step="1" value="${escapeHtml(grpDraft.tracks)}" ${lockAttr}/></div>
                      <div class="field"><label for="ed-group-arr">ホーム配置</label>
-                       <select id="ed-group-arr">
+                       <select id="ed-group-arr" ${lockAttr}>
                          <option value="island" ${grpDraft.arrangement === "island" ? "selected" : ""}>島式優先</option>
                          <option value="side" ${grpDraft.arrangement === "side" ? "selected" : ""}>相対式</option>
                          <option value="none" ${grpDraft.arrangement === "none" ? "selected" : ""}>ホーム無（操車場）</option>
                        </select>
                      </div>
-                     <div class="field" style="grid-column:span 2"><label class="tool-label"><input type="checkbox" id="ed-group-turnback" ${selectedGroup.canTurnback ? "checked" : ""}/>折返し／スイッチバック可能駅</label></div>
+                     <div class="field" style="grid-column:span 2"><label class="tool-label"><input type="checkbox" id="ed-group-turnback" ${selectedGroup.canTurnback ? "checked" : ""} ${lockAttr}/>折返し／スイッチバック可能駅</label></div>
                    </div>
                    <div class="btn-row">
-                     <button type="button" id="btn-rename-group">名称変更</button>
-                     <button type="button" id="btn-apply-group" class="primary">名称・番線を反映</button>
+                     <button type="button" id="btn-rename-group" ${lockAttr}>名称変更</button>
+                     <button type="button" id="btn-apply-group" class="primary" ${lockAttr}>名称・番線を反映</button>
                      <button type="button" id="btn-focus-group">拡大表示</button>
-                     <button type="button" id="btn-del-group" class="danger">駅を削除</button>
+                     <button type="button" id="btn-del-group" class="danger" ${lockAttr}>駅を削除</button>
                    </div>`
                 : selectedGroup?.kind === "depot" && grpDraft
                   ? `<div class="field-grid">
-                       <div class="field"><label for="ed-group-name">車庫名</label><input id="ed-group-name" type="text" value="${escapeHtml(grpDraft.name)}"/></div>
-                       <div class="field"><label for="ed-group-tracks">留置線数 (1〜16)</label><input id="ed-group-tracks" type="number" min="1" max="16" step="1" value="${escapeHtml(grpDraft.tracks)}"/></div>
+                       <div class="field"><label for="ed-group-name">車庫名</label><input id="ed-group-name" type="text" value="${escapeHtml(grpDraft.name)}" ${lockAttr}/></div>
+                       <div class="field"><label for="ed-group-tracks">留置線数 (1〜16)</label><input id="ed-group-tracks" type="number" min="1" max="16" step="1" value="${escapeHtml(grpDraft.tracks)}" ${lockAttr}/></div>
                      </div>
                      <div class="btn-row">
-                       <button type="button" id="btn-rename-group">名称変更</button>
-                       <button type="button" id="btn-apply-group" class="primary">名称・留置線を反映</button>
+                       <button type="button" id="btn-rename-group" ${lockAttr}>名称変更</button>
+                       <button type="button" id="btn-apply-group" class="primary" ${lockAttr}>名称・留置線を反映</button>
                        <button type="button" id="btn-focus-group">拡大表示</button>
-                       <button type="button" id="btn-del-group" class="danger">車庫を削除</button>
+                       <button type="button" id="btn-del-group" class="danger" ${lockAttr}>車庫を削除</button>
                      </div>`
                   : `<div class="info-box">駅または車庫を選択してください。</div>`
             }
@@ -7248,7 +7845,19 @@ class SujimiaApp {
         });
       });
 
+      el.querySelector("#btn-unlock-track-edit")?.addEventListener("click", () => {
+        this.selectFilter = "all";
+        this.tool = "select";
+        this.canvasRenderer?.updateOptions({ selectFilter: "all", tool: "select" });
+        this.saveUiPrefs();
+        this.syncToolStrip();
+        this.renderTrackEditorPane();
+        this.renderCanvas();
+        this.setBanner("選択対象を「すべて」へ切替え、路線編集ロックを解除しました。", "info");
+      });
+
       el.querySelector("#btn-auto-track")?.addEventListener("click", () => {
+        if (this.isTrackEditingLocked()) return;
         this.pushUndoSnapshot("路線自動生成");
         this.trackGraph = autoGenerateTrackNetwork(this.demandMap);
         this.edgeDraftById.clear();

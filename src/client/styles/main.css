@@ -1484,6 +1484,86 @@ table.ledger-table tr.row-cancelled {
   line-height: 1.7;
 }
 
+/* v1.8.0: Before/After ダイヤ比較バー・スジ図待避提案バー・箱ダイヤサマリー */
+.tt-compare-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  font-size: 0.73rem;
+}
+
+.tt-compare-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.tt-compare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+}
+
+.compare-diff-better {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.compare-diff-worse {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.diagram-proposal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  background: #fffbeb;
+  border: 1px solid #d97706;
+  font-size: 0.74rem;
+}
+
+.box-fleet-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  font-size: 0.73rem;
+}
+
+.box-depot-gaps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn);
+  font-size: 0.72rem;
+}
+
 @media print {
   html,
   body,

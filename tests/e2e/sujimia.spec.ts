@@ -631,6 +631,76 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
   });
 
+  test("v1.8.0: 選択・編集「線路以外」で路線編集を完全ロックし解除できる", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 選択フィルタを「線路以外（路線編集ロック）」へ切替
+    await page.locator("#sel-select-filter").selectOption("non-track");
+
+    // 配線・設備タブを開くとロックバナーが表示され、線路編集操作が無効化されていること
+    await page.getByRole("tab", { name: "配線・設備" }).click();
+    await expect(page.locator("#track-edit-lock-banner")).toBeVisible();
+    await expect(page.locator("#btn-auto-track")).toBeDisabled();
+    await expect(page.locator("#btn-apply-edge")).toBeDisabled();
+
+    // キャンバス上をドラッグしてもノード移動や Undo 履歴の追加（路線形状変更）が一切起きないこと
+    const canvas = page.locator("#track-canvas");
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + box!.width * 0.5 + 80, box!.y + box!.height * 0.5 + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.locator("#btn-undo")).toBeDisabled();
+
+    // 「ロック解除」ボタンで対象: すべてに戻り編集可能になること
+    await page.locator("#btn-unlock-track-edit").click();
+    await expect(page.locator("#sel-select-filter")).toHaveValue("all");
+    await expect(page.locator("#track-edit-lock-banner")).toHaveCount(0);
+    await expect(page.locator("#btn-apply-edge")).toBeEnabled();
+  });
+
+  test("v1.8.0: スジ図スナップ・Before/After比較＆差し戻し・パターン間引き・箱ダイヤ集約", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 1) スジ図ツールバー: スナップ切替・待避候補・勾配警告トグル・プレビュー層常駐
+    await expect(page.locator("#sel-diagram-snap")).toBeVisible();
+    await page.locator("#sel-diagram-snap").selectOption("physics");
+    await expect(page.locator("#sel-diagram-snap")).toHaveValue("physics");
+    await expect(page.locator("#chk-diagram-overtakes")).toBeChecked();
+    await expect(page.locator("#chk-diagram-margin-alerts")).toBeChecked();
+    await expect(page.locator("#diagram-preview-layer")).toHaveCount(1);
+
+    // 2) 時刻表・運用: Before/After 基準案保存・以降自動オプション表示
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await expect(page.locator("#tt-compare-bar")).toBeVisible();
+    await expect(page.locator("#sel-autofill-plat-policy")).toBeVisible();
+    await expect(page.locator("#chk-autofill-preserve")).toBeChecked();
+
+    await page.locator("#btn-tt-save-baseline").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("比較中");
+    await expect(page.locator("#btn-tt-rollback-baseline")).toBeVisible();
+
+    // 3) パターンダイヤ展開 → 2本に1本間引き → 比較バーに差分が出る → 基準案へ差し戻し
+    await page.locator("#btn-subtab-pattern").click();
+    await page.locator("#btn-pat-apply").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("+");
+    await expect(page.locator('[data-pat-thin="pat-day-local"]')).toBeVisible();
+    await page.locator('[data-pat-thin="pat-day-local"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("間引きしました");
+
+    // 基準案へ差し戻すと差分が ±0 に戻る
+    await page.locator("#btn-tt-rollback-baseline").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("(±0)");
+
+    // 4) 箱ダイヤ集約サマリー（必要編成数・出庫/入庫欠損表示）
+    await page.locator("#btn-subtab-box-duty").click();
+    await expect(page.locator("#box-duty-fleet-summary")).toBeVisible();
+    await expect(page.locator("#box-duty-fleet-summary")).toContainText("必要編成数(ピーク)");
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

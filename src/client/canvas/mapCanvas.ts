@@ -717,11 +717,16 @@ export class MapCanvasRenderer {
         }
       }
 
-      // 駅・車庫・ノード
+      // 駅・車庫・停止目標（線路以外フィルタ時は分岐点・車止めを対象外とし、ノードドラッグを完全禁止）
       if (allowStation) {
+        const isNonTrackLocked = filter === "non-track";
         for (const node of this.latestGraph.nodes) {
-          if (
-            (filter === "station" || filter === "non-track") &&
+          if (isNonTrackLocked) {
+            if (node.kind !== "station" && node.kind !== "depot" && node.kind !== "stop_marker") {
+              continue;
+            }
+          } else if (
+            filter === "station" &&
             node.kind !== "station" &&
             node.kind !== "depot" &&
             node.kind !== "stop_marker" &&
@@ -731,10 +736,17 @@ export class MapCanvasRenderer {
             continue;
           }
           const sp = this.worldToScreen(node.position.x, node.position.y);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" || filter === "non-track" ? 18 : 11)) {
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" || isNonTrackLocked ? 18 : 11)) {
             this.opts.onSelectNode(node.id);
-            this.dragMode = "node";
-            this.dragId = node.id;
+            if (isNonTrackLocked) {
+              // 線路以外モードでは一切のノード移動を行わず、ドラッグ時は地図パンのみ許可する
+              this.dragMode = "pan";
+              this.panStartButton = e.button;
+              this.panDraggedPx = 0;
+            } else {
+              this.dragMode = "node";
+              this.dragId = node.id;
+            }
             return;
           }
         }
@@ -800,6 +812,9 @@ export class MapCanvasRenderer {
       }
 
       if (this.dragMode === "none") return;
+
+      // 「選択・編集 = 線路以外」のときは一切の路線形状ドラッグ編集を禁止する
+      if (this.opts.selectFilter === "non-track") return;
 
       if ((this.dragMode === "p1" || this.dragMode === "p2") && this.dragId) {
         this.opts.onMoveControlPoint(this.dragId, this.dragMode, {
@@ -960,6 +975,7 @@ export class MapCanvasRenderer {
       this.opts.labelSettings.station,
       this.opts.labelSettings.track,
       this.opts.tool === "select" ? 1 : 0,
+      this.opts.selectFilter,
       this.opts.selectedEdgeId ?? "",
       this.opts.selectedNodeId ?? "",
       this.opts.selectedStationGroupId ?? "",
@@ -1424,8 +1440,8 @@ export class MapCanvasRenderer {
       ctx.restore();
     }
 
-    // 選択中エッジのベジェ制御点
-    if (isSelected && this.opts.tool === "select") {
+    // 選択中エッジのベジェ制御点（「線路以外」フィルタ時は路線編集ロックのため非表示）
+    if (isSelected && this.opts.tool === "select" && this.opts.selectFilter !== "non-track") {
       ctx.save();
       ctx.strokeStyle = "#26466d";
       ctx.lineWidth = 1 / this.zoom;

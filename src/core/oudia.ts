@@ -177,6 +177,7 @@ export function parseOudiaText(
   const warnings: string[] = [];
   const stationByName = new Map(stations.map((s) => [s.name, s]));
   const imported: TrainSchedule[] = [];
+  let uncertainStopCount = 0;
   let seq = 1;
 
   for (const pt of parsedTrains) {
@@ -221,6 +222,8 @@ export function parseOudiaText(
         dep = pass ? arr : arr + 20;
       }
       if (arr < 0) continue;
+      const isUncertainPlat = members.length > 1;
+      if (isUncertainPlat) uncertainStopCount++;
       stops.push({
         nodeId: picked.id,
         arrivalSec: arr,
@@ -228,6 +231,7 @@ export function parseOudiaText(
         pass,
         passTimeSpecified: pass ? Boolean(timesStr) : undefined,
         platform: picked.platformNumber ?? (pt.dir === "outbound" ? 1 : 2),
+        platformUncertain: isUncertainPlat ? true : undefined,
       });
     }
 
@@ -252,6 +256,11 @@ export function parseOudiaText(
 
   if (imported.length === 0) {
     return { ok: false, error: "取り込み可能な列車が見つかりませんでした。" };
+  }
+  if (uncertainStopCount > 0) {
+    warnings.push(
+      `外部OuDiaファイルに番線情報がないため、複数番線駅の ${uncertainStopCount} 停車に「未確定番線」マーカーを付与しました（「未確定番線を自動補完」で一括解消できます）。`,
+    );
   }
 
   const startSec = Math.min(baseTimetable.startSec, ...imported.map((t) => t.stops[0].departureSec - 120));

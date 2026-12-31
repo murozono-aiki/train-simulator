@@ -233,6 +233,10 @@ export interface TrainStop {
   /** 接続待ち設定（Phase 6） */
   connectionWait?: { waitForTrainId: string; maxWaitSec: number };
   viaWaypoints?: RouteWaypoint[];
+  /** 外部インポート（.oud/.oud2等）で番線未確定のため仮割当になっているフラグ */
+  platformUncertain?: boolean;
+  /** ユーザーが時刻を手動入力・固定したフラグ（自動補完時の上書き保護用） */
+  manuallyPinned?: boolean;
 }
 
 export interface TrainClassStationRule {
@@ -670,7 +674,8 @@ export type TimetableDiagnosticKind =
   | "platform"
   | "turnback"
   | "physics_speed"
-  | "duty_continuity";
+  | "duty_continuity"
+  | "uncertain_platform";
 
 export interface TimetableDiagnostic {
   id: string;
@@ -710,4 +715,50 @@ export interface TrainLegMargin {
   basePhysicsSec: number;
   marginSec: number;
   marginPct: number;
+}
+
+/** スジ図上の待避・緩急接続候補 */
+export interface OvertakeConnectionCandidate {
+  id: string;
+  slowTrainId: string;
+  fastTrainId: string;
+  slowNumber: string;
+  fastNumber: string;
+  slowClass: TrainClass;
+  fastClass: TrainClass;
+  direction: "outbound" | "inbound";
+  /** 接近・交差が発生する区間の直前駅グループID */
+  precedeStationGroupId: string;
+  precedeStationName: string;
+  /** 接近・交差が発生する区間の次駅グループID */
+  nextStationGroupId: string;
+  nextStationName: string;
+  /** スジ図上の代表時刻（秒） */
+  timeSec: number;
+  /** 交差または追い上げ接近 */
+  kind: "overtake" | "connection";
+  canOvertakeAtPrecede: boolean;
+  canConnectAtNext: boolean;
+}
+
+/** ダイヤ案比較（Before / After スナップショット）用メトリクス */
+export interface TimetableComparisonMetrics {
+  trainCount: number;
+  assignedTrainsetCount: number;
+  unassignedTrainCount: number;
+  maxSimultaneousTrains: number;
+  requiredFleetCount: number;
+  warnings: {
+    total: number;
+    headway: number;
+    platform: number;
+    turnback: number;
+    physics: number;
+    dutyContinuity: number;
+    uncertainPlatform: number;
+  };
+  travelTimeAchieveRate: number;
+  transportAchieveRate: number;
+  missingOutboundDepotIds: string[];
+  missingInboundDepotIds: string[];
 }

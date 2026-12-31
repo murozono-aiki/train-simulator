@@ -8,6 +8,38 @@
 
 ---
 
+## [1.8.0] - 2026-12-31
+
+### 変更内容
+- **選択・編集フィルタ「線路以外（`non-track`）」での路線形状編集の完全ロック**:
+  - `src/client/canvas/mapCanvas.ts` にて `selectFilter === "non-track"` 時にスロート分岐点（`junction`）・車止め（`bumper`）・ベジェ制御点ハンドルのヒットテストおよび描画を完全抑止し、ノードドラッグ（`dragMode = "node"`）へ遷移しない（マップパンのみ）よう改修。
+  - `src/client/main.ts` に `isTrackEditingLocked()` を追加し、`updateEdgeControlPoint` / `moveNodeAndEndpoints` をハードガード。`配線・設備` タブでもロック中バナー（ワンクリック解除ボタン `#btn-unlock-track-edit` 付き）を表示し、配線・制御点・駅/車庫構成の全編集 UI を無効化。ダイヤ編集や運行再生中の誤ドラッグによる路線変形を完全に防止。
+- **スジ図 SVG 上の直接編集・待避/接続提案・勾配/余裕インライン警告**:
+  - `src/client/canvas/diagramSvg.ts`・`src/client/main.ts` にて、スジ図上の選択列車各駅ハンドル（`data-drag-stop-idx`）およびスジ線（`data-drag-train-id`）の左右ドラッグによる直接時刻調整を実装。スナップ単位を `30秒` / `60秒` / `物理基準＋余裕（+10%）` から切替可能。
+  - ドラッグ中は常駐の `#diagram-preview-layer` へ `renderDiagramDragGhostHtml` で対象列車のゴーストスジのみを $O(\text{停車駅数})$ で差分描画し、`detectNetworkConflicts` を一切走らせないことで ADR-030 の高速応答を維持。ドロップ時のみ Undo 履歴積込・モデル反映・診断を実行。
+  - 同方向優等×緩行の接近・追い越し区間を自動検出する `detectOvertakeAndConnectionCandidates` と `<g id="diagram-overtake-layer">` マーカー（`待` / `接`）を追加。クリックすると提案バーを表示し、`直前駅で待避`（`applyOvertakeProposal`）または `次駅で接続`（`applyConnectionProposal`）を 1 クリック適用可能。
+  - 物理基準所要を下回る負余裕区間（`marginSec < -5`）をスジ図上へ直接強調するインライン警告（`data-margin-alert="1"`・トグル切替可）を追加。
+- **パターンダイヤ・途中駅自動補完・箱ダイヤ・Before/After 比較・`.oud` ラウンドトリップ保護の強化**:
+  - `src/core/timetable.ts` にパターングループの `2本に1本間引き`（`thinPatternGroup`）・`種別一括置換`（`replacePatternGroupClass`）・`時間帯境界整理`（`fadePatternGroupBoundaries`）を追加し、パターンダイヤ UI の登録済みグループ一覧へ操作を統合。
+  - `autoFillTrainFromStop`（`以降自動` / `時刻自動調整`）に **`番線方針（空き番線優先 / 番線固定）`**・**`手入力・SB保護`**（手入力ピン留め時刻 `manuallyPinned`・通過指定時刻・スイッチバック停車時分を保護）・**`折返し自動ペア`**（終着駅の適合未割当返り列車を同一編成へ自動連結）の各オプションを追加。
+  - `時刻表・運用` の主要サブタブ（列車ダイヤ / パターン / 箱ダイヤ）上部へ **Before / After ダイヤ案比較スナップショットバー**（`localStorage` 永続化・列車数/必要編成数/警告総数＆内訳/移動時間・輸送達成率の差分色分け・1 クリック `基準案へ差し戻す`）を追加。
+  - `箱ダイヤ` サブタブに集約サマリー（`必要編成数(ピーク)` vs `割当済稼働編成`・`未割当スジ`・`出庫欠損` / `入庫欠損`）と、1 クリックで車庫発着回送を連結補完する `addMissingDepotDeadhead` ボタンを追加。
+  - `src/core/oudia.ts` の `.oud` / `.oud2` 読込時に複数番線駅の仮番線へ `platformUncertain: true` を付与し、`auditTimetableWarnings` の `"uncertain_platform"` 警告・駅別テーブルの `未確定番線` バッジ・1 クリック `未確定番線を自動補完`（`resolveUncertainPlatforms`）を実装。
+- `tests/unit/phase3.test.ts`・`tests/e2e/sujimia.spec.ts` に単体・E2E テストを追加し、`package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.8.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-033: 「線路以外」モードの完全路線ロックと、非破壊・低負荷なスジ図直接編集＆ダイヤ案比較アーキテクチャ
+- **背景**:
+  - ダイヤ編集や運行再生中にマップ上で列車や駅を選択しようとして、分岐点やベジェ制御点を誤ってドラッグし路線形状を崩してしまう操作ミスが発生していた（特にスロート分岐点が `stationGroupId` を保持していたため従来の `non-track` フィルタをすり抜けていた）。
+  - また、テーブル編集中心のダイヤ作成では「スジ図を見ながら直感的にスジを動かす」「待避・接続を 1 クリックで試す」「改正前後を比較して悪化したら即差し戻す」「パターン本数調整や `.oud` 番線補完を安全に行う」ワークフローの効率化が求められていた。
+- **決定**:
+  - `selectFilter === "non-track"` を明示的な「路線編集ロック」状態として扱い、Canvas のノード/制御点ドラッグと `配線・設備` タブの編集操作を二層で遮断する（解除導線も明示表示）。
+  - スジ図ドラッグは常駐 `#diagram-preview-layer` の軽量ゴースト差し替えに限定し、ドラッグ中は `detectNetworkConflicts` を一切呼ばずドロップ時に一括コミット＋Undo 登録することで ADR-030 の描画・診断性能を厳守する。
+  - パターン間引き・種別置換・自動補完の手入力/SB保護・Before/After スナップショット差し戻し・`.oud` 未確定番線明示はいずれも既存の非破壊編集ポリシー（編集をブロックせず警告＋Undo/ロールバック可能）と完全整合させる。
+
+---
+
 ## [1.7.0] - 2026-12-31
 
 ### 変更内容
