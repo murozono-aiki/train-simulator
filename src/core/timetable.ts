@@ -1,0 +1,1955 @@
+import { sampleDemandField } from "./demand";
+import { computePhysicsLegTravelSec, computeRecommendedDwellSec } from "./scheduleModel";
+import {
+  computeBestStationRoute,
+  computeRoutePathWithWaypoints,
+  detectNetworkConflicts,
+  getNodeById,
+  getNodeGroupId,
+  getStationDisplayGroups,
+} from "./topology";
+import type {
+  DemandMap,
+  DemandZone,
+  RouteWaypoint,
+  Timetable,
+  TimetableEvaluation,
+  TrackGraph,
+  TrackNode,
+  TrainClass,
+  TrainClassPreset,
+  TrainClassStationRule,
+  TrainSchedule,
+  TrainsetSpec,
+  TrainStop,
+} from "./types";
+
+function findNearestStationGroupId(zone: DemandZone, graph: TrackGraph): string | null {
+  const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
+  let best: string | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const g of groups) {
+    const d = Math.hypot(g.position.x - zone.position.x, g.position.y - zone.position.y);
+    if (d <= zone.radiusM * 1.45 && d < bestDist) {
+      bestDist = d;
+      best = g.id;
+    }
+  }
+  return best;
+}
+
+/**
+ * 徒歩・フィーダーバスによる駅アクセス所要時間 [秒]（Simutrans 的ラストワンマイル）。
+ */
+export function estimateAccessTravel(distanceM: number): {
+  timeSec: number;
+  willingness: number;
+  mode: "walk" | "bus";
+} {
+  if (distanceM <= 600) {
+    return { timeSec: distanceM / 1.25, willingness: 1.0, mode: "walk" };
+  }
+  if (distanceM <= 2600) {
+    const busTime = 210 + distanceM / 5.0;
+    const willingness = Math.max(0.45, 1.0 - (distanceM - 600) / 3600);
+    return { timeSec: busTime, willingness, mode: "bus" };
+  }
+  const busTime = 260 + distanceM / 4.5;
+  const willingness = Math.max(0.12, 0.45 * Math.exp(-(distanceM - 2600) / 2200));
+  return { timeSec: busTime, willingness, mode: "bus" };
+}
+
+/**
+ * 需要マップに対する輸送達成率・移動時間目標達成率・競合検出・フェーズ1完了判定を行う。
+ * 複数番線駅は StationGroup 単位で集約し、二重計上を防ぐ。
+ */
+export function evaluateTimetableKpis(
+  demandMap: DemandMap,
+  graph: TrackGraph,
+  timetable: Timetable,
+): TimetableEvaluation {
+  const conflicts = detectNetworkConflicts(graph, timetable);
+  const fatalConflicts = conflicts.filter((c) => c.severity === "fatal");
+
+  const serviceTrains = timetable.trains.filter(
+    (t) => !t.isSpare && !t.isDeadhead && t.trainClass !== "deadhead" && t.stops.length >= 2,
+  );
+  const windowHours = Math.max(0.5, (timetable.endSec - timetable.startSec) / 3600);
+  const stationGroups = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
+
+  const bestTimeMap = new Map<string, number>();
+  const capacityMap = new Map<string, number>();
+
+  for (const train of serviceTrains) {
+    for (let i = 0; i < train.stops.length; i++) {
+      const sA = train.stops[i];
+      if (sA.pass) continue;
+      const gA = getNodeGroupId(graph, sA.nodeId);
+      for (let j = i + 1; j < train.stops.length; j++) {
+        const sB = train.stops[j];
+        if (sB.pass) continue;
+        const gB = getNodeGroupId(graph, sB.nodeId);
+        if (gA === gB) continue;
+        const travel = sB.arrivalSec - sA.departureSec;
+        if (travel <= 0) continue;
+        const key = `${gA}->${gB}`;
+        capacityMap.set(key, (capacityMap.get(key) ?? 0) + train.capacity / windowHours);
+        const prev = bestTimeMap.get(key);
+        if (prev === undefined || travel < prev) {
+          bestTimeMap.set(key, travel);
+        }
+      }
+    }
+  }
+
+  let totalDemand = 0;
+  let servedDemand = 0;
+  let timeMetWeight = 0;
+
+  if (demandMap.demandField && stationGroups.length >= 2) {
+    const field = demandMap.demandField;
+    // 25.2km × 15.75km 広域マップで約 1km 格子の 24×15 マクロセクタ
+    const sxCount = 24;
+    const syCount = 15;
+    const sectors: Array<{
+      x: number;
+      y: number;
+      origin: number;
+      dest: number;
+      stationGroupId: string;
+      accessSec: number;
+      willingness: number;
+    }> = [];
+
+    for (let sy = 0; sy < syCount; sy++) {
+      for (let sx = 0; sx < sxCount; sx++) {
+        const x = ((sx + 0.5) / sxCount) * demandMap.widthMeters;
+        const y = ((sy + 0.5) / syCount) * demandMap.heightMeters;
+        const val = sampleDemandField(field, x, y);
+        if (val.origin < 14 && val.dest < 14) continue;
+
+        let nearest = stationGroups[0];
+        let minDist = Number.POSITIVE_INFINITY;
+        for (const st of stationGroups) {
+          const d = Math.hypot(st.position.x - x, st.position.y - y);
+          if (d < minDist) {
+            minDist = d;
+            nearest = st;
+          }
+        }
+        const acc = estimateAccessTravel(minDist);
+        sectors.push({
+          x,
+          y,
+          origin: val.origin,
+          dest: val.dest,
+          stationGroupId: nearest.id,
+          accessSec: acc.timeSec,
+          willingness: acc.willingness,
+        });
+      }
+    }
+
+    const stationCapWeight = new Map<string, number>();
+    for (const oSec of sectors) {
+      if (oSec.origin < 18) continue;
+      for (const dSec of sectors) {
+        if (dSec.dest < 18 || oSec === dSec) continue;
+        const crowM = Math.hypot(dSec.x - oSec.x, dSec.y - oSec.y);
+        if (crowM < 1600) continue;
+
+        const w = (oSec.origin * dSec.dest) / 1400;
+        totalDemand += w;
+
+        const doorDirectIdealSec = (crowM / 1000 / 50) * 3600 + 360;
+        if (oSec.stationGroupId === dSec.stationGroupId) {
+          servedDemand += w * Math.min(1, (oSec.willingness + dSec.willingness) / 2);
+          timeMetWeight += w * 0.65;
+          continue;
+        }
+
+        const key = `${oSec.stationGroupId}->${dSec.stationGroupId}`;
+        const bestRail = bestTimeMap.get(key);
+        const cap = capacityMap.get(key) ?? 0;
+        const accessFactor = oSec.willingness * dSec.willingness;
+
+        if (bestRail !== undefined && cap > 0) {
+          const totalTripSec = oSec.accessSec + bestRail + dSec.accessSec + 180;
+          const prevAcc = stationCapWeight.get(key) ?? 0;
+          stationCapWeight.set(key, prevAcc + w);
+          const capFactor = Math.min(1, cap / Math.max(40, (prevAcc + w) * 6));
+          servedDemand += w * Math.min(1, accessFactor * 1.4) * capFactor;
+          if (totalTripSec <= doorDirectIdealSec * 1.95) {
+            timeMetWeight += w * Math.min(1, accessFactor * 1.4);
+          }
+        }
+      }
+    }
+  }
+
+  const stationByZone = new Map<string, string | null>();
+  for (const z of demandMap.zones) {
+    stationByZone.set(z.id, findNearestStationGroupId(z, graph));
+  }
+  let servedOdPairs = 0;
+  let zoneDemand = 0;
+  let zoneServed = 0;
+  let zoneTimeMet = 0;
+
+  const odDetails: TimetableEvaluation["odDetails"] = [];
+  for (const od of demandMap.odPairs) {
+    const fromZone = demandMap.zones.find((z) => z.id === od.fromZoneId);
+    const toZone = demandMap.zones.find((z) => z.id === od.toZoneId);
+    const fromGroupId = stationByZone.get(od.fromZoneId);
+    const toGroupId = stationByZone.get(od.toZoneId);
+    zoneDemand += od.passengersPerHour;
+
+    let bestTravelTimeSec: number | null = null;
+    let totalCapacity = 0;
+
+    if (fromGroupId && toGroupId && fromGroupId !== toGroupId) {
+      const key = `${fromGroupId}->${toGroupId}`;
+      bestTravelTimeSec = bestTimeMap.get(key) ?? null;
+      totalCapacity = capacityMap.get(key) ?? 0;
+    }
+
+    const transportRatio = Math.min(1, totalCapacity / Math.max(1, od.passengersPerHour));
+    const travelTimeMet =
+      bestTravelTimeSec !== null && bestTravelTimeSec <= od.targetTravelTimeSec;
+
+    if (bestTravelTimeSec !== null) servedOdPairs++;
+    zoneServed += od.passengersPerHour * transportRatio;
+    if (travelTimeMet) zoneTimeMet += od.passengersPerHour;
+
+    odDetails.push({
+      odId: od.id,
+      fromZoneName: fromZone?.name ?? od.fromZoneId,
+      toZoneName: toZone?.name ?? od.toZoneId,
+      demandPph: od.passengersPerHour,
+      capacityPph: Math.round(totalCapacity),
+      targetTravelTimeSec: od.targetTravelTimeSec,
+      bestTravelTimeSec,
+      transportRatio,
+      travelTimeMet,
+    });
+  }
+
+  const transportAchievementRate =
+    totalDemand > 0
+      ? Math.min(1, servedDemand / totalDemand)
+      : zoneDemand > 0
+        ? Math.min(1, zoneServed / zoneDemand)
+        : 0;
+  const travelTimeAchievementRate =
+    totalDemand > 0
+      ? Math.min(1, timeMetWeight / totalDemand)
+      : zoneDemand > 0
+        ? Math.min(1, zoneTimeMet / zoneDemand)
+        : 0;
+
+  const isPhase1Complete =
+    transportAchievementRate >= demandMap.targetTransportRate &&
+    travelTimeAchievementRate >= demandMap.targetTravelTimeRate &&
+    fatalConflicts.length === 0;
+
+  return {
+    transportAchievementRate,
+    travelTimeAchievementRate,
+    servedOdPairs,
+    totalOdPairs: demandMap.odPairs.length,
+    conflicts,
+    isPhase1Complete,
+    odDetails,
+  };
+}
+
+/**
+ * 通過時刻未設定の通過駅（pass && !passTimeSpecified）を前後の時刻確定アンカー間で線形補間する。
+ */
+export function interpolateUnspecifiedPassTimes(stops: TrainStop[]): TrainStop[] {
+  if (stops.length < 3) return stops;
+  const out = stops.map((s) => ({ ...s }));
+  const isAnchor = (s: TrainStop) => !s.pass || Boolean(s.passTimeSpecified);
+
+  let i = 1;
+  while (i < out.length - 1) {
+    if (isAnchor(out[i])) {
+      i++;
+      continue;
+    }
+    const runStart = i;
+    while (i < out.length - 1 && !isAnchor(out[i])) {
+      i++;
+    }
+    const runEnd = i - 1;
+    const prevAnchor = out[runStart - 1];
+    const nextAnchor = out[i];
+    const t0 = prevAnchor.departureSec;
+    const t1 = Math.max(t0, nextAnchor.arrivalSec);
+    const count = runEnd - runStart + 1;
+    for (let k = 0; k < count; k++) {
+      const frac = (k + 1) / (count + 1);
+      const t = Math.round(t0 + (t1 - t0) * frac);
+      out[runStart + k].arrivalSec = t;
+      out[runStart + k].departureSec = t;
+    }
+  }
+  return out;
+}
+
+/**
+ * 列車種別ごとのデフォルト停車駅・任意到着番線プリセットを構築し、timetable.classPresets とマージして返す。
+ */
+export function ensureClassPresets(
+  graph: TrackGraph,
+  timetable?: Timetable,
+): Record<TrainClass, TrainClassPreset> {
+  const stations = getStationDisplayGroups(graph).filter((g) => g.kind === "station");
+  const mainStations = stations.filter((g) => !g.id.startsWith("st-branch")).sort((a, b) => a.km - b.km);
+  const firstMainId = mainStations[0]?.id;
+  const lastMainId = mainStations[mainStations.length - 1]?.id;
+
+  const classes: TrainClass[] = ["local", "rapid", "express", "deadhead"];
+  const out = {} as Record<TrainClass, TrainClassPreset>;
+
+  for (const tc of classes) {
+    const existing = timetable?.classPresets?.[tc]?.stationRules ?? {};
+    const stationRules: Record<string, TrainClassStationRule> = {};
+    for (const st of stations) {
+      const isEndpoint = st.id === firstMainId || st.id === lastMainId;
+      const isBranch = st.id.startsWith("st-branch");
+      let defaultStop = true;
+      if (tc === "deadhead") defaultStop = false;
+      else if (tc === "express") defaultStop = isEndpoint || st.trackCount >= 4;
+      else if (tc === "rapid") defaultStop = isEndpoint || isBranch || st.trackCount >= 3;
+
+      const ov = existing[st.id];
+      stationRules[st.id] = {
+        stop: ov?.stop ?? defaultStop,
+        outboundPlatform: ov?.outboundPlatform,
+        inboundPlatform: ov?.inboundPlatform,
+      };
+    }
+    out[tc] = { trainClass: tc, stationRules };
+  }
+  return out;
+}
+
+/**
+ * 指定種別の1駅の停車・通過または任意到着番線を更新する。
+ */
+export function updateClassStationRule(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainClass: TrainClass,
+  stationGroupId: string,
+  patch: Partial<TrainClassStationRule>,
+): Timetable {
+  const presets = ensureClassPresets(graph, timetable);
+  const target = presets[trainClass];
+  const prev = target.stationRules[stationGroupId] ?? { stop: true };
+  presets[trainClass] = {
+    ...target,
+    stationRules: {
+      ...target.stationRules,
+      [stationGroupId]: {
+        stop: patch.stop !== undefined ? patch.stop : prev.stop,
+        outboundPlatform:
+          "outboundPlatform" in patch ? patch.outboundPlatform : prev.outboundPlatform,
+        inboundPlatform:
+          "inboundPlatform" in patch ? patch.inboundPlatform : prev.inboundPlatform,
+      },
+    },
+  };
+  return { ...timetable, classPresets: presets };
+}
+
+function estimateLegTravelSec(
+  graph: TrackGraph,
+  fromNodeId: string,
+  toNodeId: string,
+  trainClass: TrainClass,
+  fromStops: boolean,
+  toStops: boolean,
+  waypoints: RouteWaypoint[] = [],
+): number {
+  const path =
+    computeRoutePathWithWaypoints(graph, fromNodeId, toNodeId, waypoints) ??
+    computeBestStationRoute(graph, fromNodeId, toNodeId, waypoints)?.path;
+  const factor =
+    trainClass === "express"
+      ? 0.84
+      : trainClass === "rapid"
+        ? 0.78
+        : trainClass === "deadhead"
+          ? 0.76
+          : 0.72;
+  let sec = 0;
+  if (path && path.length > 0) {
+    for (const st of path) {
+      const cruiseKmh = Math.max(25, st.edge.maxSpeedKmh * factor);
+      sec += (st.edge.lengthM / (cruiseKmh / 3.6)) * 1.08;
+    }
+  } else {
+    sec = 90;
+  }
+  if (fromStops) sec += 15;
+  if (toStops) sec += 18;
+  return Math.max(20, Math.round(sec));
+}
+
+function collectStationPlatformOccupancy(
+  graph: TrackGraph,
+  trains: TrainSchedule[],
+  excludeTrainId?: string,
+): Map<string, Array<{ start: number; end: number }>> {
+  const occ = new Map<string, Array<{ start: number; end: number }>>();
+  for (const tr of trains) {
+    if (tr.isSpare || tr.id === excludeTrainId) continue;
+    for (const s of tr.stops) {
+      if (s.pass) continue;
+      const gId = getNodeGroupId(graph, s.nodeId);
+      const key = `${gId}:${s.platform}`;
+      const list = occ.get(key) ?? [];
+      list.push({ start: s.arrivalSec - 45, end: s.departureSec + 45 });
+      occ.set(key, list);
+    }
+  }
+  return occ;
+}
+
+function isWindowFree(
+  list: Array<{ start: number; end: number }> | undefined,
+  start: number,
+  end: number,
+): boolean {
+  if (!list || list.length === 0) return true;
+  for (const it of list) {
+    if (start < it.end && it.start < end) return false;
+  }
+  return true;
+}
+
+function pickFreePlatformNode(
+  graph: TrackGraph,
+  stationGroupId: string,
+  preferredNode: TrackNode,
+  direction: "outbound" | "inbound",
+  isOvertake: boolean,
+  arrSec: number,
+  depSec: number,
+  occ: Map<string, Array<{ start: number; end: number }>>,
+  prevNodeId?: string,
+  nextNodeId?: string,
+): TrackNode {
+  const members = graph.nodes
+    .filter((n) => n.stationGroupId === stationGroupId && n.kind === "station")
+    .sort((a, b) => (a.platformNumber ?? 0) - (b.platformNumber ?? 0));
+  if (members.length <= 1) return preferredNode;
+
+  const isReachable = (cand: TrackNode) => {
+    const inOk = !prevNodeId || Boolean(computeRoutePathWithWaypoints(graph, prevNodeId, cand.id, []));
+    const outOk = !nextNodeId || Boolean(computeRoutePathWithWaypoints(graph, cand.id, nextNodeId, []));
+    return inOk && outOk;
+  };
+
+  // 待避指定なら内側番線を優先、通常は優先ノード→同方向番線→他番線の順
+  const ranked: TrackNode[] = [];
+  if (isOvertake && members.length >= 4) {
+    const siding = direction === "outbound" ? members[1] : members[members.length - 2];
+    ranked.push(siding);
+  }
+  if (!ranked.some((n) => n.id === preferredNode.id)) ranked.push(preferredNode);
+  const dirOrdered = direction === "outbound" ? members : [...members].reverse();
+  for (const m of dirOrdered) {
+    if (!ranked.some((n) => n.id === m.id)) ranked.push(m);
+  }
+
+  for (const cand of ranked) {
+    const pNum = cand.platformNumber ?? 1;
+    const key = `${stationGroupId}:${pNum}`;
+    if (isWindowFree(occ.get(key), arrSec, depSec) && isReachable(cand)) {
+      return cand;
+    }
+  }
+  return preferredNode;
+}
+
+/**
+ * 始発駅または途中駅の指定時刻を基準に、以降全駅の時刻（時間帯別停車時分＋余裕時分）と
+ * 他列車との競合を避ける空きホーム（番線）を自動で埋める。
+ */
+export function autoFillTrainFromStop(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainId: string,
+  fromStopIndex: number,
+  options?: {
+    anchorArrivalSec?: number;
+    anchorDepartureSec?: number;
+    autoAssignPlatforms?: boolean;
+  },
+): { timetable: Timetable; updatedStops: number; reassignedPlatforms: number } {
+  const train = timetable.trains.find((t) => t.id === trainId);
+  if (!train || train.stops.length < 2 || fromStopIndex < 0 || fromStopIndex >= train.stops.length) {
+    return { timetable, updatedStops: 0, reassignedPlatforms: 0 };
+  }
+
+  const autoAssign = options?.autoAssignPlatforms !== false;
+  const occ = collectStationPlatformOccupancy(graph, timetable.trains, trainId);
+  const stops = train.stops.map((s) => ({ ...s }));
+  const anchor = stops[fromStopIndex];
+  if (options?.anchorArrivalSec !== undefined) anchor.arrivalSec = options.anchorArrivalSec;
+  if (options?.anchorDepartureSec !== undefined) anchor.departureSec = options.anchorDepartureSec;
+  if (!anchor.pass && anchor.departureSec < anchor.arrivalSec) {
+    anchor.departureSec = anchor.arrivalSec;
+  }
+
+  let cursorSec = anchor.pass ? anchor.arrivalSec : anchor.departureSec;
+  let updatedStops = 0;
+  let reassignedPlatforms = 0;
+
+  for (let i = fromStopIndex + 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const cur = stops[i];
+    const isLast = i === stops.length - 1;
+    if (isLast) {
+      cur.pass = false;
+      cur.passTimeSpecified = undefined;
+    }
+
+    const wps = prev.viaWaypoints ?? (i === 1 && stops.length === 2 ? train.waypoints : undefined);
+    const path =
+      computeRoutePathWithWaypoints(graph, prev.nodeId, cur.nodeId, wps ?? []) ??
+      computeBestStationRoute(graph, prev.nodeId, cur.nodeId, wps ?? [])?.path;
+
+    const runSec =
+      path && path.length > 0
+        ? computePhysicsLegTravelSec(path, train.trainClass, !prev.pass, !cur.pass, cursorSec)
+        : estimateLegTravelSec(graph, prev.nodeId, cur.nodeId, train.trainClass, !prev.pass, !cur.pass, wps ?? []);
+
+    const arrSec = cursorSec + runSec;
+    const curNode = getNodeById(graph, cur.nodeId);
+    const gId = getNodeGroupId(graph, cur.nodeId);
+    const isDepot = curNode?.kind === "depot";
+    const isMajor = (curNode?.platformCount ?? 1) >= 2 || Boolean(curNode?.hasPassingSiding);
+
+    const dwell = cur.pass
+      ? 0
+      : computeRecommendedDwellSec({
+          timeSec: arrSec,
+          direction: train.direction,
+          trainClass: train.trainClass,
+          isMajorStation: isMajor,
+          isEndpoint: isLast,
+          isDepot,
+          isOvertake: Boolean(cur.overtakeWait),
+        });
+
+    if (cur.pass) {
+      cur.arrivalSec = arrSec;
+      cur.departureSec = arrSec;
+      cur.passTimeSpecified = false;
+      cursorSec = arrSec;
+    } else {
+      cur.arrivalSec = arrSec;
+      cur.departureSec = arrSec + dwell;
+      if (autoAssign && curNode?.kind === "station" && curNode.stationGroupId) {
+        const nextNodeId = i < stops.length - 1 ? stops[i + 1].nodeId : undefined;
+        const picked = pickFreePlatformNode(
+          graph,
+          curNode.stationGroupId,
+          curNode,
+          train.direction,
+          Boolean(cur.overtakeWait),
+          cur.arrivalSec,
+          cur.departureSec,
+          occ,
+          prev.nodeId,
+          nextNodeId,
+        );
+        if (picked.id !== cur.nodeId) {
+          cur.nodeId = picked.id;
+          cur.platform = picked.platformNumber ?? cur.platform;
+          reassignedPlatforms++;
+        }
+      }
+      const list = occ.get(`${gId}:${cur.platform}`) ?? [];
+      list.push({ start: cur.arrivalSec - 45, end: cur.departureSec + 45 });
+      occ.set(`${gId}:${cur.platform}`, list);
+      cursorSec = cur.departureSec;
+    }
+    updatedStops++;
+  }
+
+  const nextTrain: TrainSchedule = {
+    ...train,
+    stops: interpolateUnspecifiedPassTimes(stops),
+  };
+
+  let nextTt: Timetable = {
+    ...timetable,
+    trains: timetable.trains.map((t) => (t.id === trainId ? nextTrain : t)),
+  };
+
+  // 最終駅の番線が自動変更された場合、同一編成の次スジ出発番線も到達可能なら同期してワープ防止
+  const finalStop = nextTrain.stops[nextTrain.stops.length - 1];
+  if (reassignedPlatforms > 0 && train.trainsetId && finalStop) {
+    nextTt = changeTrainStopPlatform(
+      graph,
+      nextTt,
+      trainId,
+      nextTrain.stops.length - 1,
+      finalStop.platform,
+    );
+  }
+
+  return { timetable: nextTt, updatedStops, reassignedPlatforms };
+}
+
+/**
+ * 既存列車の停車/通過設定に基づき、始発発車時刻を基準に後続駅の時刻を自動再計算する。
+ * 通過駅は停車時分0秒・加減速ロスなしとし、通過時刻未指定駅は自動補間値で保持する。
+ */
+export function recalculateTrainStopTimes(graph: TrackGraph, train: TrainSchedule): TrainSchedule {
+  if (train.stops.length < 2) return train;
+  const stops: TrainStop[] = train.stops.map((s) => ({ ...s }));
+  let cursorSec = stops[0].departureSec;
+  stops[0].arrivalSec = cursorSec;
+  stops[0].pass = false;
+  stops[0].passTimeSpecified = undefined;
+
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const cur = stops[i];
+    const isLast = i === stops.length - 1;
+    if (isLast) {
+      cur.pass = false;
+      cur.passTimeSpecified = undefined;
+    }
+    const wps = prev.viaWaypoints ?? (i === 1 && stops.length === 2 ? train.waypoints : undefined);
+    const path =
+      computeRoutePathWithWaypoints(graph, prev.nodeId, cur.nodeId, wps ?? []) ??
+      computeBestStationRoute(graph, prev.nodeId, cur.nodeId, wps ?? [])?.path;
+    const runSec =
+      path && path.length > 0
+        ? computePhysicsLegTravelSec(path, train.trainClass, !prev.pass, !cur.pass, cursorSec)
+        : estimateLegTravelSec(
+            graph,
+            prev.nodeId,
+            cur.nodeId,
+            train.trainClass,
+            !prev.pass,
+            !cur.pass,
+            wps ?? [],
+          );
+    const computedArr = cursorSec + runSec;
+    if (cur.pass) {
+      if (cur.passTimeSpecified) {
+        const pinned = Math.max(cursorSec, cur.departureSec);
+        cur.arrivalSec = pinned;
+        cur.departureSec = pinned;
+        cursorSec = pinned;
+      } else {
+        cur.arrivalSec = computedArr;
+        cur.departureSec = computedArr;
+        cursorSec = computedArr;
+      }
+    } else {
+      const node = getNodeById(graph, cur.nodeId);
+      const isMajor = (node?.platformCount ?? 1) >= 2 || Boolean(node?.hasPassingSiding);
+      const dwell = computeRecommendedDwellSec({
+        timeSec: computedArr,
+        direction: train.direction,
+        trainClass: train.trainClass,
+        isMajorStation: isMajor,
+        isEndpoint: isLast,
+        isDepot: node?.kind === "depot",
+        isOvertake: Boolean(cur.overtakeWait),
+      });
+      cur.arrivalSec = computedArr;
+      cur.departureSec = computedArr + dwell;
+      cursorSec = cur.departureSec;
+    }
+  }
+  return { ...train, stops: interpolateUnspecifiedPassTimes(stops) };
+}
+
+/**
+ * 種別プリセット（停車/通過・任意到着番線）を既存列車へ一括反映し、時刻を自動再計算する。
+ */
+export function applyClassPresetsToTrains(
+  graph: TrackGraph,
+  timetable: Timetable,
+  targetClass?: TrainClass,
+): Timetable {
+  const presets = ensureClassPresets(graph, timetable);
+  const trains = timetable.trains.map((tr) => {
+    if (tr.isSpare || tr.stops.length < 2) return tr;
+    if (targetClass && tr.trainClass !== targetClass) return tr;
+    const preset = presets[tr.trainClass];
+    if (!preset) return tr;
+
+    const updatedStops = tr.stops.map((s, idx) => {
+      const isEnd = idx === 0 || idx === tr.stops.length - 1;
+      const gId = getNodeGroupId(graph, s.nodeId);
+      const rule = preset.stationRules[gId];
+      if (!rule) return s;
+
+      const prefPlat = tr.direction === "outbound" ? rule.outboundPlatform : rule.inboundPlatform;
+      let nextNodeId = s.nodeId;
+      let nextPlatform = s.platform;
+      if (prefPlat !== undefined) {
+        const cand = graph.nodes.find(
+          (n) => n.stationGroupId === gId && n.kind === "station" && n.platformNumber === prefPlat,
+        );
+        if (cand) {
+          const prevStop = idx > 0 ? tr.stops[idx - 1] : null;
+          const nextStop = idx < tr.stops.length - 1 ? tr.stops[idx + 1] : null;
+          const inOk = !prevStop || Boolean(computeRoutePathWithWaypoints(graph, prevStop.nodeId, cand.id, []));
+          const outOk = !nextStop || Boolean(computeRoutePathWithWaypoints(graph, cand.id, nextStop.nodeId, []));
+          if (inOk && outOk) {
+            nextNodeId = cand.id;
+            nextPlatform = prefPlat;
+          }
+        }
+      }
+
+      if (isEnd) {
+        return { ...s, nodeId: nextNodeId, platform: nextPlatform };
+      }
+      const nextPass = !rule.stop;
+      return {
+        ...s,
+        nodeId: nextNodeId,
+        platform: nextPlatform,
+        pass: nextPass,
+        passTimeSpecified: nextPass ? (s.pass ? s.passTimeSpecified : false) : undefined,
+      };
+    });
+
+    return recalculateTrainStopTimes(graph, { ...tr, stops: updatedStops });
+  });
+  return { ...timetable, classPresets: presets, trains };
+}
+
+/**
+ * 指定列車・指定駅の着時刻/発時刻/通過/通過時刻指定/番線/待避を更新する純粋関数。
+ */
+export function updateTrainStopTimes(
+  timetable: Timetable,
+  trainId: string,
+  stopIndex: number,
+  patch: Partial<
+    Pick<TrainStop, "arrivalSec" | "departureSec" | "pass" | "passTimeSpecified" | "platform" | "overtakeWait">
+  >,
+  cascadeShift = false,
+): Timetable {
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) => {
+      if (tr.id !== trainId) return tr;
+      const oldStop = tr.stops[stopIndex];
+      if (!oldStop) return tr;
+
+      const nextPass = patch.pass !== undefined ? patch.pass : oldStop.pass;
+      let nextPassSpec = patch.passTimeSpecified !== undefined ? patch.passTimeSpecified : oldStop.passTimeSpecified;
+      let nextArr = patch.arrivalSec ?? oldStop.arrivalSec;
+      let nextDep = patch.departureSec ?? oldStop.departureSec;
+
+      if (patch.pass === true && !oldStop.pass) {
+        nextPassSpec = patch.passTimeSpecified ?? false;
+        nextDep = nextArr;
+      } else if (patch.pass === false && oldStop.pass) {
+        nextPassSpec = undefined;
+        nextDep = Math.max(nextArr + 30, nextDep);
+      } else if (nextPass && patch.passTimeSpecified === true) {
+        const pinned = patch.departureSec ?? patch.arrivalSec ?? oldStop.departureSec;
+        nextArr = pinned;
+        nextDep = pinned;
+      } else if (!nextPass) {
+        nextPassSpec = undefined;
+        nextDep = Math.max(nextArr, nextDep);
+      }
+
+      const deltaDep = nextDep - oldStop.departureSec;
+
+      const stops = tr.stops.map((s, idx) => {
+        if (idx === stopIndex) {
+          return {
+            ...s,
+            ...patch,
+            pass: nextPass,
+            passTimeSpecified: nextPassSpec,
+            arrivalSec: nextArr,
+            departureSec: nextDep,
+          };
+        }
+        if (cascadeShift && idx > stopIndex && deltaDep !== 0) {
+          return {
+            ...s,
+            arrivalSec: Math.max(0, s.arrivalSec + deltaDep),
+            departureSec: Math.max(0, s.departureSec + deltaDep),
+          };
+        }
+        return s;
+      });
+
+      return { ...tr, stops: interpolateUnspecifiedPassTimes(stops) };
+    }),
+  };
+}
+
+/**
+ * 物理1線駅・車庫での番線/留置線変更時、stop.nodeId を同じ駅または車庫グループの対応ノードへ差し替える。
+ * 車庫留置番線を変更した場合は originDepotNodeId / returnDepotNodeId および編成の homeNodeId も同期する。
+ */
+export function changeTrainStopPlatform(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainId: string,
+  stopIndex: number,
+  newPlatformNumber: number,
+): Timetable {
+  let updatedHomeTrainsetId: string | null = null;
+  let updatedHomeNodeId: string | null = null;
+  let editedTrainsetId: string | null = null;
+  let editedStopRole: "first" | "last" | null = null;
+  let editedNewNodeId: string | null = null;
+  let editedNewPlatform = newPlatformNumber;
+
+  const trains = timetable.trains.map((tr) => {
+    if (tr.id !== trainId) return tr;
+    const stop = tr.stops[stopIndex];
+    if (!stop) return tr;
+    const curNode = getNodeById(graph, stop.nodeId);
+    let nextNodeId = stop.nodeId;
+    let isDepotSlotChange = false;
+
+    if (curNode?.stationGroupId) {
+      const match = graph.nodes.find(
+        (n) =>
+          n.stationGroupId === curNode.stationGroupId &&
+          n.kind === "station" &&
+          n.platformNumber === newPlatformNumber,
+      );
+      if (match) nextNodeId = match.id;
+    } else if (curNode?.depotGroupId) {
+      const match = graph.nodes.find(
+        (n) =>
+          n.depotGroupId === curNode.depotGroupId &&
+          n.kind === "depot" &&
+          n.stablingSlot === newPlatformNumber,
+      );
+      if (match) {
+        nextNodeId = match.id;
+        isDepotSlotChange = true;
+      }
+    }
+
+    if (isDepotSlotChange && tr.trainsetId) {
+      if (stopIndex === 0 || stopIndex === tr.stops.length - 1) {
+        updatedHomeTrainsetId = tr.trainsetId;
+        updatedHomeNodeId = nextNodeId;
+      }
+    }
+
+    if (tr.trainsetId && (stopIndex === 0 || stopIndex === tr.stops.length - 1)) {
+      editedTrainsetId = tr.trainsetId;
+      editedStopRole = stopIndex === 0 ? "first" : "last";
+      editedNewNodeId = nextNodeId;
+      editedNewPlatform = newPlatformNumber;
+    }
+
+    return {
+      ...tr,
+      originDepotNodeId: isDepotSlotChange && stopIndex === 0 ? nextNodeId : tr.originDepotNodeId,
+      returnDepotNodeId:
+        isDepotSlotChange && stopIndex === tr.stops.length - 1 ? nextNodeId : tr.returnDepotNodeId,
+      stops: tr.stops.map((s, idx) =>
+        idx === stopIndex ? { ...s, nodeId: nextNodeId, platform: newPlatformNumber } : s,
+      ),
+    };
+  });
+
+  let nextTrainsets = timetable.trainsets;
+  if (updatedHomeTrainsetId && updatedHomeNodeId && nextTrainsets) {
+    nextTrainsets = nextTrainsets.map((ts) =>
+      ts.id === updatedHomeTrainsetId ? { ...ts, homeNodeId: updatedHomeNodeId! } : ts,
+    );
+  }
+
+  let nextTimetable: Timetable = { ...timetable, trains, trainsets: nextTrainsets };
+
+  // 同一編成の隣接スジ（前スジ到着番線⇔次スジ出発番線）が到達可能なら自動同期してワープを防ぐ
+  if (editedTrainsetId && editedStopRole && editedNewNodeId) {
+    const chain = nextTimetable.trains
+      .filter((t) => !t.isSpare && t.trainsetId === editedTrainsetId && t.stops.length >= 2)
+      .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+    const curIdx = chain.findIndex((t) => t.id === trainId);
+    const editedNode = getNodeById(graph, editedNewNodeId);
+    const isDepot = editedNode?.kind === "depot";
+
+    if (curIdx >= 0 && editedStopRole === "last" && curIdx < chain.length - 1) {
+      const nextTr = chain[curIdx + 1];
+      const nextStart = nextTr.stops[0];
+      if (
+        getNodeGroupId(graph, nextStart.nodeId) === getNodeGroupId(graph, editedNewNodeId) &&
+        nextStart.nodeId !== editedNewNodeId &&
+        computeRoutePathWithWaypoints(
+          graph,
+          editedNewNodeId,
+          nextTr.stops[1].nodeId,
+          nextStart.viaWaypoints ?? [],
+        )
+      ) {
+        nextTimetable = {
+          ...nextTimetable,
+          trains: nextTimetable.trains.map((t) =>
+            t.id === nextTr.id
+              ? {
+                  ...t,
+                  originDepotNodeId: isDepot ? editedNewNodeId! : t.originDepotNodeId,
+                  stops: t.stops.map((s, idx) =>
+                    idx === 0 ? { ...s, nodeId: editedNewNodeId!, platform: editedNewPlatform } : s,
+                  ),
+                }
+              : t,
+          ),
+        };
+      }
+    } else if (curIdx > 0 && editedStopRole === "first") {
+      const prevTr = chain[curIdx - 1];
+      const prevEndIdx = prevTr.stops.length - 1;
+      const prevEnd = prevTr.stops[prevEndIdx];
+      const prevPenult = prevTr.stops[prevEndIdx - 1];
+      if (
+        getNodeGroupId(graph, prevEnd.nodeId) === getNodeGroupId(graph, editedNewNodeId) &&
+        prevEnd.nodeId !== editedNewNodeId &&
+        computeRoutePathWithWaypoints(
+          graph,
+          prevPenult.nodeId,
+          editedNewNodeId,
+          prevPenult.viaWaypoints ?? [],
+        )
+      ) {
+        nextTimetable = {
+          ...nextTimetable,
+          trains: nextTimetable.trains.map((t) =>
+            t.id === prevTr.id
+              ? {
+                  ...t,
+                  returnDepotNodeId: isDepot ? editedNewNodeId! : t.returnDepotNodeId,
+                  stops: t.stops.map((s, idx) =>
+                    idx === prevEndIdx
+                      ? { ...s, nodeId: editedNewNodeId!, platform: editedNewPlatform }
+                      : s,
+                  ),
+                }
+              : t,
+          ),
+        };
+      }
+    }
+  }
+
+  return nextTimetable;
+}
+
+/**
+ * 列車の経由地（支線・環状線等の経路一意化）を更新する純粋関数。
+ */
+export function updateTrainWaypoints(
+  timetable: Timetable,
+  trainId: string,
+  waypoints: RouteWaypoint[],
+): Timetable {
+  return {
+    ...timetable,
+    trains: timetable.trains.map((tr) =>
+      tr.id === trainId ? { ...tr, waypoints: waypoints.map((w) => ({ ...w })) } : tr,
+    ),
+  };
+}
+
+function resolveStationEndpoint(graph: TrackGraph, refId: string): TrackNode | null {
+  const exact = graph.nodes.find((n) => n.id === refId);
+  if (exact) return exact;
+  const byGroup = graph.nodes.find((n) => n.stationGroupId === refId && n.kind === "station");
+  if (byGroup) return byGroup;
+  const byDepot = graph.nodes.find((n) => n.depotGroupId === refId && n.kind === "depot");
+  return byDepot ?? null;
+}
+
+export interface TrainsetDutySummary {
+  trainsetId: string;
+  name: string;
+  dutyNumber: string;
+  cars: number;
+  homeNodeId: string;
+  trains: TrainSchedule[];
+  startNodeId: string;
+  endNodeId: string;
+  isBalanced: boolean;
+  hasWarp: boolean;
+  platformMismatchCount: number;
+}
+
+/**
+ * 既存ダイヤ（旧 .tnet 互換含む）から独立した車両編成（TrainsetSpec）配列を導出・正規化する。
+ */
+export function ensureTrainsets(graph: TrackGraph, timetable: Timetable): TrainsetSpec[] {
+  const trainById = new Map<string, TrainSchedule>();
+  for (const t of timetable.trains) {
+    if (!t.isSpare) trainById.set(t.id, t);
+  }
+
+  if (timetable.trainsets) {
+    return timetable.trainsets.map((ts) => ({
+      ...ts,
+      assignedTrainIds: ts.assignedTrainIds.filter((id) => trainById.has(id)),
+    }));
+  }
+
+  const fallbackHome =
+    graph.nodes.find((n) => n.kind === "depot")?.id ??
+    graph.nodes.find((n) => n.kind === "station")?.id ??
+    "";
+
+  const bySet = new Map<string, TrainSchedule[]>();
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || tr.stops.length < 2) continue;
+    const key = tr.trainsetId?.trim();
+    if (!key) continue;
+    const list = bySet.get(key) ?? [];
+    list.push(tr);
+    bySet.set(key, list);
+  }
+
+  const out: TrainsetSpec[] = [];
+  for (const [id, list] of bySet.entries()) {
+    const ordered = [...list].sort((a, b) => {
+      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
+      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
+    });
+    const first = ordered[0];
+    const dutyNumber =
+      ordered.find((t) => t.dutyNumber)?.dutyNumber ?? `${id.replace(/^F/i, "") || id}運用`;
+    out.push({
+      id,
+      name: `${id}編成`,
+      dutyNumber,
+      cars: first.cars,
+      capacity: first.cars * 145,
+      homeNodeId: first.originDepotNodeId ?? first.stops[0]?.nodeId ?? fallbackHome,
+      assignedTrainIds: ordered.map((t) => t.id),
+    });
+  }
+
+  return out.sort((a, b) => a.dutyNumber.localeCompare(b.dutyNumber, "ja"));
+}
+
+/**
+ * 車両編成側の割当（trainsets[].assignedTrainIds）を列車（trains[]）側へ単一ソース同期する。
+ * 編成未割当の列車は削除せず trainsetId / dutyNumber / dutyOrder をクリアして保持する。
+ */
+export function syncTrainsetAssignments(
+  timetable: Timetable,
+  trainsets: TrainsetSpec[],
+): Timetable {
+  const assignMeta = new Map<string, { ts: TrainsetSpec; order: number }>();
+  const normalizedSets: TrainsetSpec[] = trainsets.map((ts) => {
+    const seen = new Set<string>();
+    const uniqueIds: string[] = [];
+    for (const id of ts.assignedTrainIds) {
+      if (seen.has(id) || assignMeta.has(id)) continue;
+      if (!timetable.trains.some((t) => t.id === id)) continue;
+      seen.add(id);
+      uniqueIds.push(id);
+      assignMeta.set(id, { ts, order: uniqueIds.length });
+    }
+    return { ...ts, capacity: ts.cars * 145, assignedTrainIds: uniqueIds };
+  });
+
+  const trains = timetable.trains.map((tr) => {
+    if (tr.isSpare) return tr;
+    const meta = assignMeta.get(tr.id);
+    if (!meta) {
+      // 未割当スジは車両未割当として両数・定員を 0 に保つ（両数は割当編成で決まる）
+      if (
+        !tr.trainsetId &&
+        !tr.dutyNumber &&
+        tr.dutyOrder === undefined &&
+        tr.cars === 0 &&
+        tr.capacity === 0
+      ) {
+        return tr;
+      }
+      return {
+        ...tr,
+        trainsetId: undefined,
+        dutyNumber: undefined,
+        dutyOrder: undefined,
+        cars: 0,
+        capacity: 0,
+      };
+    }
+    const isDeadhead = Boolean(tr.isDeadhead || tr.trainClass === "deadhead");
+    return {
+      ...tr,
+      trainsetId: meta.ts.id,
+      dutyNumber: meta.ts.dutyNumber,
+      dutyOrder: meta.order,
+      cars: meta.ts.cars,
+      capacity: isDeadhead ? 0 : meta.ts.cars * 145,
+      originDepotNodeId: meta.ts.homeNodeId || tr.originDepotNodeId,
+      returnDepotNodeId: meta.ts.homeNodeId || tr.returnDepotNodeId,
+    };
+  });
+
+  return {
+    ...timetable,
+    trainsets: normalizedSets,
+    trains,
+  };
+}
+
+/**
+ * 新規車両編成を追加する（担当スジ0本から作成でき、後から既存スジを割り当て可能）。
+ */
+export function createTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  spec: { id?: string; name?: string; dutyNumber?: string; cars: number; homeNodeId: string },
+): { timetable: Timetable; created: TrainsetSpec } {
+  const trainsets = ensureTrainsets(graph, timetable);
+  const usedIds = new Set(trainsets.map((t) => t.id));
+  let id = spec.id?.trim() || "";
+  if (!id || usedIds.has(id)) {
+    for (let n = trainsets.length + 1; n < 999; n++) {
+      const cand = `F${String(n).padStart(2, "0")}`;
+      if (!usedIds.has(cand)) {
+        id = cand;
+        break;
+      }
+    }
+  }
+  const cars = Math.max(1, Math.min(12, Math.round(spec.cars)));
+  const created: TrainsetSpec = {
+    id,
+    name: spec.name?.trim() || `${id}編成`,
+    dutyNumber: spec.dutyNumber?.trim() || `${id.replace(/^F/i, "") || id}運用`,
+    cars,
+    capacity: cars * 145,
+    homeNodeId: spec.homeNodeId,
+    assignedTrainIds: [],
+  };
+  return {
+    timetable: syncTrainsetAssignments(timetable, [...trainsets, created]),
+    created,
+  };
+}
+
+/**
+ * 車両編成を削除する（担当していた片道列車ダイヤは消さず「未割当スジ」として保持）。
+ */
+export function deleteTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+): Timetable {
+  const nextSets = ensureTrainsets(graph, timetable).filter((t) => t.id !== trainsetId);
+  return syncTrainsetAssignments(timetable, nextSets);
+}
+
+/**
+ * 指定車庫グループ内でまだ他編成に割り当てられていない最初の留置スロットノードIDを返す。
+ */
+export function findAvailableDepotSlot(
+  graph: TrackGraph,
+  timetable: Timetable,
+  preferredNodeId: string,
+  excludeTrainsetId?: string,
+): string {
+  const prefNode = getNodeById(graph, preferredNodeId);
+  if (!prefNode?.depotGroupId) return preferredNodeId;
+  const used = new Set<string>();
+  for (const ts of ensureTrainsets(graph, timetable)) {
+    if (excludeTrainsetId && ts.id === excludeTrainsetId) continue;
+    used.add(ts.homeNodeId);
+  }
+  for (const tr of timetable.trains) {
+    if (tr.isSpare || (excludeTrainsetId && tr.trainsetId === excludeTrainsetId)) continue;
+    const firstId = tr.stops[0]?.nodeId;
+    if (firstId) used.add(firstId);
+  }
+  if (!used.has(preferredNodeId)) return preferredNodeId;
+  const slots = graph.nodes
+    .filter((n) => n.depotGroupId === prefNode.depotGroupId && n.kind === "depot")
+    .sort((a, b) => (a.stablingSlot ?? 0) - (b.stablingSlot ?? 0));
+  const free = slots.find((s) => !used.has(s.id));
+  return free?.id ?? preferredNodeId;
+}
+
+/**
+ * 車両編成の属性（名称・運用番号・両数・所属車庫/留置番線）を更新し、割当済み列車へ反映する。
+ * homeNodeId を同じ車庫内の別留置番線へ変更した場合は、出庫・入庫スジの端駅ノードも自動追従する。
+ */
+export function updateTrainsetSpec(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+  patch: Partial<Pick<TrainsetSpec, "name" | "dutyNumber" | "cars" | "homeNodeId">>,
+): Timetable {
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) => {
+    if (ts.id !== trainsetId) return ts;
+    const cars = patch.cars !== undefined ? Math.max(1, Math.min(12, Math.round(patch.cars))) : ts.cars;
+    return {
+      ...ts,
+      name: patch.name !== undefined ? patch.name.trim() || ts.name : ts.name,
+      dutyNumber: patch.dutyNumber !== undefined ? patch.dutyNumber.trim() || ts.dutyNumber : ts.dutyNumber,
+      cars,
+      capacity: cars * 145,
+      homeNodeId: patch.homeNodeId !== undefined ? patch.homeNodeId : ts.homeNodeId,
+    };
+  });
+  let updated = syncTrainsetAssignments(timetable, nextSets);
+
+  if (patch.homeNodeId) {
+    const newNode = getNodeById(graph, patch.homeNodeId);
+    const ts = updated.trainsets?.find((t) => t.id === trainsetId);
+    if (newNode?.depotGroupId && ts && ts.assignedTrainIds.length > 0) {
+      const firstId = ts.assignedTrainIds[0];
+      const lastId = ts.assignedTrainIds[ts.assignedTrainIds.length - 1];
+      const newSlot = newNode.stablingSlot ?? 1;
+      updated = {
+        ...updated,
+        trains: updated.trains.map((tr) => {
+          if (tr.id !== firstId && tr.id !== lastId) return tr;
+          let stops = tr.stops;
+          let changed = false;
+          if (tr.id === firstId && stops[0]) {
+            const sn = getNodeById(graph, stops[0].nodeId);
+            if (sn && sn.depotGroupId === newNode.depotGroupId && sn.kind === "depot") {
+              stops = stops.map((s, idx) =>
+                idx === 0 ? { ...s, nodeId: newNode.id, platform: newSlot } : s,
+              );
+              changed = true;
+            }
+          }
+          if (tr.id === lastId && stops.length > 0) {
+            const lastIdx = stops.length - 1;
+            const en = getNodeById(graph, stops[lastIdx].nodeId);
+            if (en && en.depotGroupId === newNode.depotGroupId && en.kind === "depot") {
+              stops = stops.map((s, idx) =>
+                idx === lastIdx ? { ...s, nodeId: newNode.id, platform: newSlot } : s,
+              );
+              changed = true;
+            }
+          }
+          return changed ? { ...tr, stops } : tr;
+        }),
+      };
+    }
+  }
+
+  return updated;
+}
+
+/**
+ * 同一車庫留置線に重複配置された編成を空き留置番線へ自動再配置し、出庫・入庫スジも同期する。
+ */
+export function autoResolveDepotSlotOverlaps(
+  graph: TrackGraph,
+  timetable: Timetable,
+): { timetable: Timetable; movedCount: number } {
+  const trainsets = ensureTrainsets(graph, timetable).sort((a, b) =>
+    a.dutyNumber.localeCompare(b.dutyNumber, "ja"),
+  );
+  const usedSlots = new Set<string>();
+  let current = timetable;
+  let movedCount = 0;
+
+  for (const ts of trainsets) {
+    const firstTrain = ts.assignedTrainIds.length > 0
+      ? current.trains.find((t) => t.id === ts.assignedTrainIds[0])
+      : undefined;
+    const slotNodeId = firstTrain?.stops[0]?.nodeId ?? ts.homeNodeId;
+    const node = getNodeById(graph, slotNodeId);
+    if (!node?.depotGroupId || node.kind !== "depot") continue;
+
+    if (!usedSlots.has(node.id)) {
+      usedSlots.add(node.id);
+      continue;
+    }
+
+    const candidates = graph.nodes
+      .filter((n) => n.depotGroupId === node.depotGroupId && n.kind === "depot")
+      .sort((a, b) => (a.stablingSlot ?? 0) - (b.stablingSlot ?? 0));
+    const free = candidates.find((c) => !usedSlots.has(c.id));
+    if (free) {
+      current = updateTrainsetSpec(graph, current, ts.id, { homeNodeId: free.id });
+      usedSlots.add(free.id);
+      movedCount++;
+    }
+  }
+
+  return { timetable: current, movedCount };
+}
+
+/**
+ * 既存の片道列車（スジ）を任意の車両編成へ割当・移管・割当解除（null）する。
+ */
+export function assignTrainToTrainset(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainId: string,
+  targetTrainsetId: string | null,
+): Timetable {
+  const train = timetable.trains.find((t) => t.id === trainId);
+  if (!train) return timetable;
+  const depSec = train.stops[0]?.departureSec ?? 0;
+  const trainById = new Map(timetable.trains.map((t) => [t.id, t]));
+
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) => {
+    const filtered = ts.assignedTrainIds.filter((id) => id !== trainId);
+    if (targetTrainsetId && ts.id === targetTrainsetId) {
+      // 発車時刻順に自然な位置へ挿入
+      const inserted = [...filtered, trainId].sort(
+        (a, b) => (trainById.get(a)?.stops[0]?.departureSec ?? depSec) - (trainById.get(b)?.stops[0]?.departureSec ?? depSec),
+      );
+      return { ...ts, assignedTrainIds: inserted };
+    }
+    return { ...ts, assignedTrainIds: filtered };
+  });
+
+  const synced = syncTrainsetAssignments(timetable, nextSets);
+  if (!targetTrainsetId) return synced;
+  return alignTrainsetTurnbackPlatforms(graph, synced, targetTrainsetId).timetable;
+}
+
+/**
+ * 同一編成で連続するスジの到着番線と次スジの出発番線が一致しない箇所を、到達可能性を検証した上で自動修正する。
+ */
+export function alignTrainsetTurnbackPlatforms(
+  graph: TrackGraph,
+  timetable: Timetable,
+  targetTrainsetId?: string,
+): { timetable: Timetable; fixedCount: number; unresolvedCount: number } {
+  let fixedCount = 0;
+  let unresolvedCount = 0;
+  const trains = timetable.trains.map((t) => ({
+    ...t,
+    stops: t.stops.map((s) => ({ ...s })),
+  }));
+  const trainById = new Map(trains.map((t) => [t.id, t]));
+  let nextTrainsets = timetable.trainsets ? timetable.trainsets.map((ts) => ({ ...ts })) : undefined;
+
+  const sets = ensureTrainsets(graph, timetable).filter(
+    (ts) => !targetTrainsetId || ts.id === targetTrainsetId,
+  );
+
+  for (const ts of sets) {
+    const ordered = ts.assignedTrainIds
+      .map((id) => trainById.get(id))
+      .filter((t): t is TrainSchedule => Boolean(t && !t.isSpare && t.stops.length >= 2))
+      .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const cur = ordered[i];
+      const next = ordered[i + 1];
+      const curEndIdx = cur.stops.length - 1;
+      const curEnd = cur.stops[curEndIdx];
+      const nextStart = next.stops[0];
+      const curGroup = getNodeGroupId(graph, curEnd.nodeId);
+      const nextGroup = getNodeGroupId(graph, nextStart.nodeId);
+      if (curGroup !== nextGroup || curEnd.nodeId === nextStart.nodeId) continue;
+
+      const curEndNode = getNodeById(graph, curEnd.nodeId);
+      const nextStartNode = getNodeById(graph, nextStart.nodeId);
+      const curPenult = cur.stops[curEndIdx - 1];
+      const nextSecond = next.stops[1];
+
+      // 戦略1: 次スジの出発番線を前スジの到着番線に合わせる
+      if (
+        computeRoutePathWithWaypoints(
+          graph,
+          curEnd.nodeId,
+          nextSecond.nodeId,
+          nextStart.viaWaypoints ?? [],
+        )
+      ) {
+        const platNum = curEndNode?.stablingSlot ?? curEndNode?.platformNumber ?? curEnd.platform;
+        next.stops[0] = { ...nextStart, nodeId: curEnd.nodeId, platform: platNum };
+        if (curEndNode?.kind === "depot") next.originDepotNodeId = curEnd.nodeId;
+        fixedCount++;
+        continue;
+      }
+
+      // 戦略2: 前スジの到着番線を次スジの出発番線に合わせる
+      if (
+        computeRoutePathWithWaypoints(
+          graph,
+          curPenult.nodeId,
+          nextStart.nodeId,
+          curPenult.viaWaypoints ?? [],
+        )
+      ) {
+        const platNum = nextStartNode?.stablingSlot ?? nextStartNode?.platformNumber ?? nextStart.platform;
+        cur.stops[curEndIdx] = { ...curEnd, nodeId: nextStart.nodeId, platform: platNum };
+        if (nextStartNode?.kind === "depot") cur.returnDepotNodeId = nextStart.nodeId;
+        fixedCount++;
+        continue;
+      }
+
+      // 戦略3: 同一駅/車庫グループ内で双方から到達可能な共通番線・留置線を探す
+      const candidates = graph.nodes.filter(
+        (n) =>
+          (n.stationGroupId === curGroup && n.kind === "station") ||
+          (n.depotGroupId === curGroup && n.kind === "depot"),
+      );
+      const common = candidates.find(
+        (cand) =>
+          computeRoutePathWithWaypoints(
+            graph,
+            curPenult.nodeId,
+            cand.id,
+            curPenult.viaWaypoints ?? [],
+          ) &&
+          computeRoutePathWithWaypoints(
+            graph,
+            cand.id,
+            nextSecond.nodeId,
+            nextStart.viaWaypoints ?? [],
+          ),
+      );
+      if (common) {
+        const platNum = common.stablingSlot ?? common.platformNumber ?? curEnd.platform;
+        cur.stops[curEndIdx] = { ...curEnd, nodeId: common.id, platform: platNum };
+        next.stops[0] = { ...nextStart, nodeId: common.id, platform: platNum };
+        if (common.kind === "depot") {
+          cur.returnDepotNodeId = common.id;
+          next.originDepotNodeId = common.id;
+        }
+        fixedCount++;
+        continue;
+      }
+
+      unresolvedCount++;
+    }
+
+    if (ordered.length > 0 && nextTrainsets) {
+      const firstNode = getNodeById(graph, ordered[0].stops[0].nodeId);
+      if (firstNode?.kind === "depot") {
+        const tsEntry = nextTrainsets.find((s) => s.id === ts.id);
+        if (tsEntry) tsEntry.homeNodeId = firstNode.id;
+      }
+    }
+  }
+
+  return {
+    timetable: { ...timetable, trains, trainsets: nextTrainsets },
+    fixedCount,
+    unresolvedCount,
+  };
+}
+
+/**
+ * どの車両編成にも割り当てられていない片道列車（スジ）一覧を返す。
+ */
+export function getUnassignedTrains(graph: TrackGraph, timetable: Timetable): TrainSchedule[] {
+  const assigned = new Set<string>();
+  for (const ts of ensureTrainsets(graph, timetable)) {
+    for (const id of ts.assignedTrainIds) assigned.add(id);
+  }
+  return timetable.trains
+    .filter((t) => !t.isSpare && !assigned.has(t.id))
+    .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+}
+
+/**
+ * 日本の鉄道方式に基づき、方向と種別から重複しない列車番号を提案する。
+ * - 下り（outbound）= 奇数
+ * - 上り（inbound）= 偶数
+ * - 回送（deadhead）= 先頭「回」付与
+ */
+export function suggestTrainNumber(
+  direction: "outbound" | "inbound",
+  trainClass: TrainClass,
+  existingNumbers: Iterable<string> = [],
+): string {
+  const used = new Set<string>(existingNumbers);
+  const isDeadhead = trainClass === "deadhead";
+  const prefix = isDeadhead ? "回" : "";
+  const base =
+    trainClass === "deadhead"
+      ? 800
+      : trainClass === "express"
+        ? 900
+        : trainClass === "rapid"
+          ? 300
+          : 100;
+  const startNum = direction === "outbound" ? base + 1 : base + 2;
+  for (let n = startNum; n < base + 200; n += 2) {
+    const candidate = `${prefix}${n}M`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `${prefix}${startNum}M`;
+}
+
+/**
+ * 編成（TrainsetSpec）ごとの終日運用シーケンス・始終一致・ワープ有無を集計する。
+ * 担当列車 0 本の空き編成も含めて返す。
+ */
+export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): TrainsetDutySummary[] {
+  const trainsets = ensureTrainsets(graph, timetable);
+  const trainById = new Map(timetable.trains.map((t) => [t.id, t]));
+
+  const summaries: TrainsetDutySummary[] = [];
+  for (const ts of trainsets) {
+    const ordered = ts.assignedTrainIds
+      .map((id) => trainById.get(id))
+      .filter((t): t is TrainSchedule => Boolean(t && !t.isSpare && t.stops.length >= 2));
+
+    if (ordered.length === 0) {
+      summaries.push({
+        trainsetId: ts.id,
+        name: ts.name,
+        dutyNumber: ts.dutyNumber,
+        cars: ts.cars,
+        homeNodeId: ts.homeNodeId,
+        trains: [],
+        startNodeId: ts.homeNodeId,
+        endNodeId: ts.homeNodeId,
+        isBalanced: true,
+        hasWarp: false,
+        platformMismatchCount: 0,
+      });
+      continue;
+    }
+
+    const first = ordered[0];
+    const last = ordered[ordered.length - 1];
+    const startNodeId = first.stops[0].nodeId;
+    const endNodeId = last.stops[last.stops.length - 1].nodeId;
+    const isBalanced = getNodeGroupId(graph, startNodeId) === getNodeGroupId(graph, endNodeId);
+
+    let hasWarp = false;
+    let platformMismatchCount = 0;
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const cur = ordered[i];
+      const next = ordered[i + 1];
+      const curEnd = cur.stops[cur.stops.length - 1];
+      const nextStart = next.stops[0];
+      const sameGroup =
+        getNodeGroupId(graph, curEnd.nodeId) === getNodeGroupId(graph, nextStart.nodeId);
+      if (!sameGroup) {
+        hasWarp = true;
+      } else if (curEnd.nodeId !== nextStart.nodeId) {
+        hasWarp = true;
+        platformMismatchCount++;
+      }
+      if (nextStart.departureSec < curEnd.arrivalSec) {
+        hasWarp = true;
+      }
+    }
+
+    summaries.push({
+      trainsetId: ts.id,
+      name: ts.name,
+      dutyNumber: ts.dutyNumber,
+      cars: ts.cars,
+      homeNodeId: ts.homeNodeId,
+      trains: ordered,
+      startNodeId,
+      endNodeId,
+      isBalanced,
+      hasWarp,
+      platformMismatchCount,
+    });
+  }
+
+  return summaries.sort((a, b) => a.dutyNumber.localeCompare(b.dutyNumber, "ja"));
+}
+
+/**
+ * 同一編成の運用順序を入れ替え、dutyOrder / assignedTrainIds を振り直し始発時刻を相互スワップする。
+ */
+export function reorderTrainInDuty(
+  timetable: Timetable,
+  trainsetId: string,
+  trainId: string,
+  delta: -1 | 1,
+): Timetable {
+  const dutyTrains = timetable.trains
+    .filter((t) => !t.isSpare && (t.trainsetId?.trim() || t.id) === trainsetId)
+    .sort((a, b) => {
+      const oa = a.dutyOrder ?? Number.POSITIVE_INFINITY;
+      const ob = b.dutyOrder ?? Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      return (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0);
+    });
+
+  const idx = dutyTrains.findIndex((t) => t.id === trainId);
+  const swapIdx = idx + delta;
+  if (idx < 0 || swapIdx < 0 || swapIdx >= dutyTrains.length) return timetable;
+
+  const a = dutyTrains[idx];
+  const b = dutyTrains[swapIdx];
+  const aDep0 = a.stops[0]?.departureSec ?? 0;
+  const bDep0 = b.stops[0]?.departureSec ?? 0;
+  const shiftA = bDep0 - aDep0;
+  const shiftB = aDep0 - bDep0;
+
+  const reordered = [...dutyTrains];
+  reordered[idx] = b;
+  reordered[swapIdx] = a;
+  const newOrderById = new Map<string, number>();
+  reordered.forEach((t, i) => newOrderById.set(t.id, i + 1));
+
+  const nextTrainsets = timetable.trainsets?.map((ts) =>
+    ts.id === trainsetId ? { ...ts, assignedTrainIds: reordered.map((t) => t.id) } : ts,
+  );
+
+  return {
+    ...timetable,
+    trainsets: nextTrainsets,
+    trains: timetable.trains.map((tr) => {
+      const newOrder = newOrderById.get(tr.id);
+      if (newOrder === undefined) return tr;
+      const shift = tr.id === a.id ? shiftA : tr.id === b.id ? shiftB : 0;
+      return {
+        ...tr,
+        dutyOrder: newOrder,
+        stops:
+          shift === 0
+            ? tr.stops
+            : tr.stops.map((s) => ({
+                ...s,
+                arrivalSec: Math.max(0, s.arrivalSec + shift),
+                departureSec: Math.max(0, s.departureSec + shift),
+              })),
+      };
+    }),
+  };
+}
+
+/**
+ * 編成の末尾（または空き編成なら所属位置）から連続する折返し・回送の次運用を追加し、列車番号を自動切替する。
+ */
+export function appendDutyTrip(
+  graph: TrackGraph,
+  timetable: Timetable,
+  trainsetId: string,
+  opts: {
+    endNodeId: string;
+    trainClass: TrainClass;
+    turnbackDwellSec?: number;
+    number?: string;
+    waypoints?: RouteWaypoint[];
+  },
+): { timetable: Timetable; created: TrainSchedule } | null {
+  const duty = getTrainsetDuties(graph, timetable).find((d) => d.trainsetId === trainsetId);
+  if (!duty) return null;
+
+  const last = duty.trains[duty.trains.length - 1];
+  const lastEndStop = last?.stops[last.stops.length - 1];
+  const startNode = resolveStationEndpoint(graph, lastEndStop?.nodeId ?? duty.homeNodeId);
+  const endNode = resolveStationEndpoint(graph, opts.endNodeId);
+  if (!startNode || !endNode) return null;
+
+  const direction: "outbound" | "inbound" = startNode.km <= endNode.km ? "outbound" : "inbound";
+  const number =
+    opts.number?.trim() ||
+    suggestTrainNumber(
+      direction,
+      opts.trainClass,
+      timetable.trains.map((t) => t.number),
+    );
+  const departSec = lastEndStop
+    ? lastEndStop.arrivalSec + Math.max(60, opts.turnbackDwellSec ?? 240)
+    : timetable.startSec + 300;
+  const nextOrder = duty.trains.length + 1;
+  const isDeadhead = opts.trainClass === "deadhead";
+  const dirLabel = direction === "outbound" ? "下り" : "上り";
+  const classLabel =
+    isDeadhead ? "回送" : opts.trainClass === "express" ? "特急" : opts.trainClass === "rapid" ? "快速" : "普通";
+
+  const best = computeBestStationRoute(
+    graph,
+    startNode.id,
+    endNode.id,
+    opts.waypoints ?? [],
+    { pinFromNode: duty.trains.length > 0 },
+  );
+  if (!best) return null;
+
+  const created = createCustomTrainSchedule(graph, {
+    id: `tr-${trainsetId}-${nextOrder}-${Date.now().toString(36)}`,
+    number,
+    name: `${classLabel} ${dirLabel}（${trainsetId}）`,
+    trainClass: opts.trainClass,
+    cars: duty.cars,
+    startNodeId: best.fromNodeId,
+    endNodeId: best.toNodeId,
+    departSec,
+    originDepotNodeId: duty.homeNodeId,
+    returnDepotNodeId: isDeadhead && endNode.kind === "depot" ? best.toNodeId : duty.homeNodeId,
+    trainsetId,
+    isDeadhead,
+    waypoints: opts.waypoints,
+    dutyNumber: duty.dutyNumber,
+    dutyOrder: nextOrder,
+    classPreset: ensureClassPresets(graph, timetable)[opts.trainClass],
+  });
+  if (!created) return null;
+
+  const nextSets = ensureTrainsets(graph, timetable).map((ts) =>
+    ts.id === trainsetId
+      ? { ...ts, assignedTrainIds: [...ts.assignedTrainIds, created.id] }
+      : ts,
+  );
+  const merged: Timetable = {
+    ...timetable,
+    endSec: Math.max(timetable.endSec, created.stops[created.stops.length - 1].departureSec + 300),
+    trains: [...timetable.trains, created],
+  };
+
+  return {
+    timetable: syncTrainsetAssignments(merged, nextSets),
+    created,
+  };
+}
+
+/**
+ * 列車番号・運用番号・編成IDを更新する（dutyNumber 変更時は同一編成の全列車および TrainsetSpec へ反映）。
+ */
+export function updateTrainIdentity(
+  timetable: Timetable,
+  trainId: string,
+  patch: { number?: string; dutyNumber?: string; trainsetId?: string },
+): Timetable {
+  const target = timetable.trains.find((t) => t.id === trainId);
+  if (!target) return timetable;
+  const oldSetId = target.trainsetId?.trim() || target.id;
+  const nextSetId = patch.trainsetId !== undefined ? patch.trainsetId.trim() || undefined : target.trainsetId;
+  const nextDuty = patch.dutyNumber !== undefined ? patch.dutyNumber.trim() || undefined : undefined;
+
+  const nextTrainsets =
+    nextDuty !== undefined && timetable.trainsets
+      ? timetable.trainsets.map((ts) => (ts.id === oldSetId ? { ...ts, dutyNumber: nextDuty || ts.dutyNumber } : ts))
+      : timetable.trainsets;
+
+  return {
+    ...timetable,
+    trainsets: nextTrainsets,
+    trains: timetable.trains.map((tr) => {
+      const sameSet = (tr.trainsetId?.trim() || tr.id) === oldSetId;
+      if (tr.id === trainId) {
+        return {
+          ...tr,
+          number: patch.number !== undefined ? patch.number.trim() || tr.number : tr.number,
+          trainsetId: nextSetId,
+          dutyNumber: nextDuty !== undefined ? nextDuty : tr.dutyNumber,
+        };
+      }
+      if (nextDuty !== undefined && sameSet) {
+        return { ...tr, dutyNumber: nextDuty };
+      }
+      return tr;
+    }),
+  };
+}
+
+/**
+ * 任意の始発駅/車庫〜終着駅/車庫（および環状線・支線の経由地リスト）で列車スケジュールを生成する。
+ * cars 未指定時は 0（編成未割当）として生成し、車両編成を割り当てた際に両数・定員が自動決定される。
+ * classPreset の停車/通過・任意到着番線設定を反映し、通過時は停車・加減速ロスなしの時刻を自動計算する。
+ */
+export function createCustomTrainSchedule(
+  graph: TrackGraph,
+  params: {
+    id?: string;
+    number: string;
+    name?: string;
+    trainClass: TrainClass;
+    cars?: number;
+    startNodeId: string;
+    endNodeId: string;
+    departSec: number;
+    originDepotNodeId?: string;
+    returnDepotNodeId?: string;
+    trainsetId?: string;
+    isDeadhead?: boolean;
+    waypoints?: RouteWaypoint[];
+    dutyNumber?: string;
+    dutyOrder?: number;
+    classPreset?: TrainClassPreset;
+    existingTrains?: TrainSchedule[];
+  },
+): TrainSchedule | null {
+  const startCandidate = resolveStationEndpoint(graph, params.startNodeId);
+  const endCandidate = resolveStationEndpoint(graph, params.endNodeId);
+  if (!startCandidate || !endCandidate) return null;
+
+  const isDeadhead = Boolean(params.isDeadhead || params.trainClass === "deadhead");
+  const effectiveClass: TrainClass = isDeadhead ? "deadhead" : params.trainClass;
+  const preset = params.classPreset ?? ensureClassPresets(graph)[effectiveClass];
+  const prelimDir: "outbound" | "inbound" = startCandidate.km <= endCandidate.km ? "outbound" : "inbound";
+
+  const pickPreferredNode = (cand: TrackNode): TrackNode => {
+    const gId = getNodeGroupId(graph, cand.id);
+    const rule = preset.stationRules[gId];
+    const prefPlat = prelimDir === "outbound" ? rule?.outboundPlatform : rule?.inboundPlatform;
+    if (prefPlat === undefined) return cand;
+    return (
+      graph.nodes.find(
+        (n) => n.stationGroupId === gId && n.kind === "station" && n.platformNumber === prefPlat,
+      ) ?? cand
+    );
+  };
+
+  const wps = params.waypoints ?? [];
+  const prefStart = pickPreferredNode(startCandidate);
+  const prefEnd = pickPreferredNode(endCandidate);
+  const best =
+    computeBestStationRoute(graph, prefStart.id, prefEnd.id, wps, {
+      pinFromNode: prefStart.id !== startCandidate.id,
+      pinToNode: prefEnd.id !== endCandidate.id,
+    }) ?? computeBestStationRoute(graph, startCandidate.id, endCandidate.id, wps);
+  if (!best || best.path.length === 0) return null;
+
+  const startNode = getNodeById(graph, best.fromNodeId) ?? startCandidate;
+  const endNode = getNodeById(graph, best.toNodeId) ?? endCandidate;
+  const path = best.path;
+
+  const direction: "outbound" | "inbound" = startNode.km <= endNode.km ? "outbound" : "inbound";
+  const resolvedCars =
+    params.cars !== undefined ? Math.max(0, Math.min(12, Math.round(params.cars))) : 0;
+
+  // 通過ノード列から主要駅・車庫および終端を抽出（駅グループ連続重複は排除）
+  const stopNodes: TrackNode[] = [startNode];
+  let lastGroupId = getNodeGroupId(graph, startNode.id);
+  for (let i = 0; i < path.length; i++) {
+    const toNode = getNodeById(graph, path[i].toNodeId);
+    if (!toNode) continue;
+    const isLast = i === path.length - 1;
+    const gId = getNodeGroupId(graph, toNode.id);
+    if (isLast || (toNode.kind === "station" && gId !== lastGroupId)) {
+      let picked = toNode;
+      if (!isLast) {
+        const rule = preset.stationRules[gId];
+        const prefPlat = direction === "outbound" ? rule?.outboundPlatform : rule?.inboundPlatform;
+        if (prefPlat !== undefined && prefPlat !== toNode.platformNumber) {
+          const altNode = graph.nodes.find(
+            (n) => n.stationGroupId === gId && n.kind === "station" && n.platformNumber === prefPlat,
+          );
+          if (altNode) {
+            const prevStopNode = stopNodes[stopNodes.length - 1];
+            const inOk = Boolean(computeRoutePathWithWaypoints(graph, prevStopNode.id, altNode.id, []));
+            const outOk = Boolean(computeRoutePathWithWaypoints(graph, altNode.id, endNode.id, []));
+            if (inOk && outOk) picked = altNode;
+          }
+        }
+      }
+      stopNodes.push(picked);
+      lastGroupId = gId;
+    }
+  }
+
+  // 停車/通過設定・時間帯別停車時分・空きホーム自動選択・物理運転時分による時刻自動計算
+  const occ = params.existingTrains
+    ? collectStationPlatformOccupancy(graph, params.existingTrains)
+    : null;
+  const stops: TrainStop[] = [];
+  let cursorSec = params.departSec;
+  for (let i = 0; i < stopNodes.length; i++) {
+    let node = stopNodes[i];
+    const isStart = i === 0;
+    const isEnd = i === stopNodes.length - 1;
+    const gId = getNodeGroupId(graph, node.id);
+    const rule = preset.stationRules[gId];
+    const pass =
+      isStart || isEnd
+        ? false
+        : rule
+          ? !rule.stop
+          : isDeadhead
+            ? true
+            : effectiveClass === "express" && !node.hasPassingSiding;
+
+    if (!isStart) {
+      const prev = stops[i - 1];
+      const legPath = computeRoutePathWithWaypoints(graph, prev.nodeId, node.id, []);
+      cursorSec +=
+        legPath && legPath.length > 0
+          ? computePhysicsLegTravelSec(legPath, effectiveClass, !prev.pass, !pass, cursorSec)
+          : estimateLegTravelSec(graph, prev.nodeId, node.id, effectiveClass, !prev.pass, !pass);
+    }
+
+    const isMajor = (node.platformCount ?? 1) >= 2 || Boolean(node.hasPassingSiding);
+    const dwell = pass
+      ? 0
+      : computeRecommendedDwellSec({
+          timeSec: cursorSec,
+          direction,
+          trainClass: effectiveClass,
+          isMajorStation: isMajor,
+          isEndpoint: isStart || isEnd,
+          isDepot: node.kind === "depot",
+          isOvertake: false,
+        });
+
+    if (occ && !pass && node.kind === "station" && node.stationGroupId) {
+      const prevNodeId = !isStart ? stops[i - 1].nodeId : undefined;
+      const nextNodeId = !isEnd ? stopNodes[i + 1].id : undefined;
+      node = pickFreePlatformNode(
+        graph,
+        node.stationGroupId,
+        node,
+        direction,
+        false,
+        cursorSec,
+        cursorSec + dwell,
+        occ,
+        prevNodeId,
+        nextNodeId,
+      );
+      const pNum = node.platformNumber ?? (direction === "outbound" ? 2 : 3);
+      const list = occ.get(`${node.stationGroupId}:${pNum}`) ?? [];
+      list.push({ start: cursorSec - 45, end: cursorSec + dwell + 45 });
+      occ.set(`${node.stationGroupId}:${pNum}`, list);
+    }
+
+    stops.push({
+      nodeId: node.id,
+      arrivalSec: cursorSec,
+      departureSec: cursorSec + dwell,
+      pass,
+      passTimeSpecified: pass ? false : undefined,
+      platform: node.stablingSlot ?? node.platformNumber ?? (direction === "outbound" ? 2 : 3),
+      turnback: isEnd && stops.length > 0,
+    });
+    cursorSec += dwell;
+  }
+
+  return {
+    id: params.id ?? `tr-custom-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    number: params.number,
+    name: params.name ?? `${isDeadhead ? "回送" : params.number}`,
+    trainClass: effectiveClass,
+    direction,
+    cars: resolvedCars,
+    capacity: isDeadhead || resolvedCars <= 0 ? 0 : resolvedCars * 145,
+    originDepotNodeId: params.originDepotNodeId,
+    returnDepotNodeId: params.returnDepotNodeId,
+    trainsetId: params.trainsetId,
+    isDeadhead,
+    stops: interpolateUnspecifiedPassTimes(stops),
+    waypoints: wps.length > 0 ? wps.map((w) => ({ ...w })) : undefined,
+    dutyNumber: params.dutyNumber,
+    dutyOrder: params.dutyOrder,
+  };
+}

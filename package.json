@@ -1,0 +1,30 @@
+{
+  "name": "sujimia",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "スジミア（Sujimia）— 路線・ダイヤ・運行整理シミュレーター",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "npm run typecheck && cf build",
+    "typecheck": "cf workers types && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "vitest run --config vitest.config.ts",
+    "test:integration": "vitest run --config vitest.worker.config.ts",
+    "test:e2e": "playwright test",
+    "db:migrate:local": "cf d1 migrations apply 41c9afda-b432-4256-8cf8-b22b77037f6a --local"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^22.0.0",
+    "cf": "^1.4.0",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
