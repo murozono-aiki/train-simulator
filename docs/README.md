@@ -17,6 +17,7 @@
   - [`design.md`](./web-ui/design.md): デザイン方針（クラシック・台帳調）、レスポンシブ構成、WCAG 2.1 AA 配慮、SEO/JSON-LD 方針
 - **`records/`**
   - [`CHANGELOG.md`](./records/CHANGELOG.md): 変更履歴およびアーキテクチャ決定記録（ADR）
+  - [`ROADMAP.md`](./records/ROADMAP.md): 競合・実務比較、設計思想との照合、段階的機能改善ロードマップおよび技術検討メモ
 - **`rules/`**
   - [`operations.md`](./rules/operations.md): ブランチ・コミット規約、PR 規約、テスト方針、CI/CD・デプロイ制限
 
