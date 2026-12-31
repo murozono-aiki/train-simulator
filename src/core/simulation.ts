@@ -1,4 +1,5 @@
 import { getCachedArcLengthTable, sampleByDistance } from "./bezier";
+import { computeDynamicBoardingDwellSec, TIMETABLE_MIN_SEC } from "./scheduleModel";
 import {
   buildBlockOccupancies,
   computeEffectiveSpeedLimitKmh,
@@ -455,8 +456,18 @@ export function createInitialSimulationState(
   const parkedTrainsets = computeParkedTrainsets(graph, trains, effectiveTimetable);
   const ttEval = evaluateTimetableKpis(demandMap, graph, effectiveTimetable);
 
+  let earliestDepSec = Number.POSITIVE_INFINITY;
+  for (const t of trains) {
+    const dep = t.effectiveStops[0]?.departureSec;
+    if (dep !== undefined && dep < earliestDepSec) earliestDepSec = dep;
+  }
+  const initialTimeSec = Number.isFinite(earliestDepSec)
+    ? Math.min(timetable.startSec, Math.max(TIMETABLE_MIN_SEC, earliestDepSec - 60))
+    : timetable.startSec;
+
   const base: SimulationState = {
-    timeSec: timetable.startSec,
+    timeSec: initialTimeSec,
+    lastStationDepartureSec: {},
     demandMap,
     timetable: effectiveTimetable,
     trains,
@@ -500,6 +511,7 @@ export function stepSimulation(
 
   const state: SimulationState = {
     ...prev,
+    lastStationDepartureSec: { ...(prev.lastStationDepartureSec ?? {}) },
     trains: prev.trains.map((t) => ({
       ...t,
       actualTrail: t.actualTrail,
@@ -850,7 +862,8 @@ export function stepSimulation(
         const surgeInc = state.incidents.some(
           (inc) => !inc.resolved && inc.type === "PASSENGER_SURGE" && inc.targetNodeId === stop.nodeId,
         );
-        const minDwellSec = surgeInc ? 60 : 20;
+        const baseDwell = train.requiredDwellSec ?? 20;
+        const minDwellSec = surgeInc ? Math.max(baseDwell, 60) : baseDwell;
         const arrivedAt = train.arrivedAtSec ?? state.timeSec;
         const earliestDepartSec = Math.max(arrivedAt + minDwellSec, stop.departureSec);
 
@@ -861,8 +874,18 @@ export function stepSimulation(
           train.limitReason = "発車時刻待ち";
         } else if (emgActive) {
           train.limitReason = "防護無線抑止";
+        } else if (state.timeSec > stop.departureSec && state.timeSec < earliestDepartSec) {
+          const reason = surgeInc ? "surge" : train.dwellDelayReason;
+          train.limitReason =
+            reason === "surge"
+              ? "乗降遅延（旅客集中）"
+              : reason === "bunching"
+                ? "間隔拡大・乗降集中遅延"
+                : reason === "rush"
+                  ? "ラッシュ乗降遅延"
+                  : "停車取扱中";
         } else {
-          train.limitReason = surgeInc ? "乗降遅延" : "停車取扱中";
+          train.limitReason = surgeInc ? "乗降遅延（旅客集中）" : "停車取扱中";
         }
 
         if (state.timeSec >= earliestDepartSec && !emgActive) {
@@ -876,7 +899,14 @@ export function stepSimulation(
             continue;
           }
           if (enterLegStart(train, train.currentStopIndex, false)) {
+            const depNode = nodeById.get(stop.nodeId);
+            if (!train.isDeadhead && depNode?.kind === "station") {
+              const gId = depNode.stationGroupId ?? depNode.id;
+              state.lastStationDepartureSec![`${gId}:${train.direction}`] = state.timeSec;
+            }
             train.status = "running";
+            train.requiredDwellSec = undefined;
+            train.dwellDelayReason = undefined;
             train.lastPassedSignalSpeedKmh = undefined;
             train.lastPassedSignalAspect = undefined;
             train.passedSignalSinceStation = false;
@@ -1302,6 +1332,26 @@ export function stepSimulation(
           }
           train.status = "stopped";
           train.speedKmh = 0;
+          if (!train.isDeadhead && arrivedNode?.kind === "station") {
+            const gId = arrivedNode.stationGroupId ?? arrivedNode.id;
+            const prevDepSec = state.lastStationDepartureSec?.[`${gId}:${train.direction}`];
+            const hasSurge = state.incidents.some(
+              (inc) => !inc.resolved && inc.type === "PASSENGER_SURGE" && inc.targetNodeId === arrivedStop.nodeId,
+            );
+            const dyn = computeDynamicBoardingDwellSec({
+              timeSec: state.timeSec,
+              direction: train.direction,
+              isMajorStation: (arrivedNode.platformCount ?? 1) >= 2 || Boolean(arrivedNode.hasPassingSiding),
+              prevDepartureSec: prevDepSec,
+              hasSurgeIncident: hasSurge,
+              jitterSeed: (train.trainId.length * 31 + train.currentStopIndex * 17 + Math.floor(state.timeSec / 60)) | 0,
+            });
+            train.requiredDwellSec = dyn.minDwellSec;
+            train.dwellDelayReason = dyn.reason;
+          } else {
+            train.requiredDwellSec = 20;
+            train.dwellDelayReason = "normal";
+          }
           train.lastPassedSignalSpeedKmh = undefined;
           train.lastPassedSignalAspect = undefined;
           train.passedSignalSinceStation = false;
@@ -1537,6 +1587,7 @@ export function applyDispatchAction(
 ): SimulationState {
   const state: SimulationState = {
     ...prev,
+    lastStationDepartureSec: { ...(prev.lastStationDepartureSec ?? {}) },
     trains: prev.trains.map((t) => ({
       ...t,
       effectiveStops: t.effectiveStops.map((s) => ({ ...s })),

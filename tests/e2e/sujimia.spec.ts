@@ -27,6 +27,7 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   });
 
   test("1単位ステッパー・信号カスタム速度・経由地指定・急曲線補正・運行整理完了", async ({ page }) => {
+    test.setTimeout(60_000);
     await page.goto("/");
 
     // ツールごとのコンテキスト設定表示・1単位ステッパー（線路3本・駅3番線・車庫5線・信号背面進入可）
@@ -84,6 +85,18 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-add-wp").click();
     await expect(page.getByTestId("status-banner")).toContainText("経由地");
 
+    // 途中駅「以降自動」ボタンで以降の時刻と空きホームが自動補完されること
+    const autoFillBtn = page.locator('button[data-autofill-from="1"]');
+    if ((await autoFillBtn.count()) > 0) {
+      await autoFillBtn.first().click();
+      await expect(page.getByTestId("status-banner")).toContainText("以降");
+    }
+
+    // 26時間表記（深夜 24:30:00 発）の新規列車を追加できること
+    await page.locator("#ct-dep").fill("24:30:00");
+    await page.locator('#form-add-custom-train button[type="submit"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("追加");
+
     // 選択対象フィルタ（線路以外含む）・項目別の文字情報表示切替（表示／選択時のみ。非表示プルダウンは廃止）・下部ペイン拡大の確認
     await expect(page.locator("#sel-label-mode")).toHaveCount(0);
     await page.locator("#sel-select-filter").selectOption("non-track");
@@ -128,6 +141,12 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.locator("#diagram-svg")).toHaveAttribute("data-line-mode", /^branch-/);
     await page.locator('button[data-diagram-line="all"]').click();
 
+    // スジ図の時間帯プリセット切替（朝ラッシュ / 3-26時）確認
+    await page.locator('button[data-diagram-time="am"]').click();
+    await expect(page.locator('button[data-diagram-time="am"]')).toHaveClass(/active/);
+    await page.locator('button[data-diagram-time="all"]').click();
+    await expect(page.locator('button[data-diagram-time="all"]')).toHaveClass(/active/);
+
     // 運行再生で時計が進むこと
     const initialClock = await page.locator("#kpi-clock").textContent();
     await page.locator("#btn-play").click();
@@ -147,9 +166,9 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.locator("#btn-play").click();
     await expect(clearIncBtn).toBeEnabled({ timeout: 10000 });
     await expect(clearIncBtn).toContainText("安全確認・抑止解除");
+    await page.locator("#btn-play").click();
     await clearIncBtn.click();
     await expect(page.getByText("【復旧】非常停止ボタン")).toBeVisible();
-    await page.locator("#btn-play").click();
 
     const cancelButtons = page.getByRole("button", { name: "全運休" });
     while ((await cancelButtons.count()) > 0) {

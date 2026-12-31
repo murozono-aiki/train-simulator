@@ -5,6 +5,7 @@ import {
   alignTrainsetTurnbackPlatforms,
   appendDutyTrip,
   assignTrainToTrainset,
+  autoFillTrainFromStop,
   autoResolveDepotSlotOverlaps,
   changeTrainStopPlatform,
   createCustomTrainSchedule,
@@ -21,7 +22,15 @@ import {
   updateTrainStopTimes,
 } from "../../src/core/timetable";
 import { extractDiagramLines, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
-import { tryParseTimeToSec } from "../../src/client/format";
+import { formatClock, formatHm, tryParseTimeToSec } from "../../src/client/format";
+import {
+  computeRecommendedDwellSec,
+  TIMETABLE_MAX_SEC,
+  TIMETABLE_MIN_SEC,
+} from "../../src/core/scheduleModel";
+import { refreshEdgeGeometry } from "../../src/core/bezier";
+import { createSignalAspectConfig } from "../../src/core/control";
+import type { TrackGraph } from "../../src/core/types";
 import {
   computeRoutePathWithWaypoints,
   detectNetworkConflicts,
@@ -229,7 +238,8 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     expect(tryParseTimeToSec("7:5")).toBe(7 * 3600 + 5 * 60);
     expect(tryParseTimeToSec("07:05:30")).toBe(7 * 3600 + 5 * 60 + 30);
     expect(tryParseTimeToSec("０７：１５")).toBe(7 * 3600 + 15 * 60);
-    expect(tryParseTimeToSec("25:00")).toBeNull();
+    expect(tryParseTimeToSec("25:00")).toBe(25 * 3600);
+    expect(tryParseTimeToSec("26:01")).toBeNull();
     expect(tryParseTimeToSec("abc")).toBeNull();
   });
 
@@ -403,5 +413,166 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
       computeRoutePathWithWaypoints(graph, bNodes[1].id, aNodes[0].id, []),
     );
     expect(nextStartNode).toBe(canRoute ? bNodes[1].id : aligned.timetable.trains.find((t) => t.id === "tm-in")!.stops[0].nodeId);
+  });
+
+  it("26時間表記のフォーマット・パースが 03:00〜26:00 を正確に扱い範囲外を拒否する", () => {
+    expect(formatClock(24 * 3600 + 15 * 60)).toBe("24:15:00");
+    expect(formatClock(26 * 3600)).toBe("26:00:00");
+    expect(formatHm(25 * 3600 + 30 * 60)).toBe("25:30");
+
+    expect(tryParseTimeToSec("25:30:00")).toBe(91800);
+    expect(tryParseTimeToSec("26:00:00")).toBe(93600);
+    expect(tryParseTimeToSec("26:01:00")).toBeNull();
+    expect(tryParseTimeToSec("27:00:00")).toBeNull();
+  });
+
+  it("終日 03:00〜26:00 自動生成ダイヤが始発05時台・終電24時台・支線増発・rush停車延長・fatal=0 を満たす", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const tt = autoGenerateTimetable(demand, graph);
+
+    expect(tt.startSec).toBeGreaterThanOrEqual(TIMETABLE_MIN_SEC);
+    expect(tt.endSec).toBe(TIMETABLE_MAX_SEC);
+
+    const earliestDep = Math.min(...tt.trains.map((t) => t.stops[0].departureSec));
+    expect(earliestDep).toBeGreaterThanOrEqual(tt.startSec);
+
+    const revTrains = tt.trains.filter((t) => !t.isDeadhead);
+    const firstRevDep = Math.min(...revTrains.map((t) => t.stops[0].departureSec));
+    const lastRevArr = Math.max(...revTrains.map((t) => t.stops[t.stops.length - 1].arrivalSec));
+    expect(Math.floor(firstRevDep / 3600)).toBe(5);
+    expect(Math.floor(lastRevArr / 3600)).toBe(24);
+
+    const branchTrains = tt.trains.filter((t) => t.number.startsWith("6") && t.number.endsWith("M"));
+    expect(branchTrains.length).toBeGreaterThanOrEqual(20);
+    const brHubGroups = new Set(branchTrains.flatMap((t) => t.stops.map((s) => s.nodeId.split("-p")[0])));
+    expect(brHubGroups.has("st-3")).toBe(true);
+    expect(brHubGroups.has("st-branch-1")).toBe(true);
+    expect(brHubGroups.has("st-1")).toBe(false);
+
+    const rushDwell = computeRecommendedDwellSec({
+      timeSec: 8 * 3600,
+      direction: "inbound",
+      trainClass: "local",
+      isMajorStation: true,
+      isEndpoint: false,
+      isDepot: false,
+      isOvertake: false,
+    });
+    const dayDwell = computeRecommendedDwellSec({
+      timeSec: 13 * 3600,
+      direction: "inbound",
+      trainClass: "local",
+      isMajorStation: true,
+      isEndpoint: false,
+      isDepot: false,
+      isOvertake: false,
+    });
+    expect(rushDwell).toBeGreaterThan(dayDwell);
+
+    const fatals = detectNetworkConflicts(graph, tt).filter((c) => c.severity === "fatal");
+    expect(fatals).toHaveLength(0);
+  });
+
+  it("単線区間と平面交差を持つ任意形状の手動路線でも fatal=0 のダイヤを自動生成する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const makeEdge = (
+      id: string,
+      fromNodeId: string,
+      toNodeId: string,
+      x0: number,
+      y0: number,
+      x3: number,
+      y3: number,
+      tracks = 1,
+    ) =>
+      refreshEdgeGeometry({
+        id,
+        fromNodeId,
+        toNodeId,
+        p0: { x: x0, y: y0 },
+        p1: { x: x0 + (x3 - x0) / 3, y: y0 + (y3 - y0) / 3 },
+        p2: { x: x0 + ((x3 - x0) * 2) / 3, y: y0 + ((y3 - y0) * 2) / 3 },
+        p3: { x: x3, y: y3 },
+        tracks,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 90,
+        minCurveRadiusM: 999999,
+        lengthM: Math.hypot(x3 - x0, y3 - y0),
+        blockCount: 2,
+        edgeRole: "mainline",
+      });
+
+    const g: TrackGraph = {
+      nodes: [
+        { id: "n1", name: "駅A", kind: "station", position: { x: 0, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 0, platformNumber: 1, platformCount: 2, stationGroupId: "st-a" },
+        { id: "n2", name: "駅B", kind: "station", position: { x: 4000, y: 0 }, tracks: 2, hasPassingSiding: false, canTurnback: true, km: 4, platformNumber: 1, platformCount: 2, stationGroupId: "st-b" },
+        { id: "st-branch-c", name: "支線駅C", kind: "station", position: { x: 2000, y: 3000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 6, platformNumber: 1, platformCount: 1, stationGroupId: "st-branch-c" },
+        { id: "st-branch-d", name: "交差西", kind: "station", position: { x: 2000, y: -2000 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 8, platformNumber: 1, platformCount: 1, stationGroupId: "st-branch-d" },
+      ],
+      edges: [
+        makeEdge("e-ab", "n1", "n2", 0, 0, 4000, 0, 1),
+        makeEdge("e-xing", "st-branch-d", "st-branch-c", 2000, -2000, 2000, 3000, 1),
+      ],
+      crossovers: [],
+      signals: [
+        { id: "s1", name: "S1", edgeId: "e-ab", t: 0.5, direction: "forward", allowBackEntry: true, aspectConfig: createSignalAspectConfig("3-aspect") },
+        { id: "s2", name: "S2", edgeId: "e-ab", t: 0.5, direction: "backward", allowBackEntry: true, aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const tt = autoGenerateTimetable(demand, g);
+    expect(tt.trains.length).toBeGreaterThanOrEqual(2);
+    const fatals = detectNetworkConflicts(g, tt).filter((c) => c.severity === "fatal");
+    expect(fatals).toHaveLength(0);
+  });
+
+  it("途中駅から autoFillTrainFromStop を呼ぶと前区間を保持したまま以降の時刻と空きホームを自動補完する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const tt = autoGenerateTimetable(demand, graph);
+    const target = tt.trains.find((t) => !t.isDeadhead && t.stops.length >= 4)!;
+    const beforeStop0 = { ...target.stops[0] };
+    const anchorTime = 8 * 3600 + 5 * 60;
+
+    // 他の列車で target.stops[2] の元番線を同時刻に占有させる
+    const blockerPlatform = target.stops[2].platform;
+    const blockerStop = {
+      ...target.stops[2],
+      arrivalSec: anchorTime + 60,
+      departureSec: anchorTime + 900,
+    };
+    const withBlocker = {
+      ...tt,
+      trains: [
+        ...tt.trains,
+        {
+          id: "blocker-plat",
+          number: "999M",
+          name: "占有テスト",
+          trainClass: "local" as const,
+          direction: target.direction,
+          cars: 4,
+          capacity: 500,
+          stops: [blockerStop],
+        },
+      ],
+    };
+
+    const filled = autoFillTrainFromStop(graph, withBlocker, target.id, 1, {
+      anchorArrivalSec: anchorTime,
+      autoAssignPlatforms: true,
+    });
+    const updated = filled.timetable.trains.find((t) => t.id === target.id)!;
+    expect(filled.updatedStops).toBeGreaterThanOrEqual(2);
+    expect(updated.stops[0]).toEqual(beforeStop0);
+    expect(updated.stops[1].arrivalSec).toBe(anchorTime);
+    for (let i = 2; i < updated.stops.length; i++) {
+      expect(updated.stops[i].arrivalSec).toBeGreaterThanOrEqual(updated.stops[i - 1].departureSec);
+    }
+    const station2Group = getStationDisplayGroups(graph).find((g) => g.nodeIds.includes(target.stops[2].nodeId));
+    if (station2Group && station2Group.nodeIds.length >= 2) {
+      expect(updated.stops[2].platform).not.toBe(blockerPlatform);
+    }
   });
 });

@@ -381,6 +381,9 @@ export interface TrainRuntimeState {
   /** 同一編成チェーンの前列車・次列車ID（ワープ防止・折返し連続性管理） */
   previousTrainId?: string;
   nextTrainId?: string;
+  /** 停車中に要求される動的必要停車時分 [秒]（時間帯需要・間隔拡大バンチング・支障反映） */
+  requiredDwellSec?: number;
+  dwellDelayReason?: "normal" | "rush" | "bunching" | "surge";
   /** 終着駅での物理ホーム停車位置（次列車の無ワープ折返し出発に引継ぎ） */
   arrivedPlatformEdgeId?: string;
   arrivedPlatformReversed?: boolean;
@@ -485,6 +488,8 @@ export interface SimulationLogEntry {
 
 export interface SimulationState {
   timeSec: number;
+  /** 駅グループ・方向ごとの直前営業列車発車時刻 [秒]（間隔拡大・乗降集中計算用） */
+  lastStationDepartureSec?: Record<string, number>;
   demandMap: DemandMap;
   timetable: Timetable;
   trains: TrainRuntimeState[];

@@ -18,6 +18,7 @@ import {
   appendDutyTrip,
   applyClassPresetsToTrains,
   assignTrainToTrainset,
+  autoFillTrainFromStop,
   autoResolveDepotSlotOverlaps,
   changeTrainStopPlatform,
   createCustomTrainSchedule,
@@ -29,7 +30,6 @@ import {
   findAvailableDepotSlot,
   getTrainsetDuties,
   getUnassignedTrains,
-  recalculateTrainStopTimes,
   reorderTrainInDuty,
   suggestTrainNumber,
   updateClassStationRule,
@@ -148,6 +148,7 @@ class SujimiaApp {
   private timetableSubTab: "trains" | "classes" | "duties" | "reachability" = "trains";
   private selectedPresetClass: TrainClass = "rapid";
   private diagramLineMode = "all";
+  private diagramTimePreset: "all" | "early" | "am" | "day" | "pm" | "late" = "all";
   private selectedTrainsetId: string | null = null;
   private mobileTab: MobileTab = "map";
   private bottomCollapsed = false;
@@ -1922,6 +1923,23 @@ class SujimiaApp {
     this.dirtyPanels[this.bottomTab] = false;
   }
 
+  private getDiagramViewRange(): { minT: number; maxT: number } | undefined {
+    switch (this.diagramTimePreset) {
+      case "early":
+        return { minT: 4 * 3600, maxT: 7 * 3600 };
+      case "am":
+        return { minT: 6.5 * 3600, maxT: 9.5 * 3600 };
+      case "day":
+        return { minT: 10 * 3600, maxT: 16 * 3600 };
+      case "pm":
+        return { minT: 17 * 3600, maxT: 20.5 * 3600 };
+      case "late":
+        return { minT: 22 * 3600, maxT: 26 * 3600 };
+      default:
+        return { minT: 3 * 3600, maxT: 26 * 3600 };
+    }
+  }
+
   private renderDiagramPane() {
     const el = this.getPanelEl("diagram");
     if (!el) return;
@@ -1944,13 +1962,30 @@ class SujimiaApp {
         )
         .join("");
 
+      const timeButtons = [
+        { id: "all", label: "3-26時" },
+        { id: "early", label: "早朝" },
+        { id: "am", label: "朝ラッシュ" },
+        { id: "day", label: "日中" },
+        { id: "pm", label: "夕ラッシュ" },
+        { id: "late", label: "深夜" },
+      ]
+        .map(
+          (tp) =>
+            `<button type="button" data-diagram-time="${tp.id}" class="${this.diagramTimePreset === tp.id ? "active" : ""}">${tp.label}</button>`,
+        )
+        .join("");
+
       el.innerHTML = `
         <div class="diagram-toolbar">
           <div class="btn-row">
             <span style="font-size:0.72rem;color:var(--ink-muted)">表示系統:</span>
             ${modeButtons}
           </div>
-          <span style="font-size:0.7rem;color:var(--ink-muted)">※全線表示では分岐駅を重複配置し、非経由区間はスキップ描画します（OuDia方式）</span>
+          <div class="btn-row">
+            <span style="font-size:0.72rem;color:var(--ink-muted)">時間帯:</span>
+            ${timeButtons}
+          </div>
         </div>
         <div class="diagram-wrap" data-scroll-key="diagram-wrap">${renderDiagramSvg({
           graph: this.trackGraph,
@@ -1959,12 +1994,20 @@ class SujimiaApp {
           conflicts: evalRes.conflicts,
           selectedTrainId: this.selectedTrainId,
           lineMode: this.diagramLineMode,
+          viewRange: this.getDiagramViewRange(),
         })}</div>
       `;
 
       el.querySelectorAll<HTMLButtonElement>("[data-diagram-line]").forEach((btn) => {
         btn.addEventListener("click", () => {
           this.diagramLineMode = btn.dataset.diagramLine ?? "all";
+          this.renderDiagramPane();
+        });
+      });
+
+      el.querySelectorAll<HTMLButtonElement>("[data-diagram-time]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.diagramTimePreset = (btn.dataset.diagramTime ?? "all") as typeof this.diagramTimePreset;
           this.renderDiagramPane();
         });
       });
@@ -1993,6 +2036,7 @@ class SujimiaApp {
       conflicts: evalRes.conflicts,
       selectedTrainId: this.selectedTrainId,
       lineMode: this.diagramLineMode,
+      viewRange: this.getDiagramViewRange(),
     });
     this.bindDiagramTrainClicks(wrap);
     wrap.scrollTop = wrapTop;
@@ -2190,6 +2234,7 @@ class SujimiaApp {
                 <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="pass" ${s.pass ? "checked" : ""} ${isStart || isEnd ? "disabled" : ""}/></td>
                 <td><input type="number" min="1" max="${maxPlat}" value="${s.platform}" data-stop-idx="${idx}" data-field="platform" style="width:46px;min-height:24px;padding:1px 4px" title="${node?.kind === "depot" ? "留置線番線" : "駅番線"}"/></td>
                 <td style="text-align:center"><input type="checkbox" data-stop-idx="${idx}" data-field="overtake" ${s.overtakeWait ? "checked" : ""} ${s.pass || isStart || isEnd ? "disabled" : ""}/></td>
+                <td style="text-align:center">${isEnd ? "-" : `<button type="button" data-autofill-from="${idx}" style="min-height:22px;padding:1px 5px;font-size:0.68rem" title="この駅の時刻を起点に以降の時刻と空きホームを自動入力">以降自動</button>`}</td>
               </tr>`;
             })
             .join("")
@@ -2335,7 +2380,7 @@ class SujimiaApp {
                    </div>
                    <div data-scroll-key="stop-table" class="panel-scroll-box">
                      <table class="ledger-table">
-                       <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発／通過時刻</th><th>通過</th><th>番線</th><th>待避</th></tr></thead>
+                       <thead><tr><th>駅・車庫</th><th>着時刻</th><th>発／通過時刻</th><th>通過</th><th>番線</th><th>待避</th><th>自動</th></tr></thead>
                        <tbody>${stopRows}</tbody>
                      </table>
                    </div>
@@ -2501,15 +2546,33 @@ class SujimiaApp {
 
       el.querySelector("#btn-recalc-train-times")?.addEventListener("click", () => {
         if (!selectedTrain) return;
-        this.pushUndoSnapshot(`時刻自動調整（${selectedTrain.number}）`);
-        this.timetable = {
-          ...this.timetable,
-          trains: this.timetable.trains.map((t) =>
-            t.id === selectedTrain.id ? recalculateTrainStopTimes(this.trackGraph, t) : t,
-          ),
-        };
+        this.pushUndoSnapshot(`時刻・ホーム自動入力（${selectedTrain.number}）`);
+        const res = autoFillTrainFromStop(this.trackGraph, this.timetable, selectedTrain.id, 0, {
+          autoAssignPlatforms: true,
+        });
+        this.timetable = res.timetable;
         this.resetSimulation();
-        this.setBanner(`列車 ${selectedTrain.number} の発着・通過時刻を自動調整しました。`, "ok");
+        this.setBanner(
+          `列車 ${selectedTrain.number} の発着・通過時刻（${res.updatedStops}駅）と空きホーム（変更${res.reassignedPlatforms}件）を自動入力しました。`,
+          "ok",
+        );
+      });
+
+      el.querySelectorAll<HTMLButtonElement>("[data-autofill-from]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (!selectedTrain) return;
+          const idx = Number(btn.dataset.autofillFrom);
+          this.pushUndoSnapshot(`途中駅以降自動入力（${selectedTrain.number}）`);
+          const res = autoFillTrainFromStop(this.trackGraph, this.timetable, selectedTrain.id, idx, {
+            autoAssignPlatforms: true,
+          });
+          this.timetable = res.timetable;
+          this.resetSimulation();
+          this.setBanner(
+            `列車 ${selectedTrain.number} の${idx + 1}駅目以降 ${res.updatedStops} 駅の時刻と空きホーム（変更${res.reassignedPlatforms}件）を自動入力しました。`,
+            "ok",
+          );
+        });
       });
 
       el.querySelector("#btn-tr-open-reach")?.addEventListener("click", () => {
@@ -2632,6 +2695,7 @@ class SujimiaApp {
           isDeadhead: trainClass === "deadhead",
           waypoints: initWp ? [initWp] : undefined,
           classPreset,
+          existingTrains: this.timetable.trains,
         });
         if (!sched) {
           const fg = getNodeGroupId(this.trackGraph, startNodeId);

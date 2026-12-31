@@ -133,6 +133,8 @@ export interface DiagramRenderParams {
   selectedTrainId: string | null;
   /** "all"（全線・分岐駅重複＆経由なし）, "mainline", または extractDiagramLines の branch.id */
   lineMode?: string;
+  /** 任意の時間帯フィルタ（未指定時は timetable.startSec〜endSec） */
+  viewRange?: { minT: number; maxT: number };
 }
 
 interface PlacedRow {
@@ -148,7 +150,7 @@ interface PlacedRow {
  * - 全線ビュー（本線 → 分岐帯 → 分岐駅派生行 → 支線、非経由区間は「経由なし」としてスキップ描画）
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
-  const { graph, timetable, sim, conflicts, selectedTrainId, lineMode = "all" } = params;
+  const { graph, timetable, sim, conflicts, selectedTrainId, lineMode = "all", viewRange } = params;
   const plan = extractDiagramLines(graph);
 
   const sections: DiagramLineSection[] = [];
@@ -166,10 +168,14 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
     return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
   }
 
-  const width = 960;
   const margin = { left: 148, right: 22, top: 24, bottom: 26 };
   const rowStep = 34;
   const sectionGap = sections.length > 1 ? 30 : 0;
+
+  const minT = viewRange ? viewRange.minT : Math.min(timetable.startSec - 600, timetable.startSec);
+  const maxT = viewRange ? Math.max(minT + 1800, viewRange.maxT) : Math.max(minT + 1800, timetable.endSec);
+  const spanHours = (maxT - minT) / 3600;
+  const width = spanHours > 6 ? Math.min(5200, Math.round(margin.left + margin.right + spanHours * 220)) : 960;
 
   // 各セクション・各駅行の Y 座標を配置
   const placedRows: PlacedRow[] = [];
@@ -209,9 +215,6 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
 
   const height = Math.max(250, Math.ceil(curY + margin.bottom));
   const plotW = width - margin.left - margin.right;
-
-  const minT = Math.min(timetable.startSec - 600, timetable.startSec);
-  const maxT = Math.max(minT + 1800, timetable.endSec);
   const tx = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
 
   const conflictTrainIds = new Set<string>();
@@ -244,9 +247,27 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
 
   const parts: string[] = [];
   parts.push(
-    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
+    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="min-width:${width}px;display:block" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
   );
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
+
+  // 朝夕ラッシュ時間帯の薄い背景帯
+  for (const [rStart, rEnd, rLabel] of [
+    [7 * 3600, 9 * 3600, "朝ラッシュ"],
+    [17.5 * 3600, 20 * 3600, "夕ラッシュ"],
+  ] as const) {
+    const a = Math.max(minT, rStart);
+    const b = Math.min(maxT, rEnd);
+    if (b <= a) continue;
+    const rx = tx(a);
+    const rw = tx(b) - rx;
+    parts.push(
+      `<rect x="${rx.toFixed(1)}" y="${margin.top}" width="${rw.toFixed(1)}" height="${height - margin.top - margin.bottom}" fill="rgba(217, 119, 6, 0.06)"/>`,
+    );
+    parts.push(
+      `<text x="${(rx + rw / 2).toFixed(1)}" y="${margin.top + 11}" text-anchor="middle" font-size="8.5" fill="#9a6324">${rLabel}</text>`,
+    );
+  }
 
   // 縦罫線（10分細線 / 30分太線）
   for (let t = Math.ceil(minT / 600) * 600; t <= maxT; t += 600) {

@@ -787,16 +787,95 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
     expect(overlapCount).toBe(0);
   });
 
-  it("デフォルト自動生成マップ・ダイヤで出発信号が青になって全列車が運行完了し永久スタックしない", () => {
+  it("デフォルト自動生成マップ・ダイヤで出発信号が青になって朝ラッシュを永久スタックなく正常運行する", () => {
     let s = createInitialSimulationState(demand, graph, timetable, 20261230);
-    for (let i = 0; i < 30; i++) {
-      s = stepSimulation(s, graph, 600);
+    const targetEnd = 9 * 3600 + 30 * 60;
+    while (s.timeSec < targetEnd) {
+      s = stepSimulation(s, graph, 20);
     }
-    const stuck = s.trains.filter((t) => t.status === "running" && t.speedKmh < 1);
+    const started = s.trains.filter(
+      (t) => t.status === "running" || t.status === "returned",
+    );
+    const stuck = s.trains.filter((t) => t.status === "running" && t.delaySec > 600);
+    const onTime = started.filter((t) => t.delaySec <= 60).length;
     expect(stuck.length).toBe(0);
-    expect(s.kpi.completedTrainCount).toBeGreaterThanOrEqual(40);
-    expect(s.kpi.completedTrainCount).toBe(s.trains.length);
-  }, 20000);
+    expect(started.length).toBeGreaterThanOrEqual(40);
+    expect(onTime / Math.max(1, started.length)).toBeGreaterThanOrEqual(0.9);
+  }, 25000);
+
+  it("開始直後に初期遅延が発生せず、開始後15分間も全列車の遅延が30秒未満に収まる", () => {
+    let s = createInitialSimulationState(demand, graph, timetable, 20261230);
+    const earliestDep = Math.min(...timetable.trains.map((t) => t.stops[0].departureSec));
+    expect(s.timeSec).toBeLessThanOrEqual(earliestDep);
+    expect(Math.max(...s.trains.map((t) => t.delaySec))).toBe(0);
+
+    for (let sec = 0; sec < 900; sec += 20) {
+      s = stepSimulation(s, graph, 20);
+    }
+    expect(Math.max(...s.trains.map((t) => t.delaySec))).toBeLessThan(30);
+  });
+
+  it("朝ラッシュは日中より乗降遅延が大きくなり、先行列車との間隔拡大でバンチング遅延が発生する", () => {
+    const stations = graph.nodes.filter((n) => n.kind === "station" && n.stationGroupId === "st-1");
+    const st1 = stations[0];
+    const st2 = graph.nodes.find((n) => n.kind === "station" && n.stationGroupId === "st-2" && n.platformNumber === 1)!;
+    const st3 = graph.nodes.find((n) => n.kind === "station" && n.stationGroupId === "st-3" && n.platformNumber === 1)!;
+
+    const runShortDwellAt = (departSec: number, prevDepSec?: number) => {
+      const miniTt: Timetable = {
+        startSec: departSec - 60,
+        endSec: departSec + 3600,
+        trains: [
+          {
+            id: "tr-dwell-test",
+            number: "901M",
+            name: "乗降テスト",
+            trainClass: "local",
+            direction: "outbound",
+            cars: 4,
+            capacity: 580,
+            stops: [
+              { nodeId: st1.id, arrivalSec: departSec, departureSec: departSec, pass: false, platform: st1.platformNumber ?? 1 },
+              { nodeId: st2.id, arrivalSec: departSec + 280, departureSec: departSec + 300, pass: false, platform: st2.platformNumber ?? 1 },
+              { nodeId: st3.id, arrivalSec: departSec + 580, departureSec: departSec + 600, pass: false, platform: st3.platformNumber ?? 1 },
+            ],
+          },
+        ],
+      };
+      let sim = createInitialSimulationState(demand, graph, miniTt, 123);
+      if (prevDepSec !== undefined) {
+        sim = {
+          ...sim,
+          lastStationDepartureSec: {
+            "st-2:outbound": prevDepSec,
+          },
+        };
+      }
+      let peakReq = 0;
+      let peakReason = "";
+      let peakDelay = 0;
+      for (let i = 0; i < 420; i++) {
+        sim = stepSimulation(sim, graph, 1);
+        const tr = sim.trains[0];
+        if (tr.requiredDwellSec && tr.requiredDwellSec > peakReq) {
+          peakReq = tr.requiredDwellSec;
+          peakReason = tr.dwellDelayReason ?? "";
+        }
+        if (tr.delaySec > peakDelay) peakDelay = tr.delaySec;
+      }
+      return { peakReq, peakReason, peakDelay };
+    };
+
+    const rush = runShortDwellAt(8 * 3600);
+    const day = runShortDwellAt(13 * 3600);
+    expect(rush.peakReq).toBeGreaterThan(20);
+    expect(rush.peakReq).toBeGreaterThan(day.peakReq);
+
+    const normalGap = runShortDwellAt(8 * 3600, 8 * 3600 + 280 - 360);
+    const wideGap = runShortDwellAt(8 * 3600, 8 * 3600 + 280 - 1080);
+    expect(wideGap.peakReq).toBeGreaterThan(normalGap.peakReq);
+    expect(wideGap.peakReason).toBe("bunching");
+  });
 
   it("遅延発生時、先行列車がすでにホームを抜けて次区間へ進出済みなのにホーム手前スロートで誤停止しない", () => {
     let s = createInitialSimulationState(demand, graph, timetable, 20261230);
