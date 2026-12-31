@@ -212,6 +212,61 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.getByTestId("status-banner")).toContainText("元に戻しました");
   });
 
+  test("標準高さの時刻表・運用で列車追加ボタンへ到達可能＆運行再生中のスジ図スクロール位置維持", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+
+    // 1) 標準高さ（非拡大）の「時刻表・運用」でスクロールして「列車を追加」ボタンが操作できること
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    const initialTrainCount = await page.locator("[data-pick-train]").count();
+    const addBtn = page.locator('#form-add-custom-train button[type="submit"]');
+    await addBtn.scrollIntoViewIfNeeded();
+    await expect(addBtn).toBeVisible();
+    await addBtn.click();
+    await expect(page.locator("[data-pick-train]")).toHaveCount(initialTrainCount + 1);
+
+    // 2) 運行再生中にスジ図（#panel-diagram または .diagram-wrap）をスクロールしても上部に固定・リセットされないこと
+    await page.getByRole("tab", { name: "スジ図" }).click();
+    await page.locator("#btn-play").click();
+    const scrollInfo = await page.evaluate(() => {
+      const p = document.getElementById("panel-diagram")!;
+      const w = p.querySelector<HTMLElement>(".diagram-wrap")!;
+      const target = w.scrollHeight - w.clientHeight > 20 ? w : p;
+      const maxScroll = target.scrollHeight - target.clientHeight;
+      if (maxScroll > 20) {
+        target.scrollTop = Math.min(120, maxScroll);
+      }
+      return {
+        isWrap: target === w,
+        maxScroll,
+        setTop: target.scrollTop,
+      };
+    });
+    expect(scrollInfo.maxScroll).toBeGreaterThan(20);
+    await page.waitForTimeout(900);
+    const afterTop = await page.evaluate((isWrap) => {
+      const p = document.getElementById("panel-diagram")!;
+      const target = isWrap ? p.querySelector<HTMLElement>(".diagram-wrap")! : p;
+      return target.scrollTop;
+    }, scrollInfo.isWrap);
+    expect(afterTop).toBeGreaterThan(0);
+
+    // 3) 運行整理タブでも再生中にスクロール位置が維持されること
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    const dispInfo = await page.evaluate(() => {
+      const p = document.getElementById("panel-dispatch")!;
+      const maxScroll = p.scrollHeight - p.clientHeight;
+      if (maxScroll > 20) p.scrollTop = Math.min(100, maxScroll);
+      return { maxScroll, setTop: p.scrollTop };
+    });
+    if (dispInfo.maxScroll > 20) {
+      await page.waitForTimeout(600);
+      const dispAfter = await page.evaluate(() => document.getElementById("panel-dispatch")!.scrollTop);
+      expect(dispAfter).toBeGreaterThan(0);
+    }
+    await page.locator("#btn-play").click();
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");

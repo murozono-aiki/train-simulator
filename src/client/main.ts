@@ -14,6 +14,7 @@ import {
   triggerRandomIncident,
 } from "../core/simulation";
 import {
+  alignTrainsetTurnbackPlatforms,
   appendDutyTrip,
   applyClassPresetsToTrains,
   assignTrainToTrainset,
@@ -384,10 +385,11 @@ class SujimiaApp {
   }
 
   private preservePanelScrollAndFocus(panelEl: HTMLElement, renderFn: () => void) {
-    const savedScrolls = new Map<string, number>();
+    const savedScrolls = new Map<string, { top: number; left: number }>();
     const panelScrollTop = panelEl.scrollTop;
+    const panelScrollLeft = panelEl.scrollLeft;
     panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
-      savedScrolls.set(el.dataset.scrollKey!, el.scrollTop);
+      savedScrolls.set(el.dataset.scrollKey!, { top: el.scrollTop, left: el.scrollLeft });
     });
 
     const active = document.activeElement as HTMLElement | null;
@@ -403,9 +405,13 @@ class SujimiaApp {
     renderFn();
 
     panelEl.scrollTop = panelScrollTop;
+    panelEl.scrollLeft = panelScrollLeft;
     panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
       const prev = savedScrolls.get(el.dataset.scrollKey!);
-      if (prev !== undefined) el.scrollTop = prev;
+      if (prev !== undefined) {
+        el.scrollTop = prev.top;
+        el.scrollLeft = prev.left;
+      }
     });
     if (focusSelector) {
       const nextEl = panelEl.querySelector<HTMLElement>(focusSelector);
@@ -628,7 +634,7 @@ class SujimiaApp {
           this.updateDiagramCursorLine();
           if (now - this.lastDiagramRedrawTs >= 500) {
             this.lastDiagramRedrawTs = now;
-            this.renderDiagramPane();
+            this.refreshDiagramSvgOnly();
           }
         } else if (this.bottomTab === "dispatch" || this.mobileTab === "dispatch") {
           if (now - this.lastDispatchRedrawTs >= 350) {
@@ -1797,56 +1803,90 @@ class SujimiaApp {
   private renderDiagramPane() {
     const el = this.getPanelEl("diagram");
     if (!el) return;
-    const evalRes = this.getEval();
-    const plan = extractDiagramLines(this.trackGraph);
-    const validModes = new Set(["all", "mainline", ...plan.branches.map((b) => b.id)]);
-    if (!validModes.has(this.diagramLineMode)) {
-      this.diagramLineMode = "all";
-    }
+    this.preservePanelScrollAndFocus(el, () => {
+      const evalRes = this.getEval();
+      const plan = extractDiagramLines(this.trackGraph);
+      const validModes = new Set(["all", "mainline", ...plan.branches.map((b) => b.id)]);
+      if (!validModes.has(this.diagramLineMode)) {
+        this.diagramLineMode = "all";
+      }
 
-    const modeButtons = [
-      { id: "all", label: "全線（分岐対応）" },
-      { id: "mainline", label: plan.mainline.name },
-      ...plan.branches.map((b) => ({ id: b.id, label: b.name })),
-    ]
-      .map(
-        (m) =>
-          `<button type="button" data-diagram-line="${escapeHtml(m.id)}" class="${this.diagramLineMode === m.id ? "active" : ""}">${escapeHtml(m.label)}</button>`,
-      )
-      .join("");
+      const modeButtons = [
+        { id: "all", label: "全線（分岐対応）" },
+        { id: "mainline", label: plan.mainline.name },
+        ...plan.branches.map((b) => ({ id: b.id, label: b.name })),
+      ]
+        .map(
+          (m) =>
+            `<button type="button" data-diagram-line="${escapeHtml(m.id)}" class="${this.diagramLineMode === m.id ? "active" : ""}">${escapeHtml(m.label)}</button>`,
+        )
+        .join("");
 
-    el.innerHTML = `
-      <div class="diagram-toolbar">
-        <div class="btn-row">
-          <span style="font-size:0.72rem;color:var(--ink-muted)">表示系統:</span>
-          ${modeButtons}
+      el.innerHTML = `
+        <div class="diagram-toolbar">
+          <div class="btn-row">
+            <span style="font-size:0.72rem;color:var(--ink-muted)">表示系統:</span>
+            ${modeButtons}
+          </div>
+          <span style="font-size:0.7rem;color:var(--ink-muted)">※全線表示では分岐駅を重複配置し、非経由区間はスキップ描画します（OuDia方式）</span>
         </div>
-        <span style="font-size:0.7rem;color:var(--ink-muted)">※全線表示では分岐駅を重複配置し、非経由区間はスキップ描画します（OuDia方式）</span>
-      </div>
-      <div class="diagram-wrap">${renderDiagramSvg({
-        graph: this.trackGraph,
-        timetable: this.timetable,
-        sim: this.simState,
-        conflicts: evalRes.conflicts,
-        selectedTrainId: this.selectedTrainId,
-        lineMode: this.diagramLineMode,
-      })}</div>
-    `;
+        <div class="diagram-wrap" data-scroll-key="diagram-wrap">${renderDiagramSvg({
+          graph: this.trackGraph,
+          timetable: this.timetable,
+          sim: this.simState,
+          conflicts: evalRes.conflicts,
+          selectedTrainId: this.selectedTrainId,
+          lineMode: this.diagramLineMode,
+        })}</div>
+      `;
 
-    el.querySelectorAll<HTMLButtonElement>("[data-diagram-line]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this.diagramLineMode = btn.dataset.diagramLine ?? "all";
-        this.renderDiagramPane();
+      el.querySelectorAll<HTMLButtonElement>("[data-diagram-line]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.diagramLineMode = btn.dataset.diagramLine ?? "all";
+          this.renderDiagramPane();
+        });
       });
-    });
 
-    el.querySelectorAll<SVGElement>("[data-train-id]").forEach((node) => {
+      this.bindDiagramTrainClicks(el);
+    });
+  }
+
+  private refreshDiagramSvgOnly() {
+    const el = this.getPanelEl("diagram");
+    if (!el) return;
+    const wrap = el.querySelector<HTMLElement>(".diagram-wrap");
+    if (!wrap) {
+      this.renderDiagramPane();
+      return;
+    }
+    const panelTop = el.scrollTop;
+    const panelLeft = el.scrollLeft;
+    const wrapTop = wrap.scrollTop;
+    const wrapLeft = wrap.scrollLeft;
+    const evalRes = this.getEval();
+    wrap.innerHTML = renderDiagramSvg({
+      graph: this.trackGraph,
+      timetable: this.timetable,
+      sim: this.simState,
+      conflicts: evalRes.conflicts,
+      selectedTrainId: this.selectedTrainId,
+      lineMode: this.diagramLineMode,
+    });
+    this.bindDiagramTrainClicks(wrap);
+    wrap.scrollTop = wrapTop;
+    wrap.scrollLeft = wrapLeft;
+    el.scrollTop = panelTop;
+    el.scrollLeft = panelLeft;
+  }
+
+  private bindDiagramTrainClicks(container: HTMLElement) {
+    container.querySelectorAll<SVGElement>("[data-train-id]").forEach((node) => {
       node.addEventListener("click", () => {
         this.selectedTrainId = node.dataset.trainId ?? null;
         this.invalidateAnalysisCache();
         this.markPanelsDirty(["timetable"]);
         this.renderCanvas();
-        this.renderDiagramPane();
+        this.refreshDiagramSvgOnly();
       });
     });
   }
@@ -2096,9 +2136,27 @@ class SujimiaApp {
           ? `${selectedTrain.cars}両`
           : "編成未割当"
         : "";
+      const evalRes = this.getEval();
+      const warpConflicts = evalRes.conflicts.filter((c) => c.kind === "trainset_warp");
+      const platMismatchConflicts = warpConflicts.filter((c) => c.id.startsWith("cf-warp-plat-"));
+      const selectedTrainWarps = selectedTrain
+        ? warpConflicts.filter((c) => c.trainIds.includes(selectedTrain.id))
+        : [];
 
       el.innerHTML = `
         ${subtabHtml}
+        ${
+          warpConflicts.length > 0
+            ? `<div class="warning-box" style="margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
+                 <span>番線不整合・運用ワープ警告が ${warpConflicts.length} 件あります（${escapeHtml(warpConflicts[0].message)}）</span>
+                 ${
+                   platMismatchConflicts.length > 0
+                     ? `<button type="button" id="btn-auto-align-turnback-platforms" class="primary" style="min-height:24px;padding:1px 8px">番線不整合を自動修正</button>`
+                     : ""
+                 }
+               </div>`
+            : ""
+        }
         <div class="split-grid">
           <div class="panel-section">
             <h3>列車一覧（${this.timetable.trains.length}本）</h3>
@@ -2168,6 +2226,16 @@ class SujimiaApp {
                        </div>
                      </div>
                      ${
+                       selectedTrainWarps.length > 0
+                         ? selectedTrainWarps
+                             .map(
+                               (wc) =>
+                                 `<div class="warning-box" style="margin:3px 0">${escapeHtml(wc.message)}</div>`,
+                             )
+                             .join("")
+                         : ""
+                     }
+                     ${
                        failingLeg
                          ? `<div class="warning-box" style="margin:3px 0">区間 <strong>${escapeHtml(failingLeg.label)}</strong> が到達不能です。「到達経路図で確認」から各駅の接続・信号方向を確認してください。</div>`
                          : amb
@@ -2188,6 +2256,7 @@ class SujimiaApp {
       `;
 
       this.bindTimetableSubTabButtons(el);
+      this.bindAutoAlignTurnbackButton(el);
 
       const ctClassEl = el.querySelector("#ct-class") as HTMLSelectElement;
       const ctStartEl = el.querySelector("#ct-start") as HTMLSelectElement;
@@ -2751,11 +2820,25 @@ class SujimiaApp {
 
     const evalRes = this.getEval();
     const slotOverlaps = evalRes.conflicts.filter((c) => c.kind === "depot_slot_overlap");
+    const warpConflicts = evalRes.conflicts.filter((c) => c.kind === "trainset_warp");
+    const platMismatchConflicts = warpConflicts.filter((c) => c.id.startsWith("cf-warp-plat-"));
     const newSlotOptionsHtml = this.buildStablingSlotOptions();
     const dutySlotOptionsHtml = selectedDuty ? this.buildStablingSlotOptions(selectedDuty.trainsetId) : "";
 
     el.innerHTML = `
       ${subtabHtml}
+      ${
+        warpConflicts.length > 0
+          ? `<div class="warning-box" style="margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
+               <span>番線不整合・運用ワープ警告が ${warpConflicts.length} 件あります（${escapeHtml(warpConflicts[0].message)}）</span>
+               ${
+                 platMismatchConflicts.length > 0
+                   ? `<button type="button" id="btn-auto-align-turnback-platforms" class="primary" style="min-height:24px;padding:1px 8px">番線不整合を自動修正</button>`
+                   : ""
+               }
+             </div>`
+          : ""
+      }
       ${
         slotOverlaps.length > 0
           ? `<div class="warning-box" style="margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px">
@@ -2839,6 +2922,7 @@ class SujimiaApp {
     `;
 
     this.bindTimetableSubTabButtons(el);
+    this.bindAutoAlignTurnbackButton(el);
 
     el.querySelector("#btn-auto-resolve-depot-slots")?.addEventListener("click", () => {
       const res = autoResolveDepotSlotOverlaps(this.trackGraph, this.timetable);
@@ -3278,133 +3362,159 @@ class SujimiaApp {
     });
   }
 
+  private bindAutoAlignTurnbackButton(el: HTMLElement) {
+    el.querySelector("#btn-auto-align-turnback-platforms")?.addEventListener("click", () => {
+      const res = alignTrainsetTurnbackPlatforms(this.trackGraph, this.timetable);
+      if (res.fixedCount === 0) {
+        this.setBanner(
+          "配線や信号方向の制約により自動修正できませんでした。渡り線の追加または番線の見直しを行ってください。",
+          "warn",
+        );
+        return;
+      }
+      this.pushUndoSnapshot("折返し番線不整合の自動修正");
+      this.timetable = res.timetable;
+      this.resetSimulation();
+      if (res.unresolvedCount > 0) {
+        this.setBanner(
+          `${res.fixedCount} 件の番線不整合を自動修正しました（残り ${res.unresolvedCount} 件は配線・信号方向の見直しが必要です）。`,
+          "warn",
+        );
+      } else {
+        this.setBanner(`${res.fixedCount} 件の番線不整合を自動修正しました。`, "ok");
+      }
+    });
+  }
+
   private renderDispatchPane() {
     const el = this.getPanelEl("dispatch");
     if (!el) return;
     const sim = this.simState;
     if (!sim) return;
 
-    const groups = getStationDisplayGroups(this.trackGraph);
-    const depotChips = sim.depots
-      .map((d) => {
-        const name = groups.find((g) => g.id === d.depotNodeId)?.name ?? d.depotNodeId;
-        return `<span class="depot-chip ${d.overflow ? "overflow" : ""}">${escapeHtml(name)}: 留置 <strong class="num">${d.stabledTrainsetIds.length}/${d.capacity}</strong>${d.overflow ? "（超過）" : ""}</span>`;
-      })
-      .join("");
+    this.preservePanelScrollAndFocus(el, () => {
+      const groups = getStationDisplayGroups(this.trackGraph);
+      const depotChips = sim.depots
+        .map((d) => {
+          const name = groups.find((g) => g.id === d.depotNodeId)?.name ?? d.depotNodeId;
+          return `<span class="depot-chip ${d.overflow ? "overflow" : ""}">${escapeHtml(name)}: 留置 <strong class="num">${d.stabledTrainsetIds.length}/${d.capacity}</strong>${d.overflow ? "（超過）" : ""}</span>`;
+        })
+        .join("");
 
-    const turnbackGroups = groups.filter((g) => g.kind === "station" && g.canTurnback);
-    const passingGroups = groups.filter((g) => g.kind === "station" && g.hasPassingSiding);
+      const turnbackGroups = groups.filter((g) => g.kind === "station" && g.canTurnback);
+      const passingGroups = groups.filter((g) => g.kind === "station" && g.hasPassingSiding);
 
-    const incHtml = sim.incidents.length
-      ? sim.incidents
-          .slice()
-          .reverse()
-          .map(
-            (inc) => `<div class="incident-row ${inc.resolved ? "resolved" : ""}">
-              <span><strong>${inc.resolved ? "【復旧】" : "【支障】"}${escapeHtml(inc.title)}</strong>（${incidentTypeLabel(inc.type)}）— ${escapeHtml(inc.description)}</span>
+      const incHtml = sim.incidents.length
+        ? sim.incidents
+            .slice()
+            .reverse()
+            .map(
+              (inc) => `<div class="incident-row ${inc.resolved ? "resolved" : ""}">
+                <span><strong>${inc.resolved ? "【復旧】" : "【支障】"}${escapeHtml(inc.title)}</strong>（${incidentTypeLabel(inc.type)}）— ${escapeHtml(inc.description)}</span>
+                ${
+                  !inc.resolved && inc.type === "EMERGENCY_STOP"
+                    ? `<button type="button" class="primary" data-clear-inc="${escapeHtml(inc.id)}">安全確認・抑止解除</button>`
+                    : ""
+                }
+              </div>`,
+            )
+            .join("")
+        : `<div class="info-box">現在有効なトラブルはありません。右上の「トラブル発生」から支障訓練を実行できます。</div>`;
+
+      const trainRows = sim.trains
+        .map((tr) => {
+          const delayMin = Math.floor(tr.delaySec / 60);
+          const rowCls = tr.cancelled
+            ? "row-cancelled"
+            : tr.faulted
+              ? "row-danger"
+              : tr.heldByUser || delayMin >= 2
+                ? "row-warn"
+                : "";
+          const midTurn = turnbackGroups.find((g) => g.representativeNodeId !== tr.effectiveStops[0]?.nodeId);
+          const passTarget = passingGroups[0];
+          return `<tr class="${rowCls}">
+            <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${tr.dutyNumber ? `<span style="color:var(--ink-muted)">[${escapeHtml(tr.dutyNumber)}]</span> ` : ""}${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
+            <td>${statusLabel(tr.status)} / ${escapeHtml(tr.limitReason)}</td>
+            <td class="num">${Math.round(tr.speedKmh)} km/h</td>
+            <td class="num">${delayMin >= 1 ? `+${delayMin}分` : "定時"}</td>
+            <td class="action-cell">
               ${
-                !inc.resolved && inc.type === "EMERGENCY_STOP"
-                  ? `<button type="button" class="primary" data-clear-inc="${escapeHtml(inc.id)}">安全確認・抑止解除</button>`
-                  : ""
+                tr.cancelled || tr.status === "returned"
+                  ? `<span style="color:var(--ink-muted)">整理済</span>`
+                  : `
+                  <button type="button" data-dispatch="toggle-hold" data-train-id="${escapeHtml(tr.trainId)}">${tr.heldByUser ? "抑止解除" : "抑止"}</button>
+                  ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.representativeNodeId)}">待避変更</button>` : ""}
+                  <button type="button" data-dispatch="reorder" data-train-id="${escapeHtml(tr.trainId)}">先発順序</button>
+                  ${midTurn ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(midTurn.representativeNodeId)}">山切り</button>` : ""}
+                  ${tr.faulted ? `<button type="button" class="primary" data-dispatch="swap" data-train-id="${escapeHtml(tr.trainId)}">車両差替</button>` : ""}
+                  <button type="button" class="danger" data-dispatch="cancel" data-train-id="${escapeHtml(tr.trainId)}">全運休</button>
+                  `
               }
-            </div>`,
-          )
-          .join("")
-      : `<div class="info-box">現在有効なトラブルはありません。右上の「トラブル発生」から支障訓練を実行できます。</div>`;
+            </td>
+          </tr>`;
+        })
+        .join("");
 
-    const trainRows = sim.trains
-      .map((tr) => {
-        const delayMin = Math.floor(tr.delaySec / 60);
-        const rowCls = tr.cancelled
-          ? "row-cancelled"
-          : tr.faulted
-            ? "row-danger"
-            : tr.heldByUser || delayMin >= 2
-              ? "row-warn"
-              : "";
-        const midTurn = turnbackGroups.find((g) => g.representativeNodeId !== tr.effectiveStops[0]?.nodeId);
-        const passTarget = passingGroups[0];
-        return `<tr class="${rowCls}">
-          <td class="num"><strong>${escapeHtml(tr.number)}</strong> ${tr.dutyNumber ? `<span style="color:var(--ink-muted)">[${escapeHtml(tr.dutyNumber)}]</span> ` : ""}${trainClassLabel(tr.trainClass)} ${tr.cars}両</td>
-          <td>${statusLabel(tr.status)} / ${escapeHtml(tr.limitReason)}</td>
-          <td class="num">${Math.round(tr.speedKmh)} km/h</td>
-          <td class="num">${delayMin >= 1 ? `+${delayMin}分` : "定時"}</td>
-          <td class="action-cell">
-            ${
-              tr.cancelled || tr.status === "returned"
-                ? `<span style="color:var(--ink-muted)">整理済</span>`
-                : `
-                <button type="button" data-dispatch="toggle-hold" data-train-id="${escapeHtml(tr.trainId)}">${tr.heldByUser ? "抑止解除" : "抑止"}</button>
-                ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.representativeNodeId)}">待避変更</button>` : ""}
-                <button type="button" data-dispatch="reorder" data-train-id="${escapeHtml(tr.trainId)}">先発順序</button>
-                ${midTurn ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(midTurn.representativeNodeId)}">山切り</button>` : ""}
-                ${tr.faulted ? `<button type="button" class="primary" data-dispatch="swap" data-train-id="${escapeHtml(tr.trainId)}">車両差替</button>` : ""}
-                <button type="button" class="danger" data-dispatch="cancel" data-train-id="${escapeHtml(tr.trainId)}">全運休</button>
-                `
-            }
-          </td>
-        </tr>`;
-      })
-      .join("");
+      const logsHtml = sim.logs
+        .slice(-8)
+        .reverse()
+        .map(
+          (l) => `<li><span class="num" style="color:var(--ink-muted)">[${formatHm(l.timeSec)}]</span> ${escapeHtml(l.message)}</li>`,
+        )
+        .join("");
 
-    const logsHtml = sim.logs
-      .slice(-8)
-      .reverse()
-      .map(
-        (l) => `<li><span class="num" style="color:var(--ink-muted)">[${formatHm(l.timeSec)}]</span> ${escapeHtml(l.message)}</li>`,
-      )
-      .join("");
+      el.innerHTML = `
+        <div class="depot-strip">${depotChips}</div>
+        ${incHtml}
+        <table class="ledger-table">
+          <thead>
+            <tr><th>列車</th><th>状態 / 速度制限要因</th><th>速度</th><th>遅延</th><th>運行整理</th></tr>
+          </thead>
+          <tbody>${trainRows}</tbody>
+        </table>
+        <ul class="log-list" data-scroll-key="dispatch-logs" aria-label="指令ログ">${logsHtml}</ul>
+      `;
 
-    el.innerHTML = `
-      <div class="depot-strip">${depotChips}</div>
-      ${incHtml}
-      <table class="ledger-table">
-        <thead>
-          <tr><th>列車</th><th>状態 / 速度制限要因</th><th>速度</th><th>遅延</th><th>運行整理</th></tr>
-        </thead>
-        <tbody>${trainRows}</tbody>
-      </table>
-      <ul class="log-list" aria-label="指令ログ">${logsHtml}</ul>
-    `;
-
-    el.querySelectorAll<HTMLButtonElement>("[data-clear-inc]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this.applyAction({ type: "CONFIRM_SAFETY_CLEAR", incidentId: btn.dataset.clearInc });
+      el.querySelectorAll<HTMLButtonElement>("[data-clear-inc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.applyAction({ type: "CONFIRM_SAFETY_CLEAR", incidentId: btn.dataset.clearInc });
+        });
       });
-    });
 
-    el.querySelectorAll<HTMLButtonElement>("[data-dispatch]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const kind = btn.dataset.dispatch!;
-        const trainId = btn.dataset.trainId!;
-        const nodeId = btn.dataset.nodeId;
-        const tr = sim.trains.find((t) => t.trainId === trainId);
-        if (!tr) return;
-        if (kind === "toggle-hold") {
-          this.applyAction(
-            tr.heldByUser
-              ? { type: "RELEASE_HOLD", trainId }
-              : { type: "HOLD_TRAIN", trainId, reason: "運転整理" },
-          );
-        } else if (kind === "passing" && nodeId) {
-          this.applyAction({ type: "CHANGE_PASSING_STATION", trainId, stationNodeId: nodeId });
-        } else if (kind === "reorder") {
-          const other = sim.trains.find((t) => t.trainId !== trainId && !t.cancelled && t.status !== "returned");
-          if (other) {
-            this.applyAction({
-              type: "REORDER_TRAINS",
-              stationNodeId: passingGroups[0]?.representativeNodeId ?? this.trackGraph.nodes[0].id,
-              leadTrainId: trainId,
-              yieldTrainId: other.trainId,
-            });
+      el.querySelectorAll<HTMLButtonElement>("[data-dispatch]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const kind = btn.dataset.dispatch!;
+          const trainId = btn.dataset.trainId!;
+          const nodeId = btn.dataset.nodeId;
+          const tr = sim.trains.find((t) => t.trainId === trainId);
+          if (!tr) return;
+          if (kind === "toggle-hold") {
+            this.applyAction(
+              tr.heldByUser
+                ? { type: "RELEASE_HOLD", trainId }
+                : { type: "HOLD_TRAIN", trainId, reason: "運転整理" },
+            );
+          } else if (kind === "passing" && nodeId) {
+            this.applyAction({ type: "CHANGE_PASSING_STATION", trainId, stationNodeId: nodeId });
+          } else if (kind === "reorder") {
+            const other = sim.trains.find((t) => t.trainId !== trainId && !t.cancelled && t.status !== "returned");
+            if (other) {
+              this.applyAction({
+                type: "REORDER_TRAINS",
+                stationNodeId: passingGroups[0]?.representativeNodeId ?? this.trackGraph.nodes[0].id,
+                leadTrainId: trainId,
+                yieldTrainId: other.trainId,
+              });
+            }
+          } else if (kind === "short-turn" && nodeId) {
+            this.applyAction({ type: "SHORT_TURN", trainId, turnbackNodeId: nodeId });
+          } else if (kind === "swap") {
+            this.applyAction({ type: "SWAP_VEHICLE", trainId });
+          } else if (kind === "cancel") {
+            this.applyAction({ type: "CANCEL_TRAIN", trainId });
           }
-        } else if (kind === "short-turn" && nodeId) {
-          this.applyAction({ type: "SHORT_TURN", trainId, turnbackNodeId: nodeId });
-        } else if (kind === "swap") {
-          this.applyAction({ type: "SWAP_VEHICLE", trainId });
-        } else if (kind === "cancel") {
-          this.applyAction({ type: "CANCEL_TRAIN", trainId });
-        }
+        });
       });
     });
   }

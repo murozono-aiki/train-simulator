@@ -2462,7 +2462,18 @@ export function detectNetworkConflicts(
           edgeIds: [],
           trainIds: [cur.id, next.id],
         });
-      } else if (nextStart.departureSec < curEnd.arrivalSec) {
+      } else if (curEnd.nodeId !== nextStart.nodeId) {
+        conflicts.push({
+          id: `cf-warp-plat-${seq++}`,
+          severity: "warning",
+          kind: "trainset_warp",
+          message: `編成 ${setId} の列車 ${cur.number} 到着番線（${formatNodeDisplayName(graph, curEnd.nodeId)}）と次列車 ${next.number} 出発番線（${formatNodeDisplayName(graph, nextStart.nodeId)}）が一致していません（ワープ防止のため番線一致が必要です）。`,
+          nodeIds: [curEnd.nodeId, nextStart.nodeId],
+          edgeIds: [],
+          trainIds: [cur.id, next.id],
+        });
+      }
+      if (nextStart.departureSec < curEnd.arrivalSec) {
         conflicts.push({
           id: `cf-warp-time-${seq++}`,
           severity: "warning",

@@ -420,10 +420,6 @@ button.active {
   overflow: auto;
 }
 
-#panel-timetable {
-  overflow: hidden;
-}
-
 /* スジ図・系統切替・運用サブタブ */
 .diagram-toolbar {
   display: flex;
@@ -517,10 +513,9 @@ table.ledger-table tr.row-cancelled {
   font-size: 0.72rem;
 }
 
-/* 時刻表・配線2カラム分割（左右均等フルハイト） */
+/* 時刻表・配線2カラム分割（左右均等・標準高さでもスクロール可） */
 .split-grid {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 0 auto;
   display: grid;
   grid-template-columns: minmax(290px, 345px) minmax(0, 1fr);
   gap: 10px;
@@ -531,12 +526,12 @@ table.ledger-table tr.row-cancelled {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  overflow: hidden;
 }
 
 .panel-scroll-box {
-  flex: 1 1 auto;
-  min-height: 84px;
+  flex: 1 1 110px;
+  min-height: 88px;
+  max-height: 46vh;
   overflow: auto;
 }
 
@@ -547,6 +542,17 @@ table.ledger-table tr.row-cancelled {
   border-top: 1px solid var(--border);
 }
 
+#form-add-custom-train .field-grid {
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+#form-add-custom-train select,
+#form-add-custom-train input {
+  min-height: 26px;
+  padding: 2px 5px;
+}
+
 .pass-mark {
   display: inline-block;
   font-weight: 700;
@@ -555,12 +561,10 @@ table.ledger-table tr.row-cancelled {
 }
 
 .class-preset-wrap {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  overflow: hidden;
 }
 
 .edit-grid {

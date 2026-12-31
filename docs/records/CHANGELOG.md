@@ -8,6 +8,38 @@
 
 ---
 
+## [0.11.0] - 2026-12-31
+
+### 変更内容
+- **通過駅（`pass: true`）走行のシームレス化（`src/core/simulation.ts`）**:
+  - 移動ループ内で途中通過駅に到達した際、`reachedStation` へ落として停止・座標スナップ・残り移動距離破棄を行わず、後続レグへ直接切り替えて同一サブステップ内の残り距離を引き続き走行するよう修正。通過前のホーム半エッジも `traveledEdges` へ保持し、複数両の後尾車両が滑らかに通過。
+  - エッジを跨ぐたびに `latchSignalsOnEdge` で信号通過ラッチを更新し、通過駅を越えた先の信号・交差・先行列車も `upcomingSteps` へ先読みするマルチレグ走査を追加。
+  - 駅通過速度制限（110 km/h）をホーム上または通過駅手前 200m 以内のみに限定し、高速区間での不要な減速を解消。
+- **前スジ到着番線 ≠ 次スジ出発番線の検出・警告・自動修正・実行時ワープ防止**:
+  - `detectNetworkConflicts`（`src/core/topology.ts`）および `getTrainsetDuties`（`src/core/timetable.ts`）を拡張し、同一駅/車庫グループ内の番線不一致（`cf-warp-plat-*` / `platformMismatchCount`）を警告として明示。
+  - 純粋関数 `alignTrainsetTurnbackPlatforms` を新設し、到着側・出発側・共通番線の3段階探索で到達可能性を検証した上で自動修正。`assignTrainToTrainset`・`changeTrainStopPlatform` での自動同期および、警告欄の 1 クリック **`番線不整合を自動修正`** ボタンを追加。
+  - `createInitialSimulationState` で起動時に到達可能な番線不一致を自動補正し、`enterLegStart` では物理的に連続しない前列車→次列車の発車を `番線不一致（ワープ防止抑止）` として抑止することで運行再生時のワープを完全防止。
+- **「時刻表・運用」標準高さでのボタンクリッピング解消（`src/client/styles/main.css`）**:
+  - `#panel-timetable` と `.split-grid > .panel-section` の `overflow: hidden` を廃止し、標準高さ（38%）でもスムーズに縦スクロールして全ボタンへ到達可能に変更。`align-items: stretch` を維持しつつ `#form-add-custom-train` をコンパクト化し、左右カラムの高さ一致と右下余白ゼロを両立。
+- **運行再生中のスジ図・運行整理タブ等のスクロール位置保持（`src/client/main.ts`）**:
+  - `preservePanelScrollAndFocus` を `scrollTop` / `scrollLeft` 両対応に強化。
+  - 再生ループの 500ms スジ図更新を `refreshDiagramSvgOnly` に分離し、ツールバーやパネルのスクロール状態を破壊せず `.diagram-wrap` 内 SVG のみ差し替え。`renderDispatchPane` にも `preservePanelScrollAndFocus` と `data-scroll-key="dispatch-logs"` を適用。
+- `package.json`・`/api/health` を `0.11.0` へ同期し、単体テスト・E2E テストを追加。
+
+### 設計決定 (ADR)
+
+#### ADR-015: 通過駅連続遷移・番線一致保証・常時スクロール可能レイアウト
+- **背景**: v0.10.0 の利用確認により、(1) 通過駅がレグ境界で処理され先読み欠落・残り距離破棄・過剰速度制限の可能性があった、(2) 同一駅グループ内の別番線折返しで警告が出ず運行再生時にワープが発生していた、(3) 左右均等高さ化のため付与した `overflow: hidden` により標準 38% 高さで「列車を追加」ボタンが隠れていた、(4) 運行再生中の定期再描画が `innerHTML` を全置換しスクロール位置を 0 へリセットしていた、という課題が確認された。
+- **決定**:
+  - 通過駅はレグ境界で停止判定へ落とさず、移動ループ内での連続エッジ遷移とマルチレグ先読みで扱う。
+  - 番線一致は「静的検出・警告」「編集時/一括自動修正」「実行時ゼロワープ抑止」の三層で保証する。
+  - レイアウトは `overflow: hidden` によるクリップを避け、`align-items: stretch` + 親コンテナ縦スクロールで情報密度と操作到達性を両立する。
+  - 再生中の定期更新はスクロール状態を保存・復元し、スジ図は SVG コンテナのみを部分更新する。
+- **影響・利点**:
+  - 通過列車が自然な速度と連続位置で走行し、折返し時のワープや再生中のスクロール巻き戻り・ボタン隠れがすべて解消された。
+
+---
+
 ## [0.10.0] - 2026-12-31
 
 ### 変更内容

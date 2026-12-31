@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
 import { generateProceduralDemandMap, sampleDemandField } from "../../src/core/demand";
 import {
+  alignTrainsetTurnbackPlatforms,
   appendDutyTrip,
   assignTrainToTrainset,
   autoResolveDepotSlotOverlaps,
@@ -21,7 +22,11 @@ import {
 } from "../../src/core/timetable";
 import { extractDiagramLines, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
 import { tryParseTimeToSec } from "../../src/client/format";
-import { detectNetworkConflicts, getStationDisplayGroups } from "../../src/core/topology";
+import {
+  computeRoutePathWithWaypoints,
+  detectNetworkConflicts,
+  getStationDisplayGroups,
+} from "../../src/core/topology";
 
 describe("広域連続需要マップ・物理1線自動生成・経由地ダイヤ", () => {
   it("広域マップ(25.2x15.75km, 112x70)が異なるシードで異なる連続分布を生成する", () => {
@@ -293,5 +298,90 @@ describe("広域連続需要マップ・物理1線自動生成・経由地ダイ
     const resolved = autoResolveDepotSlotOverlaps(graph, dupTt);
     expect(resolved.movedCount).toBeGreaterThanOrEqual(1);
     expect(detectNetworkConflicts(graph, resolved.timetable).some((c) => c.kind === "depot_slot_overlap")).toBe(false);
+  });
+
+  it("折返し時の同一駅番線不一致を検出し、alignTrainsetTurnbackPlatforms / changeTrainStopPlatform で自動同期する", () => {
+    const demand = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(demand);
+    const tt = autoGenerateTimetable(demand, graph);
+    const mainStations = getStationDisplayGroups(graph).filter(
+      (g) => g.kind === "station" && g.trackCount >= 2,
+    );
+    const a = mainStations[0];
+    const b = mainStations[mainStations.length - 1];
+    const aNodes = graph.nodes.filter((n) => n.stationGroupId === a.id && n.kind === "station").sort((x, y) => (x.platformNumber ?? 0) - (y.platformNumber ?? 0));
+    const bNodes = graph.nodes.filter((n) => n.stationGroupId === b.id && n.kind === "station").sort((x, y) => (x.platformNumber ?? 0) - (y.platformNumber ?? 0));
+    expect(bNodes.length).toBeGreaterThanOrEqual(2);
+
+    const tOut = {
+      id: "tm-out",
+      number: "301M",
+      name: "往路",
+      trainClass: "local" as const,
+      direction: "outbound" as const,
+      cars: 4,
+      capacity: 580,
+      trainsetId: "FM",
+      stops: [
+        { nodeId: aNodes[0].id, arrivalSec: 7 * 3600, departureSec: 7 * 3600, pass: false, platform: 1 },
+        { nodeId: bNodes[0].id, arrivalSec: 7 * 3600 + 600, departureSec: 7 * 3600 + 600, pass: false, platform: 1 },
+      ],
+    };
+    const tIn = {
+      id: "tm-in",
+      number: "302M",
+      name: "復路",
+      trainClass: "local" as const,
+      direction: "inbound" as const,
+      cars: 4,
+      capacity: 580,
+      trainsetId: "FM",
+      stops: [
+        { nodeId: bNodes[1].id, arrivalSec: 7 * 3600 + 780, departureSec: 7 * 3600 + 780, pass: false, platform: 2 },
+        { nodeId: aNodes[0].id, arrivalSec: 7 * 3600 + 1380, departureSec: 7 * 3600 + 1380, pass: false, platform: 1 },
+      ],
+    };
+
+    const mismatchTt = {
+      ...tt,
+      trains: [tOut, tIn],
+      trainsets: [
+        {
+          id: "FM",
+          name: "FM編成",
+          dutyNumber: "55運用",
+          cars: 4,
+          capacity: 580,
+          homeNodeId: aNodes[0].id,
+          assignedTrainIds: ["tm-out", "tm-in"],
+        },
+      ],
+    };
+
+    // 1) detectNetworkConflicts と getTrainsetDuties が同一駅の番線不一致を検出すること
+    const conflicts = detectNetworkConflicts(graph, mismatchTt);
+    expect(conflicts.some((c) => c.kind === "trainset_warp" && c.id.startsWith("cf-warp-plat-"))).toBe(true);
+    const duty = getTrainsetDuties(graph, mismatchTt).find((d) => d.trainsetId === "FM")!;
+    expect(duty.hasWarp).toBe(true);
+    expect(duty.platformMismatchCount).toBe(1);
+
+    // 2) alignTrainsetTurnbackPlatforms で到達可能な番線不一致を自動修正できること
+    const aligned = alignTrainsetTurnbackPlatforms(graph, mismatchTt);
+    expect(aligned.fixedCount).toBe(1);
+    expect(aligned.unresolvedCount).toBe(0);
+    const fixedDuty = getTrainsetDuties(graph, aligned.timetable).find((d) => d.trainsetId === "FM")!;
+    expect(fixedDuty.platformMismatchCount).toBe(0);
+    expect(fixedDuty.hasWarp).toBe(false);
+
+    // 3) 到達可能な番線へ前スジ到着番線を変えると、次スジの出発番線も自動同期されること
+    const syncedBack = changeTrainStopPlatform(graph, aligned.timetable, "tm-out", 1, 2);
+    const curPlatformAfter = syncedBack.trains.find((t) => t.id === "tm-out")!.stops[1].platform;
+    expect(curPlatformAfter).toBe(2);
+    // 到達可能なら自動同期、到達不能なら既存維持（ワープ警戒を消さない）
+    const nextStartNode = syncedBack.trains.find((t) => t.id === "tm-in")!.stops[0].nodeId;
+    const canRoute = Boolean(
+      computeRoutePathWithWaypoints(graph, bNodes[1].id, aNodes[0].id, []),
+    );
+    expect(nextStartNode).toBe(canRoute ? bNodes[1].id : aligned.timetable.trains.find((t) => t.id === "tm-in")!.stops[0].nodeId);
   });
 });

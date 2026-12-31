@@ -501,4 +501,182 @@ describe("運行シミュレーション・定時調整・早発防止・車庫�
       expect(Math.cos(tIn.headingRad)).toBeLessThan(-0.9); // 確実に西向き
     }
   });
+
+  it("通過駅（pass=true）で停止・座標スナップ・速度低下せずシームレスに通過完了する", () => {
+    let g: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const st1 = buildStationTopology(g, { id: "s1", name: "始発", position: { x: 0, y: 0 }, trackCount: 1, km: 0, maxSpeedKmh: 120 });
+    g = st1.graph;
+    const st2 = buildStationTopology(g, { id: "s2", name: "通過駅", position: { x: 2500, y: 0 }, trackCount: 1, km: 2.5, maxSpeedKmh: 120 });
+    g = st2.graph;
+    const st3 = buildStationTopology(g, { id: "s3", name: "終点", position: { x: 5000, y: 0 }, trackCount: 1, km: 5.0, maxSpeedKmh: 120 });
+    g = st3.graph;
+    g = {
+      ...g,
+      edges: [
+        ...g.edges,
+        { id: "e-12", fromNodeId: st1.eastNodes[0].id, toNodeId: st2.westNodes[0].id, p0: st1.eastNodes[0].position, p1: { x: 900, y: 0 }, p2: { x: 1600, y: 0 }, p3: st2.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 120, minCurveRadiusM: 999999, lengthM: st2.westNodes[0].position.x - st1.eastNodes[0].position.x, blockCount: 2, edgeRole: "mainline" },
+        { id: "e-23", fromNodeId: st2.eastNodes[0].id, toNodeId: st3.westNodes[0].id, p0: st2.eastNodes[0].position, p1: { x: 3400, y: 0 }, p2: { x: 4100, y: 0 }, p3: st3.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 120, minCurveRadiusM: 999999, lengthM: st3.westNodes[0].position.x - st2.eastNodes[0].position.x, blockCount: 2, edgeRole: "mainline" },
+      ],
+    };
+
+    const tt: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "t-pass",
+          number: "901M",
+          name: "特急通過",
+          trainClass: "express",
+          direction: "outbound",
+          cars: 4,
+          capacity: 580,
+          stops: [
+            { nodeId: st1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: st2.centerNodes[0].id, arrivalSec: 95, departureSec: 95, pass: true, passTimeSpecified: false, platform: 1 },
+            { nodeId: st3.centerNodes[0].id, arrivalSec: 190, departureSec: 210, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+
+    let s = createInitialSimulationState(demand, g, tt, 1);
+    let sawStoppedAtMid = false;
+    let speedWhenCrossingMid = 0;
+    let sawTraveledPlatformOnPass = false;
+    let prevStopIdx = 0;
+
+    for (let i = 0; i < 260; i++) {
+      s = stepSimulation(s, g, 1);
+      const tr = s.trains[0];
+      if (tr.currentStopIndex === 1 && tr.status === "stopped") {
+        sawStoppedAtMid = true;
+      }
+      if (prevStopIdx === 0 && tr.currentStopIndex === 1) {
+        speedWhenCrossingMid = tr.speedKmh;
+        sawTraveledPlatformOnPass = Boolean(
+          tr.traveledEdges?.some((te) => te.edgeId.includes("s2-epw1")),
+        );
+      }
+      prevStopIdx = tr.currentStopIndex;
+      if (tr.status === "returned") break;
+    }
+
+    expect(sawStoppedAtMid).toBe(false);
+    expect(speedWhenCrossingMid).toBeGreaterThan(50);
+    expect(sawTraveledPlatformOnPass).toBe(true);
+    expect(s.trains[0].status).toBe("returned");
+  });
+
+  it("折返し時の番線不一致が到達可能なら起動時自動補正、到達不能なら発車抑止してワープを防ぐ", () => {
+    // 1) 到達可能（両番線に本線接続あり）→ 自動補正でそのまま発車
+    let gOk: TrackGraph = { nodes: [], edges: [], crossovers: [], signals: [], stationGroups: [], platforms: [] };
+    const a1 = buildStationTopology(gOk, { id: "a", name: "始発", position: { x: 0, y: 0 }, trackCount: 2, km: 0, maxSpeedKmh: 100 });
+    gOk = a1.graph;
+    const b1 = buildStationTopology(gOk, { id: "b", name: "折返", position: { x: 2000, y: 0 }, trackCount: 2, km: 2, maxSpeedKmh: 100 });
+    gOk = b1.graph;
+    gOk = {
+      ...gOk,
+      edges: [
+        ...gOk.edges,
+        { id: "em1", fromNodeId: a1.eastNodes[0].id, toNodeId: b1.westNodes[0].id, p0: a1.eastNodes[0].position, p1: { x: 700, y: -30 }, p2: { x: 1300, y: -30 }, p3: b1.westNodes[0].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1520, blockCount: 2, edgeRole: "mainline" },
+        { id: "em2", fromNodeId: a1.eastNodes[1].id, toNodeId: b1.westNodes[1].id, p0: a1.eastNodes[1].position, p1: { x: 700, y: 30 }, p2: { x: 1300, y: 30 }, p3: b1.westNodes[1].position, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1520, blockCount: 2, edgeRole: "mainline" },
+      ],
+    };
+    const ttMismatchOk: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "t1",
+          number: "101M",
+          name: "往路",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 290,
+          trainsetId: "FX",
+          stops: [
+            { nodeId: a1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: b1.centerNodes[0].id, arrivalSec: 120, departureSec: 120, pass: false, platform: 1 },
+          ],
+        },
+        {
+          id: "t2",
+          number: "102M",
+          name: "復路",
+          trainClass: "local",
+          direction: "inbound",
+          cars: 2,
+          capacity: 290,
+          trainsetId: "FX",
+          stops: [
+            { nodeId: b1.centerNodes[1].id, arrivalSec: 180, departureSec: 180, pass: false, platform: 2 },
+            { nodeId: a1.centerNodes[0].id, arrivalSec: 320, departureSec: 320, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+    const sOk = createInitialSimulationState(demand, gOk, ttMismatchOk, 1);
+    expect(sOk.trains.find((t) => t.trainId === "t2")?.effectiveStops[0].nodeId).toBe(b1.centerNodes[0].id);
+
+    // 2) 物理的に到達不能（2番線のみ片側遮断で1番線→2番線へ移れない）→ 発車抑止してワープしない
+    const gBlock: TrackGraph = {
+      ...gOk,
+      edges: gOk.edges.filter((e) => e.id !== "em2"),
+      signals: [
+        { id: "sb1-in", name: "1番進入", edgeId: b1.eastNodes[0].id, t: 0.5, direction: "forward", kind: "home", aspectConfig: createSignalAspectConfig("3-aspect") },
+      ],
+    };
+    const gBlockIsolated: TrackGraph = {
+      ...gBlock,
+      nodes: [
+        ...gBlock.nodes,
+        { id: "iso", name: "孤立駅", kind: "station", position: { x: 4000, y: 500 }, tracks: 1, hasPassingSiding: false, canTurnback: true, km: 4 },
+      ],
+      edges: [
+        ...gBlock.edges,
+        { id: "e-iso", fromNodeId: b1.eastNodes[1].id, toNodeId: "iso", p0: b1.eastNodes[1].position, p1: { x: 2800, y: 200 }, p2: { x: 3400, y: 400 }, p3: { x: 4000, y: 500 }, tracks: 1, gradePermille: 0, controlSystem: "ATS", maxSpeedKmh: 100, minCurveRadiusM: 999999, lengthM: 1800, blockCount: 1, edgeRole: "mainline" },
+      ],
+    };
+    const ttMismatchBlocked: Timetable = {
+      startSec: 0,
+      endSec: 600,
+      trains: [
+        {
+          id: "tb1",
+          number: "201M",
+          name: "往路",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 290,
+          trainsetId: "FY",
+          stops: [
+            { nodeId: a1.centerNodes[0].id, arrivalSec: 0, departureSec: 0, pass: false, platform: 1 },
+            { nodeId: b1.centerNodes[0].id, arrivalSec: 120, departureSec: 120, pass: false, platform: 1 },
+          ],
+        },
+        {
+          id: "tb2",
+          number: "202M",
+          name: "復路",
+          trainClass: "local",
+          direction: "outbound",
+          cars: 2,
+          capacity: 290,
+          trainsetId: "FY",
+          stops: [
+            { nodeId: b1.centerNodes[1].id, arrivalSec: 180, departureSec: 180, pass: false, platform: 2 },
+            { nodeId: "iso", arrivalSec: 320, departureSec: 320, pass: false, platform: 1 },
+          ],
+        },
+      ],
+    };
+    let sBlk = createInitialSimulationState(demand, gBlockIsolated, ttMismatchBlocked, 1);
+    sBlk = stepSimulation(sBlk, gBlockIsolated, 240);
+    const tb2 = sBlk.trains.find((t) => t.trainId === "tb2")!;
+    expect(tb2.status).toBe("scheduled");
+    expect(tb2.limitReason).toBe("番線不一致（ワープ防止抑止）");
+  });
 });

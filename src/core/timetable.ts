@@ -588,6 +588,10 @@ export function changeTrainStopPlatform(
 ): Timetable {
   let updatedHomeTrainsetId: string | null = null;
   let updatedHomeNodeId: string | null = null;
+  let editedTrainsetId: string | null = null;
+  let editedStopRole: "first" | "last" | null = null;
+  let editedNewNodeId: string | null = null;
+  let editedNewPlatform = newPlatformNumber;
 
   const trains = timetable.trains.map((tr) => {
     if (tr.id !== trainId) return tr;
@@ -625,6 +629,13 @@ export function changeTrainStopPlatform(
       }
     }
 
+    if (tr.trainsetId && (stopIndex === 0 || stopIndex === tr.stops.length - 1)) {
+      editedTrainsetId = tr.trainsetId;
+      editedStopRole = stopIndex === 0 ? "first" : "last";
+      editedNewNodeId = nextNodeId;
+      editedNewPlatform = newPlatformNumber;
+    }
+
     return {
       ...tr,
       originDepotNodeId: isDepotSlotChange && stopIndex === 0 ? nextNodeId : tr.originDepotNodeId,
@@ -643,7 +654,81 @@ export function changeTrainStopPlatform(
     );
   }
 
-  return { ...timetable, trains, trainsets: nextTrainsets };
+  let nextTimetable: Timetable = { ...timetable, trains, trainsets: nextTrainsets };
+
+  // 同一編成の隣接スジ（前スジ到着番線⇔次スジ出発番線）が到達可能なら自動同期してワープを防ぐ
+  if (editedTrainsetId && editedStopRole && editedNewNodeId) {
+    const chain = nextTimetable.trains
+      .filter((t) => !t.isSpare && t.trainsetId === editedTrainsetId && t.stops.length >= 2)
+      .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+    const curIdx = chain.findIndex((t) => t.id === trainId);
+    const editedNode = getNodeById(graph, editedNewNodeId);
+    const isDepot = editedNode?.kind === "depot";
+
+    if (curIdx >= 0 && editedStopRole === "last" && curIdx < chain.length - 1) {
+      const nextTr = chain[curIdx + 1];
+      const nextStart = nextTr.stops[0];
+      if (
+        getNodeGroupId(graph, nextStart.nodeId) === getNodeGroupId(graph, editedNewNodeId) &&
+        nextStart.nodeId !== editedNewNodeId &&
+        computeRoutePathWithWaypoints(
+          graph,
+          editedNewNodeId,
+          nextTr.stops[1].nodeId,
+          nextStart.viaWaypoints ?? [],
+        )
+      ) {
+        nextTimetable = {
+          ...nextTimetable,
+          trains: nextTimetable.trains.map((t) =>
+            t.id === nextTr.id
+              ? {
+                  ...t,
+                  originDepotNodeId: isDepot ? editedNewNodeId! : t.originDepotNodeId,
+                  stops: t.stops.map((s, idx) =>
+                    idx === 0 ? { ...s, nodeId: editedNewNodeId!, platform: editedNewPlatform } : s,
+                  ),
+                }
+              : t,
+          ),
+        };
+      }
+    } else if (curIdx > 0 && editedStopRole === "first") {
+      const prevTr = chain[curIdx - 1];
+      const prevEndIdx = prevTr.stops.length - 1;
+      const prevEnd = prevTr.stops[prevEndIdx];
+      const prevPenult = prevTr.stops[prevEndIdx - 1];
+      if (
+        getNodeGroupId(graph, prevEnd.nodeId) === getNodeGroupId(graph, editedNewNodeId) &&
+        prevEnd.nodeId !== editedNewNodeId &&
+        computeRoutePathWithWaypoints(
+          graph,
+          prevPenult.nodeId,
+          editedNewNodeId,
+          prevPenult.viaWaypoints ?? [],
+        )
+      ) {
+        nextTimetable = {
+          ...nextTimetable,
+          trains: nextTimetable.trains.map((t) =>
+            t.id === prevTr.id
+              ? {
+                  ...t,
+                  returnDepotNodeId: isDepot ? editedNewNodeId! : t.returnDepotNodeId,
+                  stops: t.stops.map((s, idx) =>
+                    idx === prevEndIdx
+                      ? { ...s, nodeId: editedNewNodeId!, platform: editedNewPlatform }
+                      : s,
+                  ),
+                }
+              : t,
+          ),
+        };
+      }
+    }
+  }
+
+  return nextTimetable;
 }
 
 /**
@@ -682,6 +767,7 @@ export interface TrainsetDutySummary {
   endNodeId: string;
   isBalanced: boolean;
   hasWarp: boolean;
+  platformMismatchCount: number;
 }
 
 /**
@@ -1014,7 +1100,135 @@ export function assignTrainToTrainset(
     return { ...ts, assignedTrainIds: filtered };
   });
 
-  return syncTrainsetAssignments(timetable, nextSets);
+  const synced = syncTrainsetAssignments(timetable, nextSets);
+  if (!targetTrainsetId) return synced;
+  return alignTrainsetTurnbackPlatforms(graph, synced, targetTrainsetId).timetable;
+}
+
+/**
+ * 同一編成で連続するスジの到着番線と次スジの出発番線が一致しない箇所を、到達可能性を検証した上で自動修正する。
+ */
+export function alignTrainsetTurnbackPlatforms(
+  graph: TrackGraph,
+  timetable: Timetable,
+  targetTrainsetId?: string,
+): { timetable: Timetable; fixedCount: number; unresolvedCount: number } {
+  let fixedCount = 0;
+  let unresolvedCount = 0;
+  const trains = timetable.trains.map((t) => ({
+    ...t,
+    stops: t.stops.map((s) => ({ ...s })),
+  }));
+  const trainById = new Map(trains.map((t) => [t.id, t]));
+  let nextTrainsets = timetable.trainsets ? timetable.trainsets.map((ts) => ({ ...ts })) : undefined;
+
+  const sets = ensureTrainsets(graph, timetable).filter(
+    (ts) => !targetTrainsetId || ts.id === targetTrainsetId,
+  );
+
+  for (const ts of sets) {
+    const ordered = ts.assignedTrainIds
+      .map((id) => trainById.get(id))
+      .filter((t): t is TrainSchedule => Boolean(t && !t.isSpare && t.stops.length >= 2))
+      .sort((a, b) => (a.stops[0]?.departureSec ?? 0) - (b.stops[0]?.departureSec ?? 0));
+
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const cur = ordered[i];
+      const next = ordered[i + 1];
+      const curEndIdx = cur.stops.length - 1;
+      const curEnd = cur.stops[curEndIdx];
+      const nextStart = next.stops[0];
+      const curGroup = getNodeGroupId(graph, curEnd.nodeId);
+      const nextGroup = getNodeGroupId(graph, nextStart.nodeId);
+      if (curGroup !== nextGroup || curEnd.nodeId === nextStart.nodeId) continue;
+
+      const curEndNode = getNodeById(graph, curEnd.nodeId);
+      const nextStartNode = getNodeById(graph, nextStart.nodeId);
+      const curPenult = cur.stops[curEndIdx - 1];
+      const nextSecond = next.stops[1];
+
+      // 戦略1: 次スジの出発番線を前スジの到着番線に合わせる
+      if (
+        computeRoutePathWithWaypoints(
+          graph,
+          curEnd.nodeId,
+          nextSecond.nodeId,
+          nextStart.viaWaypoints ?? [],
+        )
+      ) {
+        const platNum = curEndNode?.stablingSlot ?? curEndNode?.platformNumber ?? curEnd.platform;
+        next.stops[0] = { ...nextStart, nodeId: curEnd.nodeId, platform: platNum };
+        if (curEndNode?.kind === "depot") next.originDepotNodeId = curEnd.nodeId;
+        fixedCount++;
+        continue;
+      }
+
+      // 戦略2: 前スジの到着番線を次スジの出発番線に合わせる
+      if (
+        computeRoutePathWithWaypoints(
+          graph,
+          curPenult.nodeId,
+          nextStart.nodeId,
+          curPenult.viaWaypoints ?? [],
+        )
+      ) {
+        const platNum = nextStartNode?.stablingSlot ?? nextStartNode?.platformNumber ?? nextStart.platform;
+        cur.stops[curEndIdx] = { ...curEnd, nodeId: nextStart.nodeId, platform: platNum };
+        if (nextStartNode?.kind === "depot") cur.returnDepotNodeId = nextStart.nodeId;
+        fixedCount++;
+        continue;
+      }
+
+      // 戦略3: 同一駅/車庫グループ内で双方から到達可能な共通番線・留置線を探す
+      const candidates = graph.nodes.filter(
+        (n) =>
+          (n.stationGroupId === curGroup && n.kind === "station") ||
+          (n.depotGroupId === curGroup && n.kind === "depot"),
+      );
+      const common = candidates.find(
+        (cand) =>
+          computeRoutePathWithWaypoints(
+            graph,
+            curPenult.nodeId,
+            cand.id,
+            curPenult.viaWaypoints ?? [],
+          ) &&
+          computeRoutePathWithWaypoints(
+            graph,
+            cand.id,
+            nextSecond.nodeId,
+            nextStart.viaWaypoints ?? [],
+          ),
+      );
+      if (common) {
+        const platNum = common.stablingSlot ?? common.platformNumber ?? curEnd.platform;
+        cur.stops[curEndIdx] = { ...curEnd, nodeId: common.id, platform: platNum };
+        next.stops[0] = { ...nextStart, nodeId: common.id, platform: platNum };
+        if (common.kind === "depot") {
+          cur.returnDepotNodeId = common.id;
+          next.originDepotNodeId = common.id;
+        }
+        fixedCount++;
+        continue;
+      }
+
+      unresolvedCount++;
+    }
+
+    if (ordered.length > 0 && nextTrainsets) {
+      const firstNode = getNodeById(graph, ordered[0].stops[0].nodeId);
+      if (firstNode?.kind === "depot") {
+        const tsEntry = nextTrainsets.find((s) => s.id === ts.id);
+        if (tsEntry) tsEntry.homeNodeId = firstNode.id;
+      }
+    }
+  }
+
+  return {
+    timetable: { ...timetable, trains, trainsets: nextTrainsets },
+    fixedCount,
+    unresolvedCount,
+  };
 }
 
 /**
@@ -1086,6 +1300,7 @@ export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): Trai
         endNodeId: ts.homeNodeId,
         isBalanced: true,
         hasWarp: false,
+        platformMismatchCount: 0,
       });
       continue;
     }
@@ -1097,17 +1312,22 @@ export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): Trai
     const isBalanced = getNodeGroupId(graph, startNodeId) === getNodeGroupId(graph, endNodeId);
 
     let hasWarp = false;
+    let platformMismatchCount = 0;
     for (let i = 0; i < ordered.length - 1; i++) {
       const cur = ordered[i];
       const next = ordered[i + 1];
       const curEnd = cur.stops[cur.stops.length - 1];
       const nextStart = next.stops[0];
-      if (
-        getNodeGroupId(graph, curEnd.nodeId) !== getNodeGroupId(graph, nextStart.nodeId) ||
-        nextStart.departureSec < curEnd.arrivalSec
-      ) {
+      const sameGroup =
+        getNodeGroupId(graph, curEnd.nodeId) === getNodeGroupId(graph, nextStart.nodeId);
+      if (!sameGroup) {
         hasWarp = true;
-        break;
+      } else if (curEnd.nodeId !== nextStart.nodeId) {
+        hasWarp = true;
+        platformMismatchCount++;
+      }
+      if (nextStart.departureSec < curEnd.arrivalSec) {
+        hasWarp = true;
       }
     }
 
@@ -1122,6 +1342,7 @@ export function getTrainsetDuties(graph: TrackGraph, timetable: Timetable): Trai
       endNodeId,
       isBalanced,
       hasWarp,
+      platformMismatchCount,
     });
   }
 
