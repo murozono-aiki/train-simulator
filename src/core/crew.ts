@@ -75,8 +75,8 @@ export function buildCrewRosters(
       if (!last) return false;
       if (last.arrSec + restSec > dep) return false;
       if (r.totalDriveMin + driveMin > maxDrive * 2) return false;
-      if (last.toGroupId === fromG) return true;
-      return config.reliefStationGroupIds.includes(fromG);
+      // 同一駅での継続乗務のみ許可（他駅への瞬間移動を防ぐ）
+      return last.toGroupId === fromG;
     });
 
     if (candidate) {

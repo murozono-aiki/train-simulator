@@ -1,3 +1,4 @@
+import pkg from "../package.json";
 import { runLifecycleMaintenance } from "./cron";
 import { errorResponse, jsonResponse, type RuntimeEnv } from "./env";
 import { handleAuthApi } from "./routes/auth";
@@ -9,7 +10,7 @@ export default {
 
     try {
       if (url.pathname === "/api/health") {
-        return jsonResponse({ ok: true, service: "sujimia", version: "1.8.0" });
+        return jsonResponse({ ok: true, service: "sujimia", version: pkg.version });
       }
       if (url.pathname.startsWith("/api/auth/")) {
         return await handleAuthApi(request, env, url);

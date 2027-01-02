@@ -270,7 +270,7 @@ export async function parseTnet(input: Uint8Array | string): Promise<TnetParseRe
   try {
     if (typeof input === "string") {
       if (input.length > TNET_MAX_BYTES * 2) {
-        return { ok: false, code: "PAYLOAD_TOO_LARGE", error: "ファイルサイズが上限（512KB）を超えています。" };
+        return { ok: false, code: "PAYLOAD_TOO_LARGE", error: "ファイルサイズが上限（非圧縮4MB / テキスト8MB）を超えています。" };
       }
       const parsed = JSON.parse(input);
       const res = validateTnetDocument(parsed);
@@ -281,7 +281,7 @@ export async function parseTnet(input: Uint8Array | string): Promise<TnetParseRe
       return { ok: false, code: "EMPTY_FILE", error: "ファイルが空です。" };
     }
     if (input.byteLength > TNET_MAX_BYTES * 2) {
-      return { ok: false, code: "PAYLOAD_TOO_LARGE", error: "ファイルサイズが上限（512KB）を超えています。" };
+      return { ok: false, code: "PAYLOAD_TOO_LARGE", error: "ファイルサイズが上限（非圧縮4MB / バイナリ8MB）を超えています。" };
     }
 
     const hasMagic =

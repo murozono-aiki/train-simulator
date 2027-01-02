@@ -67,8 +67,8 @@ export function exportOudiaText(graph: TrackGraph, timetable: Timetable): string
     lines.push("Ressyasyubetsu.", `Syubetsumei=${name}`, `JikokuhyouMojiColor=${col}`, ".");
   }
 
-  const writeDir = (dir: "outbound" | "inbound", header: string) => {
-    lines.push("Dia.", "DiaName=基本ダイヤ", `${header}.`);
+  const writeDirSection = (dir: "outbound" | "inbound", header: string) => {
+    lines.push(`${header}.`);
     const orderedStations = dir === "outbound" ? stations : [...stations].reverse();
     const list = timetable.trains.filter((t) => !t.isSpare && t.direction === dir && t.stops.length >= 2);
     for (const tr of list) {
@@ -92,12 +92,13 @@ export function exportOudiaText(graph: TrackGraph, timetable: Timetable): string
         ".",
       );
     }
-    lines.push(".", ".");
+    lines.push(".");
   };
 
-  writeDir("outbound", "Kudari");
-  writeDir("inbound", "Nobori");
-  lines.push(".");
+  lines.push("Dia.", "DiaName=基本ダイヤ");
+  writeDirSection("outbound", "Kudari");
+  writeDirSection("inbound", "Nobori");
+  lines.push(".", ".");
   return lines.join("\r\n");
 }
 
@@ -203,18 +204,27 @@ export function parseOudiaText(
       let arr = -1;
       let dep = -1;
       if (timesStr) {
-        const [aRaw, dRaw] = timesStr.split("/");
-        const aSec = aRaw ? parseOudHm(aRaw) : null;
-        const dSec = dRaw ? parseOudHm(dRaw) : null;
-        if (aSec !== null && dSec !== null) {
-          arr = aSec;
-          dep = dSec;
-        } else if (aSec !== null) {
-          arr = aSec;
-          dep = pass ? aSec : aSec + 30;
-        } else if (dSec !== null) {
-          arr = dSec;
-          dep = dSec;
+        if (timesStr.includes("/")) {
+          const [aRaw, dRaw] = timesStr.split("/");
+          const aSec = aRaw ? parseOudHm(aRaw) : null;
+          const dSec = dRaw ? parseOudHm(dRaw) : null;
+          if (aSec !== null && dSec !== null) {
+            arr = aSec;
+            dep = dSec;
+          } else if (aSec !== null) {
+            arr = aSec;
+            dep = pass ? aSec : aSec + 30;
+          } else if (dSec !== null) {
+            arr = pass ? dSec : Math.max(0, dSec - 30);
+            dep = dSec;
+          }
+        } else {
+          // OuDia 仕様: "/" を含まない単一時刻は発時刻（通過時は通過時刻）として扱う
+          const singleSec = parseOudHm(timesStr);
+          if (singleSec !== null) {
+            dep = singleSec;
+            arr = pass || stops.length === 0 ? singleSec : Math.max(0, singleSec - 30);
+          }
         }
       }
       if (arr < 0 && stops.length > 0) {
