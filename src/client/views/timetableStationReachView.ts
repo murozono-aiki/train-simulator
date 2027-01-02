@@ -87,7 +87,7 @@ export function renderStationTimetableSubPane(host: ViewHost, el: HTMLElement, s
         <button type="button" id="btn-stt-print">印刷 / PDF</button>
       </div>
     </div>
-    <div class="printable-station-tt">
+    <div class="printable-station-tt" data-scroll-key="station-tt-wrap">
       <h3 style="margin:0 0 4px;font-size:0.9rem">${escapeHtml(view.stationName)} 発車時刻表（${view.allEntries.length}本）</h3>
       <div style="margin-bottom:6px">${boardHtml}</div>
       <div class="inner-split" style="grid-template-columns:${host.stationTtDir === "both" ? "1fr 1fr" : "1fr"}">
@@ -211,7 +211,7 @@ export function renderReachabilitySubPane(host: ViewHost, el: HTMLElement, subta
     .join("");
 
   const matrixHtml = host.reachShowMatrix
-    ? `<div class="reach-matrix-wrap">
+    ? `<div class="reach-matrix-wrap" data-scroll-key="reach-matrix-wrap">
          <table class="reach-matrix" aria-label="全駅・車庫 到達可否マトリクス">
            <thead>
              <tr>
@@ -273,7 +273,7 @@ export function renderReachabilitySubPane(host: ViewHost, el: HTMLElement, subta
       </div>
     </div>
     <div class="reach-layout">
-      <div class="reach-svg-wrap">
+      <div class="reach-svg-wrap" data-scroll-key="reach-svg-wrap">
         ${renderReachabilitySvg({
           report,
           originGroupId: host.reachOriginGroupId,

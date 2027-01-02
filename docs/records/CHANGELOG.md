@@ -8,6 +8,42 @@
 
 ---
 
+## [1.10.0] - 2027-01-02
+
+### 変更内容
+- **トラブル発生・遅延連鎖時のパフォーマンス最適化（空間索引＋優先度付き段階計算）**:
+  - `src/core/control.ts` にサブステップ共有の空間・支障索引 `buildControlEvalContext` を追加し、`evaluateControlAuthority` 内の全列車多重走査（$O(T_{\text{active}} \times T_{\text{all}} \times K)$）をエッジ別・番線別の $O(1)$ 参照へ置換。
+  - `src/core/simulation.ts` にて追抜き待ち照合 `findPendingScheduledOvertaker` の駅グループ遅延索引化、完全停止・状態不変サブステップでの `computeSignalAspects` 再利用、支障継続中の不要な全列車 KPI 再集計スキップを実装（1秒×600回と10分一括の完全一致を維持）。
+  - `src/core/simSwitchAdvisor.ts` の駅グループ・ノード・エッジ辞書をグラフ単位の `WeakMap` へキャッシュし、運行整理一覧描画コストを削減。
+  - `src/client/controllers/framePriorityScheduler.ts`（新規）を導入し、再生ループを **優先度 1（毎フレーム: 物理更新・マップ・時刻線）→ 優先度 2（運行整理セル更新）→ 優先度 3（スジ図動的層）** へフレーム分散・負荷適応スケジュール化。`src/client/canvas/diagramSvg.ts` の幾何コンテキスト `WeakMap` キャッシュおよび予測スジの時間窓早期カリング・差分ハッシュスキップと合わせ、支障発生時のフレーム落ちを大幅に軽減。
+- **未割当・折返し待機・車庫留置編成の選択と、手動運転での駅客扱い・運用割当対応**:
+  - `src/core/simParkedOps.ts`（新規）および `src/client/views/dispatchParkedCard.ts`（新規）を追加し、列車番号が割り当てられていない編成（折返しホーム待機・車庫留置・未割当予備編成）をマップクリックおよび `運行整理`（待機・留置編成ストリップ／対象セレクト）から選択可能化。
+  - 選択した待機・留置編成を物理位置のままワープなしで手動運転起動（`START_MANUAL_FOR_PARKED_TRAINSET`）または直接の運用割当（`ASSIGN_PARKED_TRAINSET_DUTY`: 既存引継／新規臨時・回送作成）を実行可能化。
+  - 手動運転中に駅ホームへ進入した際の **「次駅ホーム自動停車」**（`TOGGLE_MANUAL_AUTO_DOCK`）、停車中ホームでの **「駅で客扱い（ドア開・乗降・乗車率/実績反映・ドア閉安全インターロック・自動閉扉）」**（`MANUAL_PASSENGER_SERVICE`）、手動停車駅／車庫からの **「現在駅から運用を割当」**（前進・退行・無番号編成すべて対応）、および **「留置へ戻す」**（`PARK_MANUAL_TRAIN`）を実装。
+- **スジ図左端の駅名・キロ程軸の固定表示（Sticky Axis）**:
+  - `src/client/canvas/diagramSvg.ts` に `#diagram-svg` と同一 Y 座標系・高さを共有する `renderDiagramStickyAxisSvg` を追加し、`src/client/views/diagramView.ts`・`src/client/styles/main.css` で `.diagram-axis-sticky`（`position: sticky; left: 0`）をオーバーレイ配置。右へ横スクロールしても駅名・キロ程・分岐見出しが常時左端に固定表示されるよう改善。
+- **マップ信号機のズームアウト時縮小と列車名称の前面レイヤー化**:
+  - `src/client/canvas/mapCanvas.ts` に `computeSignalDrawMetrics` を実装。拡大時は従来通りの固定サイズ（`scale = 1.0`）を維持しつつ、縮小時は複線間隔（`TRACK_SPACING_M * zoom`）に応じて信号半径・ハロー・矢印を滑らかに縮小し、平行線路と重ならないよう調整。
+  - `drawTrainLabelsOverlay` を `drawSignalsOverlay` の後に分離描画し、列車名称・選択留置編成ラベル・手動前方在線警告が常に信号機の上に重なって視認できるよう改善。
+- **各種操作時のスクロール位置リセット解消**:
+  - `src/client/main.ts` の `syncWorkspaceLayout()` で既に同一スロットへマウント済みのパネルへ `appendChild` を再実行してスクロール量を毎回リセットしていた根本原因を解消（移動時のみ実行＋前後スナップショット復元）。
+  - `src/client/controllers/panelDomHelpers.ts` にパネル単位の永続スクロールストア（`WeakMap`）を導入し、大量列車時の「読み込み中…」プレースホルダー、チャンク描画（`train-list`）、および全サブタブ（`box-duty-unassigned` / `pattern-group-list` / `station-tt-wrap` / `reach-matrix-wrap` / `reach-svg-wrap` 等）を跨いでもスクロール位置を保持するよう統一。`applyAction` 時のスジ図更新も `refreshDiagramSvgOnly()` へ軽量化。
+
+### 設計決定 (ADR)
+
+#### ADR-036: 空間索引＋優先度付きフレーム分散による支障時最適化、待機編成の一次対象化、および DOM 永続スクロール保持
+- **背景**:
+  - 支障発生・遅延連鎖時に複数列車が同時在線・停車すると、`evaluateControlAuthority` の $O(T^2)$ 走査・追抜き待ち全走査・同一フレームでの運行整理再構築＋スジ図予測線再描画が重なり動作が重くなっていた。
+  - また、折返し待機・車庫留置・無番号編成は `TrainRuntimeState` に紐付かないため運行整理から選択・手動出庫できず、手動運転時の駅客扱い・運用割当導線も不足していた。さらに `syncWorkspaceLayout()` の無条件 `appendChild` や「読み込み中…」プレースホルダー上書きにより、操作のたびに各パネルのスクロール位置が先頭へ戻る問題があった。
+- **決定**:
+  - 物理シミュレーションは 1 秒刻みの決定論・安全不変条件を維持したままサブステップ共有の空間索引・遅延駅索引・不変信号キャッシュで高速化し、UI 側は `FramePriorityScheduler` で Tier 1/2/3 を別フレームへ段階分散する。
+  - 待機・留置編成は `ParkedTrainset` を単一ソースのまま `simParkedOps.ts` / `dispatchParkedCard.ts` で直接選択・手動起動・運用割当可能とし、手動運転中の客扱い（ドアインターロック付き）も `TrainRuntimeState` 上で一貫管理する。
+  - DOM 再配置は親一致チェックで無用なデタッチを排除し、スクロール位置は `WeakMap` 永続ストアでプレースホルダーやチャンク描画を跨いで復元する。
+- **影響・利点**:
+  - トラブル発生時でも操作応答性と描画滑らかさが維持され、無番号・待機編成を含む柔軟な運行整理、横スクロール時のスジ図判読性、縮小マップでの信号・列車視認性、スクロール維持 UX が一貫して向上する。
+
+---
+
 ## [1.9.1] - 2027-01-02
 
 ### 変更内容

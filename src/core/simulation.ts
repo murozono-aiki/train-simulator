@@ -6,13 +6,13 @@ import {
 } from "./scheduleModel";
 import {
   buildBlockOccupancies,
+  buildControlEvalContext,
   computeEffectiveSpeedLimitKmh,
   computeSafeTargetSpeedKmh,
   computeSignalAspects,
   computeTrainLengthM,
   EMERGENCY_DECEL_MPS2,
   evaluateControlAuthority,
-  getIncidentAffectedEdgeIds,
   kmhToMps,
   mpsToKmh,
   SERVICE_ACCEL_MPS2,
@@ -61,9 +61,15 @@ import {
   resolveTrainLegPaths,
   type LegStep,
 } from "./simRouting";
+import { resolveManualTrainStationOrDepotNode } from "./simParkedOps";
 
 // 公開 API の再エクスポート（呼び出し元の互換性を維持）
 export { computeOperationReport, computeParkedTrainsets, type OperationReport } from "./simHelpers";
+export {
+  getParkedConsistDetails,
+  resolveManualTrainStationOrDepotNode,
+  type ParkedConsistDetail,
+} from "./simParkedOps";
 export {
   computeTrainManualHazardOverlay,
   formatManualScopeLabel,
@@ -601,6 +607,32 @@ export function stepSimulation(
     }
     return keys.size > 0 ? keys : null;
   };
+
+  // 駅グループごとの発車予定列車インデックス（遅延・支障時の追抜き待ち照合を O(T×S) → O(駅候補数) へ削減）
+  let overtakeIndexByGroup: Map<
+    string,
+    Array<{ trainId: string; stopIdx: number; departureSec: number }>
+  > | null = null;
+  const getOvertakeCandidatesAtGroup = (gId: string) => {
+    if (!overtakeIndexByGroup) {
+      overtakeIndexByGroup = new Map();
+      for (let i = 0; i < state.trains.length; i++) {
+        const x = trainById.get(state.trains[i].trainId) ?? state.trains[i];
+        if (x.cancelled || x.status === "returned") continue;
+        const xs = x.effectiveStops;
+        for (let sxIdx = 0; sxIdx < xs.length - 1; sxIdx++) {
+          const sx = xs[sxIdx];
+          const sg = groupIdOfNode(sx.nodeId);
+          const list = overtakeIndexByGroup.get(sg);
+          const entry = { trainId: x.trainId, stopIdx: sxIdx, departureSec: sx.departureSec };
+          if (list) list.push(entry);
+          else overtakeIndexByGroup.set(sg, [entry]);
+        }
+      }
+    }
+    return overtakeIndexByGroup.get(gId);
+  };
+
   /**
    * この列車より先に同じ駅を発車・通過する予定で、同一の合流線路へ向かう未通過列車を返す。
    */
@@ -608,43 +640,44 @@ export function stepSimulation(
     const myKeys = nonPlatformEdgeKeysOfLeg(train, train.currentStopIndex);
     if (!myKeys) return null;
     const gId = groupIdOfNode(stop.nodeId);
-    for (let i = 0; i < state.trains.length; i++) {
-      const x = trainById.get(state.trains[i].trainId) ?? state.trains[i];
-      if (x.trainId === train.trainId || x.cancelled || x.status === "returned") continue;
+    const cands = getOvertakeCandidatesAtGroup(gId);
+    if (!cands || cands.length === 0) return null;
+    for (let ci = 0; ci < cands.length; ci++) {
+      const c = cands[ci];
+      if (c.trainId === train.trainId) continue;
+      if (!(c.departureSec >= stop.arrivalSec && c.departureSec < stop.departureSec)) continue;
+      const x = trainById.get(c.trainId);
+      if (!x || x.cancelled || x.status === "returned") continue;
       if (x.heldByUser || x.faulted || x.status === "held" || x.status === "faulted") continue;
       if (x.trainsetId && x.trainsetId === train.trainsetId) continue;
-      const xs = x.effectiveStops;
-      for (let sxIdx = 0; sxIdx < xs.length - 1; sxIdx++) {
-        const sx = xs[sxIdx];
-        if (groupIdOfNode(sx.nodeId) !== gId) continue;
-        const txSec = sx.departureSec;
-        if (!(txSec >= stop.arrivalSec && txSec < stop.departureSec)) continue;
-        const passed =
-          x.currentStopIndex > sxIdx || (x.currentStopIndex === sxIdx && x.status === "running");
-        if (passed) continue;
-        const xLeg = x.legPaths?.[sxIdx];
-        if (!xLeg || xLeg.length === 0) continue;
-        let sharesMerge = false;
-        for (let k = 0; k < xLeg.length; k++) {
-          const st = xLeg[k];
-          if (myKeys.has(`${st.edgeId}|${st.reversed ? 1 : 0}`)) {
-            sharesMerge = true;
-            break;
-          }
+      const passed =
+        x.currentStopIndex > c.stopIdx || (x.currentStopIndex === c.stopIdx && x.status === "running");
+      if (passed) continue;
+      const xLeg = x.legPaths?.[c.stopIdx];
+      if (!xLeg || xLeg.length === 0) continue;
+      let sharesMerge = false;
+      for (let k = 0; k < xLeg.length; k++) {
+        const st = xLeg[k];
+        if (myKeys.has(`${st.edgeId}|${st.reversed ? 1 : 0}`)) {
+          sharesMerge = true;
+          break;
         }
-        if (!sharesMerge) continue;
-        return x;
       }
+      if (!sharesMerge) continue;
+      return x;
     }
     return null;
   };
 
+  let signalDirty = true;
   let remaining = Math.min(dtSec, 600);
   while (remaining > 1e-6) {
     const step = Math.min(remaining, 1.0);
     remaining -= step;
     const prevTimeSec = state.timeSec;
     state.timeSec += step;
+    let incidentChangedInSubstep = false;
+    let hasActiveIncident = false;
 
     // 1) 時限インシデント自動復旧 & 非常停止安全確認完了通知
     for (const inc of state.incidents) {
@@ -662,9 +695,9 @@ export function stepSimulation(
           "現場の安全確認が完了しました。「安全確認・抑止解除」から運行を再開できます。",
         );
       }
-      if (inc.requiresManualConfirm) continue;
-      if (state.timeSec >= inc.estimatedClearAtSec) {
+      if (!inc.requiresManualConfirm && state.timeSec >= inc.estimatedClearAtSec) {
         inc.resolved = true;
+        incidentChangedInSubstep = true;
         if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId) {
           const ft = trainById.get(inc.targetTrainId);
           if (ft) {
@@ -682,10 +715,12 @@ export function stepSimulation(
         } else {
           state.logs = appendLog(state.logs, state.timeSec, "ok", `支障「${inc.title}」は復旧しました。`);
         }
+        continue;
       }
+      hasActiveIncident = true;
     }
 
-    // 毎サブステップ（1秒）で最新の信号現示を再計算し、駅滞泊・連動鎖錠・交差鎖錠を反映
+    // 毎サブステップ（1秒）で最新の信号現示と空間索引を更新（完全停止中で変化ゼロ時は前回信号を再利用）
     activeForSignal.length = 0;
     for (let wi = 0; wi < workingTrains.length; wi++) {
       const wt = workingTrains[wi];
@@ -693,16 +728,28 @@ export function stepSimulation(
         activeForSignal.push(wt);
       }
     }
-    signalAspects = computeSignalAspects(
+    if (signalDirty || incidentChangedInSubstep) {
+      signalAspects = computeSignalAspects(
+        graph,
+        state.trains,
+        state.incidents,
+        state.parkedTrainsets,
+        activeForSignal,
+        state.manualSignalOverrides,
+      );
+      signalDirty = false;
+    }
+    const controlEvalCtx = buildControlEvalContext(
       graph,
-      state.trains,
+      activeForSignal,
       state.incidents,
       state.parkedTrainsets,
-      activeForSignal,
-      state.manualSignalOverrides,
     );
+    let anyTrainChangedPosition = false;
 
-    const emgActive = state.incidents.some((inc) => !inc.resolved && inc.type === "EMERGENCY_STOP");
+    const emgActive =
+      controlEvalCtx.emergencyGlobal ||
+      state.incidents.some((inc) => !inc.resolved && inc.type === "EMERGENCY_STOP");
 
     // 2) 各列車の状態更新（稼働中＋対象時間内に発車する可能性のある列車のみ走査）
     for (let wi = 0; wi < workingTrains.length; wi++) {
@@ -719,7 +766,7 @@ export function stepSimulation(
       }
 
       const stops = train.effectiveStops;
-      if (stops.length < 2) {
+      if (!train.manualMode && stops.length < 2) {
         train.status = "returned";
         continue;
       }
@@ -766,22 +813,68 @@ export function stepSimulation(
         continue;
       }
 
-      // 手動特殊運転モード（退行運転・無閉塞運転・手動進路制御・自動速度制限）
+      // 手動特殊運転モード（退行運転・無閉塞運転・手動進路制御・駅客扱い・自動ホーム停車）
       if (train.manualMode && train.edgeId) {
         let mEdge = edgeById.get(train.edgeId);
         if (!mEdge) continue;
         train.pacingActive = false;
+
+        // 客扱い中（ドア開）の安全インターロックと自動閉扉
+        if (train.manualDoorState === "open") {
+          train.speedKmh = 0;
+          train.targetSpeedKmh = 0;
+          train.manualCommand = "stop";
+          train.status = "stopped";
+          const closeAt = train.manualDoorCloseAtSec ?? state.timeSec;
+          train.dwellRemainingSec = Math.max(0, closeAt - state.timeSec);
+          if (state.timeSec >= closeAt) {
+            train.manualDoorState = "closed";
+            train.manualDoorCloseAtSec = undefined;
+            train.dwellRemainingSec = 0;
+            const locNm = train.manualArrivedNodeId
+              ? formatNodeDisplayName(graph, train.manualArrivedNodeId)
+              : "駅ホーム";
+            train.limitReason = `客扱い完了（${locNm}・手動発車可）`;
+            state.logs = appendLog(
+              state.logs,
+              state.timeSec,
+              "ok",
+              `[自動] 手動列車 ${train.number} の客扱い（${locNm}）が完了しました（ドア閉・発車可）。`,
+            );
+          } else {
+            const locNm = train.manualArrivedNodeId
+              ? formatNodeDisplayName(graph, train.manualArrivedNodeId)
+              : "駅ホーム";
+            train.limitReason = `客扱い中（${locNm}・残${Math.ceil(train.dwellRemainingSec)}秒）`;
+          }
+          continue;
+        }
 
         const wantProceed = train.manualCommand === "proceed" && !emgActive;
         if (!wantProceed) {
           train.speedKmh = Math.max(0, train.speedKmh - mpsToKmh(SERVICE_DECEL_MPS2 * step));
           train.targetSpeedKmh = 0;
           train.status = train.speedKmh <= 0.1 ? "stopped" : "running";
+          if (train.speedKmh <= 0.5) {
+            const loc = resolveManualTrainStationOrDepotNode(graph, train);
+            if (loc) {
+              train.manualArrivedNodeId = loc.node.id;
+              if (loc.isStationPlatform) {
+                train.arrivedPlatformEdgeId = loc.edge.id;
+                train.arrivedPlatformReversed = train.edgeReversed;
+                train.arrivedPlatformProgM = train.edgeReversed
+                  ? loc.edge.lengthM - train.distanceOnEdgeM
+                  : train.distanceOnEdgeM;
+              }
+            }
+          }
           train.limitReason = emgActive
             ? "防護無線抑止（手動）"
             : train.manualReverse
               ? "退行停止中（手動発車待ち）"
-              : "手動停止中";
+              : train.manualArrivedNodeId
+                ? `手動停車中（${formatNodeDisplayName(graph, train.manualArrivedNodeId)}・客扱い/運用割当可）`
+                : "手動停止中";
           continue;
         }
 
@@ -792,13 +885,7 @@ export function stepSimulation(
           : train.distanceOnEdgeM;
 
         // 不通区間内からの退行退避は 15km/h 許可、通常の退行/信号無視は自動 25km/h 制限
-        const onSuspendedEdge = state.incidents.some(
-          (inc) =>
-            !inc.resolved &&
-            inc.type === "LINE_SUSPENSION" &&
-            (inc.slowLimitKmh ?? 0) === 0 &&
-            getIncidentAffectedEdgeIds(inc).includes(mEdge!.id),
-        );
+        const onSuspendedEdge = controlEvalCtx.suspendedEdgeIds.has(mEdge.id);
         let manualCapKmh = mEdge.maxSpeedKmh;
         let manualReason = "手動運転";
         if (onSuspendedEdge && !train.manualReverse) {
@@ -826,11 +913,12 @@ export function stepSimulation(
         let targetKmh = Math.min(manualCapKmh, curveEff.limitKmh);
         let mLimitReason = manualCapKmh <= curveEff.limitKmh ? manualReason : curveEff.reason;
 
-        // 物理衝突防止（同一エッジ前方の他列車手前で必ず停止）
+        // 物理衝突防止（同一エッジ前方の他列車手前で必ず停止・高速空間索引を使用）
         let nearestSameEdgeM = Number.POSITIVE_INFINITY;
-        for (const other of state.trains) {
-          if (other.trainId === train.trainId || other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
-          if (other.edgeId !== mEdge.id) continue;
+        const sameEdgeManualList = controlEvalCtx.activeTrainsByEdge.get(mEdge.id) ?? [];
+        for (let oi = 0; oi < sameEdgeManualList.length; oi++) {
+          const other = sameEdgeManualList[oi];
+          if (other.trainId === train.trainId) continue;
           const delta = !train.edgeReversed
             ? other.distanceOnEdgeM - train.distanceOnEdgeM
             : train.distanceOnEdgeM - other.distanceOnEdgeM;
@@ -872,12 +960,13 @@ export function stepSimulation(
           }
         }
 
-        // 退行運転で駅ホームエッジ（進行側半エッジ）へ進入したら、ホーム停止目標へ自動減速・帰着停車
+        // 退行運転または「次駅ホーム自動停車」ON時に駅ホーム（進行側半エッジ）へ進入したら停止目標へ自動減速・停車
         let dockingPlatformNodeId: string | null = null;
         let dockingStopProgM: number | undefined;
-        if (train.manualReverse && mEdge.edgeRole === "platform") {
+        const allowManualPlatformDock = Boolean(train.manualReverse || train.manualAutoDockNextStation);
+        if (allowManualPlatformDock && mEdge.edgeRole === "platform") {
           const entryNode = nodeById.get(getEdgeEntryNodeId(mEdge, train.edgeReversed));
-          if (entryNode?.kind === "station") {
+          if (entryNode?.kind === "station" && entryNode.id !== train.manualArrivedNodeId) {
             const stopP = computePlatformStopProgressM(graph, mEdge, train.edgeReversed);
             if (curProg <= stopP + 6) {
               dockingPlatformNodeId = entryNode.id;
@@ -886,7 +975,9 @@ export function stepSimulation(
               const dockCap = remDock <= 3 ? 0 : computeSafeTargetSpeedKmh(remDock, SERVICE_DECEL_MPS2 * 0.9);
               if (dockCap < targetKmh) {
                 targetKmh = dockCap;
-                mLimitReason = `退行帰着減速（${entryNode.name}）`;
+                mLimitReason = train.manualReverse
+                  ? `退行帰着減速（${entryNode.name}）`
+                  : `ホーム停車減速（${entryNode.name}）`;
               }
             }
           }
@@ -906,6 +997,7 @@ export function stepSimulation(
           moveLeftM = Math.max(0, hardStopDistM);
           train.speedKmh = 0;
         }
+        if (moveLeftM > 0.01) anyTrainChangedPosition = true;
 
         let dockedAtStation = false;
         while (moveLeftM > 0.01) {
@@ -953,14 +1045,7 @@ export function stepSimulation(
           }
           // 進路先の不通エッジへ前進（非退行）進入は防止
           const nextSuspended =
-            !train.manualReverse &&
-            state.incidents.some(
-              (inc) =>
-                !inc.resolved &&
-                inc.type === "LINE_SUSPENSION" &&
-                (inc.slowLimitKmh ?? 0) === 0 &&
-                getIncidentAffectedEdgeIds(inc).includes(nextChoice.edge.id),
-            );
+            !train.manualReverse && controlEvalCtx.suspendedEdgeIds.has(nextChoice.edge.id);
           if (nextSuspended) {
             train.distanceOnEdgeM = train.edgeReversed ? Math.min(mEdge.lengthM, 10) : Math.max(0, mEdge.lengthM - 10);
             train.speedKmh = 0;
@@ -980,10 +1065,18 @@ export function stepSimulation(
           train.edgeReversed = nextChoice.reversed;
           train.distanceOnEdgeM = nextChoice.reversed ? mEdge.lengthM : 0;
 
+          // 出発済みホームから離れたら、次駅ホームでの自動停車を再有効化する
+          if (
+            train.manualArrivedNodeId &&
+            mEdge.edgeRole !== "platform"
+          ) {
+            train.manualArrivedNodeId = undefined;
+          }
+
           // 新エッジが駅ホーム（進行側半エッジ）なら次イテレーションで停止目標を計算
-          if (train.manualReverse && mEdge.edgeRole === "platform") {
+          if (allowManualPlatformDock && mEdge.edgeRole === "platform") {
             const enNode = nodeById.get(getEdgeEntryNodeId(mEdge, train.edgeReversed));
-            if (enNode?.kind === "station") {
+            if (enNode?.kind === "station" && enNode.id !== train.manualArrivedNodeId) {
               dockingPlatformNodeId = enNode.id;
               dockingStopProgM = computePlatformStopProgressM(graph, mEdge, train.edgeReversed);
             }
@@ -1018,7 +1111,8 @@ export function stepSimulation(
           train.arrivedPlatformReversed = train.edgeReversed;
           train.arrivedPlatformProgM = arrProg;
           train.manualArrivedNodeId = dockingPlatformNodeId;
-          train.limitReason = `退行帰着停車（${formatNodeDisplayName(graph, dockingPlatformNodeId)}）`;
+          const dockPrefix = train.manualReverse ? "退行帰着停車" : "手動ホーム停車";
+          train.limitReason = `${dockPrefix}（${formatNodeDisplayName(graph, dockingPlatformNodeId)}・客扱い/運用割当可）`;
           train.actualTrail = [
             ...train.actualTrail,
             { timeSec: state.timeSec, km: train.km, nodeId: dockingPlatformNodeId },
@@ -1027,7 +1121,7 @@ export function stepSimulation(
             state.logs,
             state.timeSec,
             "ok",
-            `列車 ${train.number} が退行運転により「${formatNodeDisplayName(graph, dockingPlatformNodeId)}」へ帰着停車しました（折返し運用割当が可能）。`,
+            `列車 ${train.number} が${train.manualReverse ? "退行運転" : "手動運転"}により「${formatNodeDisplayName(graph, dockingPlatformNodeId)}」へ停車しました（客扱い・折返し運用割当が可能）。`,
           );
         }
         continue;
@@ -1206,6 +1300,7 @@ export function stepSimulation(
         upcomingSteps[0]?.edgeId,
         upcomingSteps,
         state.parkedTrainsets,
+        controlEvalCtx,
       );
 
       const curStepEndProg = curLegStep?.stopAtProgressM ?? edge.lengthM;
@@ -1310,6 +1405,7 @@ export function stepSimulation(
       }
 
       let moveLeftM = kmhToMps(train.speedKmh) * step;
+      if (moveLeftM > 0.01) anyTrainChangedPosition = true;
 
       // 絶対 SPAD・交差衝突防止ハードクランプ: 無閉塞運転時は閉塞信号・交差・無信号分岐を徐行通過可（物理衝突のみ12m手前防護）
       if (!isNonBlock && authority.redSignalDistM !== undefined) {
@@ -1710,10 +1806,12 @@ export function stepSimulation(
 
     // サブステップ内の出庫・帰着遷移を即時反映し、1秒×N回と一括ステップで computeSignalAspects の参照状態を完全一致させる
     let substepFleetChanged = false;
+    let anyStatusChanged = false;
     for (let wi = 0; wi < workingTrains.length; wi++) {
       const wt = workingTrains[wi];
       const prevSt = substepPrevStatuses[wi];
       if (wt.status !== prevSt) {
+        anyStatusChanged = true;
         if (prevSt === "scheduled" || wt.status === "returned") {
           substepFleetChanged = true;
         }
@@ -1724,39 +1822,59 @@ export function stepSimulation(
       state.parkedTrainsets = computeParkedTrainsets(graph, state.trains, state.timetable);
       fleetTopologyChanged = true;
     }
+    if (anyTrainChangedPosition || anyStatusChanged || substepFleetChanged || incidentChangedInSubstep) {
+      signalDirty = true;
+    }
 
-    // フェーズ2完了の軽量判定（サブステップ内では KPI/閉塞全体の再構築は行わない）
+    // フェーズ2完了の軽量判定（支障継続中は回復カウントが必ず0のため、全列車KPI走査を省略）
     if (state.incidents.length > 0 && !state.phase2Complete) {
-      const allSettled = state.trains.every((t) => t.cancelled || t.status === "returned");
-      if (allSettled) {
-        state.phase2Complete = true;
-        state.phase2Reason = "all_returned";
-        state.logs = appendLog(
-          state.logs,
-          state.timeSec,
-          "ok",
-          "全列車の運行終了・車庫帰着により運行整理フェーズを完了しました。",
-        );
-      } else {
-        const fastKpi = computeFastKpis(state);
-        if (
-          fastKpi.activeIncidentCount === 0 &&
-          fastKpi.onTimeRate >= RECOVERY_ON_TIME_TARGET &&
-          fastKpi.avgDelaySec <= RECOVERY_AVG_DELAY_MAX_SEC
-        ) {
-          state.recoveryHoldSec += step;
-          if (state.recoveryHoldSec >= RECOVERY_HOLD_REQUIRED_SEC) {
+      if (hasActiveIncident) {
+        state.recoveryHoldSec = 0;
+        if (substepFleetChanged) {
+          const allSettled = state.trains.every((t) => t.cancelled || t.status === "returned");
+          if (allSettled) {
             state.phase2Complete = true;
-            state.phase2Reason = "recovered";
+            state.phase2Reason = "all_returned";
             state.logs = appendLog(
               state.logs,
               state.timeSec,
               "ok",
-              "定時運行率85%以上・平均遅延90秒以内を維持し、定時復帰完了と判定しました。",
+              "全列車の運行終了・車庫帰着により運行整理フェーズを完了しました。",
             );
           }
+        }
+      } else {
+        const allSettled = state.trains.every((t) => t.cancelled || t.status === "returned");
+        if (allSettled) {
+          state.phase2Complete = true;
+          state.phase2Reason = "all_returned";
+          state.logs = appendLog(
+            state.logs,
+            state.timeSec,
+            "ok",
+            "全列車の運行終了・車庫帰着により運行整理フェーズを完了しました。",
+          );
         } else {
-          state.recoveryHoldSec = 0;
+          const fastKpi = computeFastKpis(state);
+          if (
+            fastKpi.activeIncidentCount === 0 &&
+            fastKpi.onTimeRate >= RECOVERY_ON_TIME_TARGET &&
+            fastKpi.avgDelaySec <= RECOVERY_AVG_DELAY_MAX_SEC
+          ) {
+            state.recoveryHoldSec += step;
+            if (state.recoveryHoldSec >= RECOVERY_HOLD_REQUIRED_SEC) {
+              state.phase2Complete = true;
+              state.phase2Reason = "recovered";
+              state.logs = appendLog(
+                state.logs,
+                state.timeSec,
+                "ok",
+                "定時運行率85%以上・平均遅延90秒以内を維持し、定時復帰完了と判定しました。",
+              );
+            }
+          } else {
+            state.recoveryHoldSec = 0;
+          }
         }
       }
     }

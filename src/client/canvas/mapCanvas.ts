@@ -94,6 +94,7 @@ export interface MapCanvasOptions {
   selectedNodeId: string | null;
   selectedSignalId: string | null;
   selectedTrainId: string | null;
+  selectedParkedTrainsetId?: string | null;
   selectedStationGroupId: string | null;
   highlightedPathEdgeIds: string[];
   highlightedWaypoints: RouteWaypoint[];
@@ -101,6 +102,7 @@ export interface MapCanvasOptions {
   onSelectNode: (nodeId: string) => void;
   onSelectSignal: (signalId: string) => void;
   onSelectTrain: (trainId: string) => void;
+  onSelectParkedTrainset?: (trainsetId: string) => void;
   onDragStart?: (kind: "node" | "p1" | "p2", id: string) => void;
   onDragEnd?: (kind: "node" | "p1" | "p2", id: string) => void;
   onMoveControlPoint: (edgeId: string, which: "p1" | "p2", worldPos: Point2D) => void;
@@ -118,6 +120,54 @@ export interface MapCanvasOptions {
 const CAR_LEN_M = TRAIN_CAR_LEN_M;
 const CAR_GAP_M = TRAIN_CAR_GAP_M;
 const CAR_WIDTH_M = 22;
+
+export interface SignalDrawMetrics {
+  scale: number;
+  radius: number;
+  haloOffset: number;
+  haloWidth: number;
+  borderWidth: number;
+  dividerWidth: number;
+  arrowTipOffset: number;
+  arrowBaseOffset: number;
+  arrowHalfWidth: number;
+  hitRadius: number;
+}
+
+/**
+ * マップの拡大率に応じた信号機描画寸法を算出する。
+ * - 拡大時（複線間隔が十分広いとき）は scale=1.0 で従来通りの固定サイズを維持。
+ * - 縮小時（複線間隔 TRACK_SPACING_M * zoom が狭いとき）は平行線路と重ならないよう滑らかに縮小。
+ */
+export function computeSignalDrawMetrics(
+  zoom: number,
+  isSelected: boolean,
+  isBidirectional: boolean,
+): SignalDrawMetrics {
+  const trackSpacingPx = TRACK_SPACING_M * Math.max(0.001, zoom);
+  // 複線中心間隔の 40% 以内に信号半径＋白縁取りが収まるよう縮小（拡大時は 1.0 上限）
+  const rawScale = (trackSpacingPx * 0.40) / 7.8;
+  const clampedScale = Math.max(0.22, Math.min(1, rawScale));
+  const scale = isSelected ? Math.max(0.55, clampedScale) : clampedScale;
+
+  const baseR = isBidirectional ? (isSelected ? 9 : 7.2) : isSelected ? 8.5 : 6.8;
+  const radius = baseR * scale;
+  const arrowTipBase = isBidirectional ? 5.5 : 6.5;
+  const arrowHalfBase = isBidirectional ? 3.0 : 3.5;
+
+  return {
+    scale,
+    radius,
+    haloOffset: 0.6 * scale,
+    haloWidth: Math.max(0.75, 2.6 * scale),
+    borderWidth: Math.max(0.65, (isSelected ? 2 : 1.1) * scale),
+    dividerWidth: Math.max(0.6, (isBidirectional ? 1.3 : 1) * scale),
+    arrowTipOffset: arrowTipBase * scale,
+    arrowBaseOffset: 0.5 * scale,
+    arrowHalfWidth: arrowHalfBase * scale,
+    hitRadius: Math.max(7, radius + 4.5),
+  };
+}
 
 export class MapCanvasRenderer {
   private canvas: HTMLCanvasElement;
@@ -435,7 +485,12 @@ export class MapCanvasRenderer {
     if (!this.latestGraph?.signals) return null;
     const grouped = this.groupSignalsForRendering(this.latestGraph);
     for (const item of grouped) {
-      if (Math.hypot(sx - item.pos.x, sy - item.pos.y) > 13) continue;
+      const isSelected =
+        item.kind === "bidirectional"
+          ? this.opts.selectedSignalId === item.fwd.id || this.opts.selectedSignalId === item.bwd.id
+          : this.opts.selectedSignalId === item.sig.id;
+      const m = computeSignalDrawMetrics(this.zoom, isSelected, item.kind === "bidirectional");
+      if (Math.hypot(sx - item.pos.x, sy - item.pos.y) > m.hitRadius) continue;
       if (item.kind === "single") {
         return item.sig;
       }
@@ -702,20 +757,29 @@ export class MapCanvasRenderer {
             return;
           }
         }
-        // 駅・車庫に留置中の編成もクリック選択可能
+        // 駅・車庫に留置中・折返し待機中の編成（無番号編成含む）も車両位置ベースでクリック選択可能
         if (this.latestSim.parkedTrainsets) {
+          const hitTol = filter === "train" ? 24 : 16;
           for (const p of this.latestSim.parkedTrainsets) {
-            const nd = this.latestGraph.nodes.find((n) => n.id === p.nodeId);
-            if (!nd) continue;
-            const sp = this.worldToScreen(nd.position.x, nd.position.y);
-            if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "train" ? 24 : 14)) {
-              const targetTrain = this.latestSim.trains.find(
-                (t) => !t.cancelled && (t.trainsetId ?? t.trainId) === p.trainsetId,
-              );
-              if (targetTrain) {
-                this.opts.onSelectTrain(targetTrain.trainId);
-                return;
+            const samplePts = this.getParkedTrainsetSamplePoints(this.latestGraph, p);
+            let hit = false;
+            for (const pt of samplePts) {
+              const sp = this.worldToScreen(pt.x, pt.y);
+              if (Math.hypot(sx - sp.x, sy - sp.y) <= hitTol) {
+                hit = true;
+                break;
               }
+            }
+            if (hit) {
+              if (this.opts.onSelectParkedTrainset) {
+                this.opts.onSelectParkedTrainset(p.trainsetId);
+              } else {
+                const targetTrain = this.latestSim.trains.find(
+                  (t) => !t.cancelled && (t.trainsetId ?? t.trainId) === p.trainsetId,
+                );
+                if (targetTrain) this.opts.onSelectTrain(targetTrain.trainId);
+              }
+              return;
             }
           }
         }
@@ -1095,6 +1159,15 @@ export class MapCanvasRenderer {
 
     if (this.opts.showSignals) {
       this.drawSignalsOverlay(ctx, graph, this.latestSim);
+    }
+
+    // 列車名称・手動警告バナー・選択留置編成ラベルは常に信号機より上層に描画する
+    if (this.latestSim) {
+      ctx.save();
+      ctx.translate(this.panX, this.panY);
+      ctx.scale(this.zoom, this.zoom);
+      this.drawTrainLabelsOverlay(ctx, graph, this.latestSim);
+      ctx.restore();
     }
 
     this.drawScaleBar(ctx, width, height);
@@ -1702,26 +1775,52 @@ export class MapCanvasRenderer {
       ctx.fillText(badgeTxt, bx + 24, by + fs * 0.98);
     }
 
-    // 4) 前方在線あり警告バッジ（選択列車の直上に表示）
-    if (overlay.aheadOccupied) {
-      const tr = sim.trains.find((t) => t.trainId === selId);
-      if (tr) {
-        const warnTxt = "⚠ 前方在線あり（衝突注意）";
-        const fs = Math.max(9.5 / this.zoom, 94);
-        ctx.font = `bold ${fs}px sans-serif`;
-        const tw = ctx.measureText(warnTxt).width;
-        const wx = tr.position.x - tw / 2 - 26;
-        const wy = tr.position.y - Math.max(255, 30 / this.zoom);
-        ctx.fillStyle = "#b91c1c";
-        ctx.strokeStyle = "#fef08a";
-        ctx.lineWidth = Math.max(2, 1.5 / this.zoom);
-        ctx.fillRect(wx, wy - fs, tw + 52, fs * 1.34);
-        ctx.strokeRect(wx, wy - fs, tw + 52, fs * 1.34);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(warnTxt, wx + 26, wy - fs * 0.08);
+    ctx.restore();
+  }
+
+  /**
+   * 留置・待機編成のクリック判定およびラベル位置用の代表座標群（先頭・中央・後尾）を返す。
+   */
+  private getParkedTrainsetSamplePoints(
+    graph: TrackGraph,
+    p: NonNullable<SimulationState["parkedTrainsets"]>[number],
+  ): Point2D[] {
+    const carCount = Math.max(1, p.cars);
+    const totalLen = carCount * CAR_LEN_M + (carCount - 1) * CAR_GAP_M;
+    if (p.depotGroupId && p.stablingSlot !== undefined) {
+      const edge = graph.edges.find(
+        (e) =>
+          e.depotGroupId === p.depotGroupId &&
+          e.edgeRole === "stabling" &&
+          e.stablingSlot === p.stablingSlot,
+      );
+      if (edge) {
+        const lut = getCachedArcLengthTable(edge);
+        const startD = Math.max(10, edge.lengthM - 30 - totalLen);
+        const endD = Math.max(10, edge.lengthM - 30);
+        const midD = (startD + endD) * 0.5;
+        return [
+          sampleByDistance(lut, midD).point,
+          sampleByDistance(lut, startD).point,
+          sampleByDistance(lut, endD).point,
+        ];
       }
     }
-    ctx.restore();
+    const nd = graph.nodes.find((n) => n.id === p.nodeId);
+    if (!nd) return [];
+    const ang = nd.orientationRad ?? 0;
+    const cos = Math.cos(ang);
+    const sin = Math.sin(ang);
+    const arrivedEnd: 1 | -1 = p.arrivedEndSign ?? p.facingSign ?? 1;
+    const endX = arrivedEnd * (STATION_PLATFORM_LEN_M / 2 - 28);
+    const midOff = endX - arrivedEnd * (totalLen * 0.5);
+    const startOff = endX - arrivedEnd * (CAR_LEN_M * 0.5);
+    const tailOff = endX - arrivedEnd * Math.max(CAR_LEN_M * 0.5, totalLen - CAR_LEN_M * 0.5);
+    return [
+      { x: nd.position.x + cos * midOff, y: nd.position.y + sin * midOff },
+      { x: nd.position.x + cos * startOff, y: nd.position.y + sin * startOff },
+      { x: nd.position.x + cos * tailOff, y: nd.position.y + sin * tailOff },
+    ];
   }
 
   private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
@@ -1770,6 +1869,7 @@ export class MapCanvasRenderer {
     if (!parked || parked.length === 0) return;
 
     for (const p of parked) {
+      const isSelectedParked = this.opts.selectedParkedTrainsetId === p.trainsetId;
       const carCount = Math.max(1, p.cars);
       // 車両長は実寸固定（ズームアウト時にホームからはみ出すのを防止）
       const carLen = CAR_LEN_M;
@@ -1794,8 +1894,8 @@ export class MapCanvasRenderer {
             ctx.translate(s.point.x, s.point.y);
             ctx.rotate(Math.atan2(s.tangent.y, s.tangent.x));
             ctx.fillStyle = color;
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 0.8 / this.zoom;
+            ctx.strokeStyle = isSelectedParked ? "#f59e0b" : "#ffffff";
+            ctx.lineWidth = (isSelectedParked ? 2.0 : 0.8) / this.zoom;
             ctx.fillRect(-carLen / 2, -carW / 2, carLen, carW);
             ctx.strokeRect(-carLen / 2, -carW / 2, carLen, carW);
             ctx.restore();
@@ -1818,8 +1918,8 @@ export class MapCanvasRenderer {
         // c=0 が arrivedEnd 側（通常は先頭、折返し時は最後尾）
         const ox = endX - arrivedEnd * (carLen / 2 + c * (carLen + gap));
         ctx.fillStyle = color;
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 0.8 / this.zoom;
+        ctx.strokeStyle = isSelectedParked ? "#f59e0b" : "#ffffff";
+        ctx.lineWidth = (isSelectedParked ? 2.0 : 0.8) / this.zoom;
         ctx.fillRect(ox - carLen / 2, -carW / 2, carLen, carW);
         ctx.strokeRect(ox - carLen / 2, -carW / 2, carLen, carW);
         const isHeadCar = facing === arrivedEnd ? c === 0 : c === carCount - 1;
@@ -1956,44 +2056,114 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 列車ラベル（文字情報表示設定「列車」に対応。手動進路／無閉塞中は常時表示して戻し忘れを防止）
+    }
+  }
+
+  /**
+   * 列車名称ラベル・選択留置編成ラベル・手動前方在線警告を信号機より前面に描画する。
+   */
+  private drawTrainLabelsOverlay(
+    ctx: CanvasRenderingContext2D,
+    graph: TrackGraph,
+    sim: SimulationState,
+  ) {
+    // 1) 選択中の留置・待機編成ラベル
+    if (this.opts.selectedParkedTrainsetId && sim.parkedTrainsets) {
+      const p = sim.parkedTrainsets.find((x) => x.trainsetId === this.opts.selectedParkedTrainsetId);
+      if (p) {
+        const pts = this.getParkedTrainsetSamplePoints(graph, p);
+        const anchor = pts[0];
+        if (anchor) {
+          const ts = sim.timetable.trainsets?.find((t) => t.id === p.trainsetId);
+          const tag = ts?.dutyNumber ? `[${ts.dutyNumber}]` : p.trainsetId;
+          const statusTxt = p.depotGroupId ? "留置中" : "待機中";
+          const label = `${tag}(${p.cars}両) ${statusTxt}`;
+          const fs = Math.max(8.5 / this.zoom, 88);
+          ctx.save();
+          ctx.font = `bold ${fs}px monospace`;
+          const tw = ctx.measureText(label).width;
+          const lx = anchor.x - tw / 2 - 20;
+          const ly = anchor.y - Math.max(120, 14 / this.zoom);
+          ctx.fillStyle = "#b45309";
+          ctx.strokeStyle = "#fef08a";
+          ctx.lineWidth = Math.max(1.5, 1.2 / this.zoom);
+          ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
+          ctx.strokeRect(lx, ly - fs, tw + 40, fs * 1.24);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(label, lx + 20, ly - fs * 0.12);
+          ctx.restore();
+        }
+      }
+    }
+
+    // 2) 稼働中列車の名称・速度・遅延・手動モードラベル
+    for (const tr of sim.trains) {
+      if (tr.cancelled || tr.status === "scheduled" || tr.status === "returned") continue;
+      const isSelected = this.opts.selectedTrainId === tr.trainId;
       const effMode = getTrainEffectiveManualMode(tr);
       const showTrainLabel =
         this.opts.labelSettings.train === "always" || isSelected || effMode !== "auto";
-      if (showTrainLabel) {
-        const fs = Math.max(8.5 / this.zoom, 88);
-        ctx.save();
-        ctx.font = `bold ${fs}px monospace`;
-        const delayMin = Math.floor(tr.delaySec / 60);
-        const paceTag = tr.pacingActive ? " 調整" : "";
-        const scopeShort = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, sim.timeSec);
-        const manualTag =
-          effMode === "non_block"
-            ? ` [無閉塞 ${scopeShort}]`
+      if (!showTrainLabel) continue;
+
+      const fs = Math.max(8.5 / this.zoom, 88);
+      ctx.save();
+      ctx.font = `bold ${fs}px monospace`;
+      const delayMin = Math.floor(tr.delaySec / 60);
+      const paceTag = tr.pacingActive ? " 調整" : "";
+      const scopeShort = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, sim.timeSec);
+      const doorTag = tr.manualDoorState === "open" ? " [客扱中]" : "";
+      const manualTag =
+        effMode === "non_block"
+          ? ` [無閉塞 ${scopeShort}]`
+          : tr.manualReverse
+            ? " [退行 25k]"
+            : effMode === "manual_route"
+              ? ` [手動進路 ${scopeShort}]`
+              : "";
+      const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
+      const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${manualTag}${doorTag}${congTag}`;
+      const tw = ctx.measureText(label).width;
+      const lx = tr.position.x - tw / 2 - 20;
+      const ly = tr.position.y - Math.max(120, 14 / this.zoom);
+      ctx.fillStyle =
+        effMode === "non_block"
+          ? "#b91c1c"
+          : tr.faulted || delayMin >= 3
+            ? "#9b2c2c"
             : tr.manualReverse
-              ? " [退行 25k]"
-              : effMode === "manual_route"
-                ? ` [手動進路 ${scopeShort}]`
-                : "";
-        const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
-        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${manualTag}${congTag}`;
-        const tw = ctx.measureText(label).width;
-        const lx = tr.position.x - tw / 2 - 20;
-        const ly = tr.position.y - Math.max(120, 14 / this.zoom);
-        ctx.fillStyle =
-          effMode === "non_block"
-            ? "#b91c1c"
-            : tr.faulted || delayMin >= 3
-              ? "#9b2c2c"
-              : tr.manualReverse
-                ? "#0f766e"
-                : effMode === "manual_route" || tr.heldByUser
-                  ? "#b45309"
-                  : "#1f2937";
-        ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(label, lx + 20, ly - fs * 0.12);
-        ctx.restore();
+              ? "#0f766e"
+              : effMode === "manual_route" || tr.heldByUser
+                ? "#b45309"
+                : "#1f2937";
+      ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(label, lx + 20, ly - fs * 0.12);
+      ctx.restore();
+    }
+
+    // 3) 選択列車の手動運転前方在線警告バナー（信号より前面）
+    const selId = this.opts.selectedTrainId;
+    if (selId) {
+      const overlay = computeTrainManualHazardOverlay(sim, graph, selId);
+      if (overlay?.aheadOccupied) {
+        const tr = sim.trains.find((t) => t.trainId === selId);
+        if (tr) {
+          const warnTxt = "⚠ 前方在線あり（衝突注意）";
+          const fs = Math.max(9.5 / this.zoom, 94);
+          ctx.save();
+          ctx.font = `bold ${fs}px sans-serif`;
+          const tw = ctx.measureText(warnTxt).width;
+          const wx = tr.position.x - tw / 2 - 26;
+          const wy = tr.position.y - Math.max(255, 30 / this.zoom);
+          ctx.fillStyle = "#b91c1c";
+          ctx.strokeStyle = "#fef08a";
+          ctx.lineWidth = Math.max(2, 1.5 / this.zoom);
+          ctx.fillRect(wx, wy - fs, tw + 52, fs * 1.34);
+          ctx.strokeRect(wx, wy - fs, tw + 52, fs * 1.34);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(warnTxt, wx + 26, wy - fs * 0.08);
+          ctx.restore();
+        }
       }
     }
   }
@@ -2052,7 +2222,8 @@ export class MapCanvasRenderer {
         const isSelected =
           this.opts.selectedSignalId === item.fwd.id ||
           this.opts.selectedSignalId === item.bwd.id;
-        const r = isSelected ? 9 : 7.2;
+        const m = computeSignalDrawMetrics(this.zoom, isSelected, true);
+        const r = m.radius;
 
         ctx.save();
         ctx.translate(pos.x, pos.y);
@@ -2061,11 +2232,11 @@ export class MapCanvasRenderer {
         ctx.save();
         ctx.rotate(pos.angle);
 
-        // 白縁取りハロー（線路上でも視認性を確保）
+        // 白縁取りハロー（線路上でも視認性を確保・縮小時は平行線路に重ならないよう比例縮小）
         ctx.strokeStyle = "rgba(255,255,255,0.92)";
-        ctx.lineWidth = 2.6;
+        ctx.lineWidth = m.haloWidth;
         ctx.beginPath();
-        ctx.arc(0, 0, r + 0.6, 0, Math.PI * 2);
+        ctx.arc(0, 0, r + m.haloOffset, 0, Math.PI * 2);
         ctx.stroke();
 
         // 左半円（-x 側 / +π/2..3π/2）: forward 列車が向かってくる側 → fwd 現示色
@@ -2086,30 +2257,30 @@ export class MapCanvasRenderer {
 
         // 中央仕切り線と外周枠
         ctx.strokeStyle = "#111827";
-        ctx.lineWidth = 1.3;
+        ctx.lineWidth = m.dividerWidth;
         ctx.beginPath();
         ctx.moveTo(0, -r);
         ctx.lineTo(0, r);
         ctx.stroke();
 
         ctx.strokeStyle = isSelected ? "#f59e0b" : "#111827";
-        ctx.lineWidth = isSelected ? 2 : 1.1;
+        ctx.lineWidth = m.borderWidth;
         ctx.beginPath();
         ctx.arc(0, 0, r, 0, Math.PI * 2);
         ctx.stroke();
 
-        // 双方向の小さな三角矢印（両端）
+        // 双方向の小さな三角矢印（両端・縮小時はスケール連動）
         ctx.fillStyle = "#111827";
         ctx.beginPath();
-        ctx.moveTo(r + 5.5, 0);
-        ctx.lineTo(r + 0.5, -3);
-        ctx.lineTo(r + 0.5, 3);
+        ctx.moveTo(r + m.arrowTipOffset, 0);
+        ctx.lineTo(r + m.arrowBaseOffset, -m.arrowHalfWidth);
+        ctx.lineTo(r + m.arrowBaseOffset, m.arrowHalfWidth);
         ctx.closePath();
         ctx.fill();
         ctx.beginPath();
-        ctx.moveTo(-(r + 5.5), 0);
-        ctx.lineTo(-(r + 0.5), -3);
-        ctx.lineTo(-(r + 0.5), 3);
+        ctx.moveTo(-(r + m.arrowTipOffset), 0);
+        ctx.lineTo(-(r + m.arrowBaseOffset), -m.arrowHalfWidth);
+        ctx.lineTo(-(r + m.arrowBaseOffset), m.arrowHalfWidth);
         ctx.closePath();
         ctx.fill();
 
@@ -2142,7 +2313,8 @@ export class MapCanvasRenderer {
       const code = aspectInfo?.aspect ?? "G";
       const isSelected = this.opts.selectedSignalId === sig.id;
       const dotColor = signalAspectColor(code);
-      const r = isSelected ? 8.5 : 6.8;
+      const m = computeSignalDrawMetrics(this.zoom, isSelected, false);
+      const r = m.radius;
 
       ctx.save();
       ctx.translate(pos.x, pos.y);
@@ -2151,11 +2323,11 @@ export class MapCanvasRenderer {
       ctx.save();
       ctx.rotate(pos.angle);
 
-      // 白縁取りハロー（線路上での視認性確保）
+      // 白縁取りハロー（線路上での視認性確保・縮小時は平行線路に重ならないよう比例縮小）
       ctx.strokeStyle = "rgba(255,255,255,0.92)";
-      ctx.lineWidth = 2.6;
+      ctx.lineWidth = m.haloWidth;
       ctx.beginPath();
-      ctx.arc(0, 0, r + 0.6, 0, Math.PI * 2);
+      ctx.arc(0, 0, r + m.haloOffset, 0, Math.PI * 2);
       ctx.stroke();
 
       // 1) 矢印側半円（-π/2 .. +π/2）: 黒塗りで背面・進行先を明示
@@ -2176,32 +2348,32 @@ export class MapCanvasRenderer {
 
       // 中央仕切り線と外周枠
       ctx.strokeStyle = "#111827";
-      ctx.lineWidth = 1;
+      ctx.lineWidth = m.dividerWidth;
       ctx.beginPath();
       ctx.moveTo(0, -r);
       ctx.lineTo(0, r);
       ctx.stroke();
 
       ctx.strokeStyle = isSelected ? "#f59e0b" : "#111827";
-      ctx.lineWidth = isSelected ? 2 : 1.1;
+      ctx.lineWidth = m.borderWidth;
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
 
-      // 3) 進行方向矢印（+x 側）。背面進入可の信号機は反対側（-x 側）にも矢印を描画して一目で区別可能にする
+      // 3) 進行方向矢印（+x 側）。背面進入可の信号機は反対側（-x 側）にも矢印を描画
       ctx.fillStyle = "#111827";
       ctx.beginPath();
-      ctx.moveTo(r + 6.5, 0);
-      ctx.lineTo(r + 0.5, -3.5);
-      ctx.lineTo(r + 0.5, 3.5);
+      ctx.moveTo(r + m.arrowTipOffset, 0);
+      ctx.lineTo(r + m.arrowBaseOffset, -m.arrowHalfWidth);
+      ctx.lineTo(r + m.arrowBaseOffset, m.arrowHalfWidth);
       ctx.closePath();
       ctx.fill();
 
       if (isSignalBackEntryAllowed(sig, this.cachedEdgeById.get(sig.edgeId))) {
         ctx.beginPath();
-        ctx.moveTo(-(r + 6.5), 0);
-        ctx.lineTo(-(r + 0.5), -3.5);
-        ctx.lineTo(-(r + 0.5), 3.5);
+        ctx.moveTo(-(r + m.arrowTipOffset), 0);
+        ctx.lineTo(-(r + m.arrowBaseOffset), -m.arrowHalfWidth);
+        ctx.lineTo(-(r + m.arrowBaseOffset), m.arrowHalfWidth);
         ctx.closePath();
         ctx.fill();
       }
@@ -2210,18 +2382,21 @@ export class MapCanvasRenderer {
 
       // 手動現示オーバーライド中の信号には「M」バッジを重ねて明示
       if (sim?.manualSignalOverrides?.[sig.id]) {
+        const badgeR = Math.max(3.4, 5.5 * m.scale);
         ctx.fillStyle = "#f59e0b";
         ctx.strokeStyle = "#111827";
-        ctx.lineWidth = 1;
+        ctx.lineWidth = Math.max(0.7, m.scale);
         ctx.beginPath();
-        ctx.arc(r + 2, -r - 1, 5.5, 0, Math.PI * 2);
+        ctx.arc(r + 2 * m.scale, -r - 1 * m.scale, badgeR, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = "#111827";
-        ctx.font = "bold 8px monospace";
-        ctx.textAlign = "center";
-        ctx.fillText("M", r + 2, -r + 2);
-        ctx.textAlign = "left";
+        if (m.scale >= 0.42) {
+          ctx.fillStyle = "#111827";
+          ctx.font = `bold ${Math.max(6, Math.round(8 * m.scale))}px monospace`;
+          ctx.textAlign = "center";
+          ctx.fillText("M", r + 2 * m.scale, -r + 2 * m.scale);
+          ctx.textAlign = "left";
+        }
       }
 
       // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示設定「信号」対応）

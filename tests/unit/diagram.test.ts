@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { renderDiagramDynamicLayerHtml, renderDiagramSvg } from "../../src/client/canvas/diagramSvg";
+import {
+  renderDiagramDynamicLayerHtml,
+  renderDiagramStickyAxisSvg,
+  renderDiagramSvg,
+} from "../../src/client/canvas/diagramSvg";
 import { autoGenerateTimetable, autoGenerateTrackNetwork } from "../../src/core/autogen";
 import { generateProceduralDemandMap } from "../../src/core/demand";
 import { createInitialSimulationState, stepSimulation } from "../../src/core/simulation";
@@ -52,5 +56,20 @@ describe("diagramSvg optimization", () => {
     });
     expect(typeof dynHtml).toBe("string");
     expect(dynHtml).not.toContain("<svg");
+
+    const axisSvg = renderDiagramStickyAxisSvg({
+      graph,
+      timetable: tt,
+      sim,
+      conflicts: [],
+      selectedTrainId: null,
+      lineMode: "all",
+      viewRange: { minT: 3 * 3600, maxT: 26 * 3600 },
+    });
+    expect(axisSvg).toContain('id="diagram-axis-svg"');
+    expect(axisSvg).toContain('width="148"');
+    const mainHeightMatch = fullSvg.match(/height="(\d+)"/);
+    const axisHeightMatch = axisSvg.match(/height="(\d+)"/);
+    expect(mainHeightMatch && axisHeightMatch && mainHeightMatch[1]).toBe(axisHeightMatch?.[1]);
   });
 });

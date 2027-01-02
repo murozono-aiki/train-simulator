@@ -4,6 +4,7 @@ import {
 } from "../../core/timetable";
 import { getStationDisplayGroups } from "../../core/topology";
 import { escapeHtml } from "../format";
+import { capturePanelScrollSnapshot } from "../controllers/panelDomHelpers";
 import { isBaselineCompatibleWithGraph } from "../state/appLifecycle";
 import type { TimetableSubTab, ViewHost } from "./viewHost";
 
@@ -31,6 +32,8 @@ export function bindTimetableSubTabButtons(host: ViewHost, el: HTMLElement) {
     ) {
       const panel = host.getPanelEl("timetable");
       if (panel) {
+        capturePanelScrollSnapshot(panel);
+        panel.dataset.loadingPlaceholder = "1";
         panel.innerHTML = `${buildTimetableSubTabHtml(host.timetableSubTab)}<div class="panel-section" style="padding:24px;text-align:center;color:var(--ink-muted)">読み込み中…</div>`;
         bindTimetableSubTabButtons(host, panel);
       }

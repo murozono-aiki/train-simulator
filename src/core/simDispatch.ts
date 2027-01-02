@@ -43,6 +43,13 @@ import {
   reverseTrainInPlace,
 } from "./simRouting";
 import { formatManualSwitchTargetLabel } from "./simSwitchAdvisor";
+import {
+  assignParkedTrainsetDuty,
+  handleManualPassengerService,
+  parkManualTrain,
+  resolveManualTrainStationOrDepotNode,
+  startManualForParkedTrainset,
+} from "./simParkedOps";
 
 const INCIDENT_TYPES: IncidentType[] = [
   "PASSENGER_SURGE",
@@ -227,22 +234,26 @@ function applyTurnbackAssignment(
   tr: TrainRuntimeState,
   assignment: Exclude<TurnbackAssignmentOption, { mode: "none" }>,
 ): { ok: boolean; message: string } {
+  const liveManualLoc =
+    tr.manualMode && tr.speedKmh <= 0.5 ? resolveManualTrainStationOrDepotNode(graph, tr) : null;
   const arrNodeId =
+    liveManualLoc?.node.id ??
     tr.manualArrivedNodeId ??
     tr.shortTurnNodeId ??
     tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId;
   const arrNode = arrNodeId ? getNodeById(graph, arrNodeId) : undefined;
   if (!arrNodeId || !arrNode) {
-    return { ok: false, message: "折返し先の物理ホームが特定できません。" };
+    return { ok: false, message: "折返し先の物理ホームまたは留置線が特定できません。" };
   }
   const arrGroupId = getNodeGroupId(graph, arrNodeId);
-  const arrPlat = arrNode.platformNumber ?? 1;
+  const arrPlat = arrNode.platformNumber ?? arrNode.stablingSlot ?? 1;
 
-  // 退行帰着または停車中の列車へ直接割当する場合、現在ホーム位置をそのまま終着記録して無ワープ引継ぎ可能にする
+  // 退行帰着または手動停車中の列車へ直接割当する場合、現在ホーム/留置位置をそのまま終着記録して無ワープ引継ぎ可能にする
   if (
     tr.status === "stopped" &&
     tr.edgeId &&
-    (tr.manualArrivedNodeId === arrNodeId ||
+    (liveManualLoc !== null ||
+      tr.manualArrivedNodeId === arrNodeId ||
       tr.effectiveStops[tr.currentStopIndex]?.nodeId === arrNodeId)
   ) {
     const curEdge = graph.edges.find((e) => e.id === tr.edgeId);
@@ -253,6 +264,10 @@ function applyTurnbackAssignment(
       tr.arrivedPlatformEdgeId = curEdge.id;
       tr.arrivedPlatformReversed = tr.edgeReversed;
       tr.arrivedPlatformProgM = arrProg;
+    } else {
+      tr.arrivedPlatformEdgeId = undefined;
+      tr.arrivedPlatformReversed = undefined;
+      tr.arrivedPlatformProgM = undefined;
     }
     tr.effectiveStops = tr.effectiveStops.slice(0, Math.max(1, tr.currentStopIndex + 1));
     if (tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId !== arrNodeId) {
@@ -272,6 +287,10 @@ function applyTurnbackAssignment(
     tr.manualMode = false;
     tr.manualReverse = false;
     tr.manualCommand = undefined;
+    tr.manualDoorState = "closed";
+    tr.manualDoorCloseAtSec = undefined;
+    tr.manualDriveMode = "auto";
+    tr.manualSignalOverride = false;
     tr.arrivedAtSec = tr.arrivedAtSec ?? state.timeSec;
   }
 
@@ -1200,6 +1219,15 @@ export function applyDispatchAction(
     case "MANUAL_DRIVE_COMMAND": {
       const tr = state.trains.find((t) => t.trainId === action.trainId);
       if (!tr || tr.cancelled || tr.status === "scheduled" || tr.status === "returned" || !tr.edgeId) break;
+      if (action.command === "proceed" && tr.manualDoorState === "open") {
+        state.logs = appendLog(
+          state.logs,
+          state.timeSec,
+          "warn",
+          `発車不可: 列車 ${tr.number} は客扱い中（ドア開）のため発車できません。先にドア閉を実行するか客扱い完了を待ってください。`,
+        );
+        break;
+      }
       tr.manualMode = true;
       tr.manualDriveMode = tr.manualSignalOverride ? "non_block" : "manual_route";
       tr.manualCommand = action.command;
@@ -1216,6 +1244,43 @@ export function applyDispatchAction(
         tr.limitReason = "手動停止指令";
         state.logs = appendLog(state.logs, state.timeSec, "info", `[指令] 列車 ${tr.number} に手動停止を指令しました。`);
       }
+      break;
+    }
+
+    case "TOGGLE_MANUAL_AUTO_DOCK": {
+      const tr = state.trains.find((t) => t.trainId === action.trainId);
+      if (!tr || tr.cancelled || tr.status === "returned") break;
+      tr.manualAutoDockNextStation = action.enabled;
+      state.logs = appendLog(
+        state.logs,
+        state.timeSec,
+        "info",
+        `[指令] 列車 ${tr.number} の「次駅ホーム自動停車」を ${action.enabled ? "ON" : "OFF"} にしました。`,
+      );
+      break;
+    }
+
+    case "MANUAL_PASSENGER_SERVICE": {
+      const res = handleManualPassengerService(state, graph, action.trainId, action.action);
+      if (!res.ok) state.logs = appendLog(state.logs, state.timeSec, "warn", res.message);
+      break;
+    }
+
+    case "PARK_MANUAL_TRAIN": {
+      const res = parkManualTrain(state, graph, action.trainId);
+      if (!res.ok) state.logs = appendLog(state.logs, state.timeSec, "warn", res.message);
+      break;
+    }
+
+    case "START_MANUAL_FOR_PARKED_TRAINSET": {
+      const res = startManualForParkedTrainset(state, graph, action.trainsetId);
+      if (!res.ok) state.logs = appendLog(state.logs, state.timeSec, "warn", res.message);
+      break;
+    }
+
+    case "ASSIGN_PARKED_TRAINSET_DUTY": {
+      const res = assignParkedTrainsetDuty(state, graph, action.trainsetId, action.assignment);
+      if (!res.ok) state.logs = appendLog(state.logs, state.timeSec, "warn", res.message);
       break;
     }
 

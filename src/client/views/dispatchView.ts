@@ -4,6 +4,7 @@ import {
   createInitialSimulationState,
   fastForwardSimulationTo,
   formatManualScopeLabel,
+  getParkedConsistDetails,
   getTrainEffectiveManualMode,
   getTrainTurnbackStopCandidates,
 } from "../../core/simulation";
@@ -21,12 +22,17 @@ import {
   bindDispatchCommandCardEvents,
   buildDispatchCommandCardHtml,
 } from "./dispatchCommandCard";
+import {
+  bindDispatchParkedCardEvents,
+  buildDispatchParkedCardHtml,
+} from "./dispatchParkedCard";
 import type { ViewHost } from "./viewHost";
 
 export function computeDispatchStructuralKey(
   sim: SimulationState,
   nonBlockConfirmTrainId: string | null,
   selectedTrainId?: string | null,
+  selectedParkedTrainsetId?: string | null,
 ): string {
   const incKey = sim.incidents
     .map(
@@ -34,14 +40,20 @@ export function computeDispatchStructuralKey(
         `${i.id}:${i.resolved ? 1 : 0}:${i.confirmAvailableAtSec !== undefined && sim.timeSec >= i.confirmAvailableAtSec ? 1 : 0}`,
     )
     .join(",");
+  // 選択列車以外は状態遷移（運休/故障/抑止/終了/手動/ドア）だけを構造キーに含め、通常の駅発着ごとの全面DOM再構築を防止
   const trKey = sim.trains
-    .map(
-      (t) =>
-        `${t.trainId}:${t.status}:${t.cancelled ? 1 : 0}:${t.heldByUser ? 1 : 0}:${t.faulted ? 1 : 0}:${t.manualDriveMode ?? "auto"}:${t.manualScope ?? ""}:${t.manualMode ? 1 : 0}:${t.manualReverse ? 1 : 0}:${t.manualSignalOverride ? 1 : 0}:${t.manualCommand ?? ""}:${t.manualArrivedNodeId ?? ""}:${t.currentStopIndex}:${t.effectiveStops.length}:${t.effectiveStops.map((s) => `${s.holdOnArrival ? "H" : "."}${s.pass ? "P" : "S"}${s.platform ?? ""}`).join("")}`,
-    )
+    .map((t) => {
+      const isSel = t.trainId === selectedTrainId;
+      const base = `${t.trainId}:${t.cancelled ? 1 : 0}:${t.status === "returned" ? 1 : 0}:${t.heldByUser ? 1 : 0}:${t.faulted ? 1 : 0}:${t.manualDriveMode ?? "auto"}:${t.manualMode ? 1 : 0}:${t.manualDoorState ?? ""}`;
+      if (!isSel) return base;
+      return `${base}:${t.status}:${t.manualScope ?? ""}:${t.manualReverse ? 1 : 0}:${t.manualSignalOverride ? 1 : 0}:${t.manualCommand ?? ""}:${t.manualAutoDockNextStation ? 1 : 0}:${t.manualArrivedNodeId ?? ""}:${t.currentStopIndex}:${t.effectiveStops.length}:${t.effectiveStops.map((s) => `${s.holdOnArrival ? "H" : "."}${s.pass ? "P" : "S"}${s.platform ?? ""}`).join("")}`;
+    })
     .join("|");
   const selTr = selectedTrainId ? sim.trains.find((t) => t.trainId === selectedTrainId) : undefined;
-  const selEdgeKey = selTr ? `${selTr.edgeId ?? ""}:${selTr.edgeReversed ? 1 : 0}:${selTr.currentLegStepIndex ?? 0}` : "";
+  const selEdgeKey = selTr ? `${selTr.edgeId ?? ""}:${selTr.edgeReversed ? 1 : 0}:${selTr.currentLegStepIndex ?? 0}:${selTr.speedKmh <= 0.5 ? 1 : 0}` : "";
+  const parkedKey = (sim.parkedTrainsets ?? [])
+    .map((p) => `${p.trainsetId}@${p.nodeId}`)
+    .join(",");
   const sigKey = Object.entries(sim.manualSignalOverrides ?? {})
     .map(([k, v]) => `${k}=${v}`)
     .sort()
@@ -50,7 +62,7 @@ export function computeDispatchStructuralKey(
     .map(([k, v]) => `${k}=${v}`)
     .sort()
     .join(",");
-  return `${sim.trains.length}#${nonBlockConfirmTrainId ?? ""}#${selEdgeKey}#${incKey}#${sigKey}#${swKey}#${trKey}`;
+  return `${sim.trains.length}#${nonBlockConfirmTrainId ?? ""}#${selectedParkedTrainsetId ?? ""}#${selEdgeKey}#${parkedKey}#${incKey}#${sigKey}#${swKey}#${trKey}`;
 }
 
 export function formatDispatchStatusCell(tr: TrainRuntimeState, nowSec: number): string {
@@ -79,7 +91,12 @@ export function updateDispatchLiveCellsView(host: ViewHost) {
     return;
   }
 
-  const nextKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId, host.selectedTrainId);
+  const nextKey = computeDispatchStructuralKey(
+    sim,
+    host.dispatchNonBlockConfirmTrainId,
+    host.selectedTrainId,
+    host.selectedParkedTrainsetId,
+  );
   const ownerDoc = el.ownerDocument;
   const active = ownerDoc.activeElement as HTMLElement | null;
   const userInteracting =
@@ -120,6 +137,10 @@ export function updateDispatchLiveCellsView(host: ViewHost) {
         modeBadge.textContent = mb.text;
         modeBadge.className = `status-tag ${mb.cls}`;
       }
+      const doorCloseBtn = el.querySelector<HTMLButtonElement>("#btn-manual-door-close");
+      if (doorCloseBtn && tr.manualDoorState === "open") {
+        doorCloseBtn.textContent = `ドア閉（客扱い中 残${Math.max(0, Math.ceil(tr.dwellRemainingSec))}秒）`;
+      }
     }
   }
 
@@ -157,11 +178,23 @@ export function renderDispatchView(host: ViewHost) {
   const sim = host.simState;
   if (!el || !sim) return;
 
-  host.dispatchStructuralKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId, host.selectedTrainId);
+  host.dispatchStructuralKey = computeDispatchStructuralKey(
+    sim,
+    host.dispatchNonBlockConfirmTrainId,
+    host.selectedTrainId,
+    host.selectedParkedTrainsetId,
+  );
 
   host.preservePanelScrollAndFocus(el, () => {
     const groups = getStationDisplayGroups(host.trackGraph);
     const nodeById = new Map(host.trackGraph.nodes.map((n) => [n.id, n]));
+    const parkedConsists = getParkedConsistDetails(sim, host.trackGraph);
+    const selectedParked = host.selectedParkedTrainsetId
+      ? parkedConsists.find((p) => p.trainsetId === host.selectedParkedTrainsetId) ?? null
+      : null;
+    if (host.selectedParkedTrainsetId && !selectedParked) {
+      host.selectedParkedTrainsetId = null;
+    }
     const depotChips = sim.depots
       .map((d) => {
         const name = groups.find((g) => g.id === d.depotNodeId)?.name ?? d.depotNodeId;
@@ -204,16 +237,43 @@ export function renderDispatchView(host: ViewHost) {
       : `<div class="info-box">現在有効なトラブルはありません。右上の「トラブル発生」から支障訓練を実行できます。</div>`;
 
     const selectedTrain =
-      sim.trains.find((t) => t.trainId === host.selectedTrainId) ??
-      sim.trains.find((t) => !t.cancelled && t.status !== "returned") ??
-      sim.trains[0] ??
-      null;
+      !selectedParked
+        ? sim.trains.find((t) => t.trainId === host.selectedTrainId) ??
+          sim.trains.find((t) => !t.cancelled && t.status !== "returned") ??
+          sim.trains[0] ??
+          null
+        : null;
+
+    const parkedCard = selectedParked
+      ? buildDispatchParkedCardHtml(host, sim, selectedParked, parkedConsists)
+      : null;
 
     const card = selectedTrain
-      ? buildDispatchCommandCardHtml(host, sim, selectedTrain, groups, passingGroups, nodeById, (t) =>
-          formatDispatchStatusCell(t, sim.timeSec),
+      ? buildDispatchCommandCardHtml(
+          host,
+          sim,
+          selectedTrain,
+          groups,
+          passingGroups,
+          nodeById,
+          (t) => formatDispatchStatusCell(t, sim.timeSec),
+          parkedConsists,
         )
-      : { html: "", defaultDepSec: Math.ceil((sim.timeSec + 120) / 60) * 60 };
+      : { html: parkedCard?.html ?? "", defaultDepSec: parkedCard?.defaultDepSec ?? Math.ceil((sim.timeSec + 120) / 60) * 60 };
+
+    const parkedStripHtml =
+      parkedConsists.length > 0
+        ? `<div class="dispatch-parked-strip" data-scroll-key="dispatch-parked-strip" aria-label="待機・留置編成一覧">
+             <span style="font-size:0.72rem;font-weight:700;color:var(--ink-muted);white-space:nowrap">待機・留置編成 (${parkedConsists.length}):</span>
+             ${parkedConsists
+               .map((p) => {
+                 const isSelP = selectedParked?.trainsetId === p.trainsetId;
+                 const tagCls = p.kind === "unassigned_spare" ? "warn" : "";
+                 return `<button type="button" class="dispatch-parked-btn ${isSelP ? "active" : ""} ${tagCls}" data-pick-parked="${escapeHtml(p.trainsetId)}" title="${escapeHtml(`${p.label} / ${p.kindLabel}`)}">${escapeHtml(p.dutyNumber ?? p.trainsetId)}（${escapeHtml(p.locationLabel)}・${p.cars}両）</button>`;
+               })
+               .join("")}
+           </div>`
+        : "";
 
     const trainRows = sim.trains
       .map((tr) => {
@@ -231,9 +291,12 @@ export function renderDispatchView(host: ViewHost) {
           .filter(Boolean)
           .join(" ");
 
-        const quickTbCand = getTrainTurnbackStopCandidates(host.trackGraph, tr).find(
-          (c) => c.stopIndex < tr.effectiveStops.length - 1,
-        );
+        const quickTbCand =
+          !tr.cancelled && tr.status !== "returned" && tr.effectiveStops.length >= 2
+            ? getTrainTurnbackStopCandidates(host.trackGraph, tr).find(
+                (c) => c.stopIndex < tr.effectiveStops.length - 1,
+              )
+            : undefined;
         const quickTurnStopIdx = quickTbCand ? quickTbCand.stopIndex : -1;
         const quickTurnNodeId = quickTbCand ? quickTbCand.turnbackNodeId : "";
 
@@ -384,6 +447,7 @@ export function renderDispatchView(host: ViewHost) {
       ${manualSummaryBarHtml}
       ${crewHtml}
       <div class="depot-strip">${depotChips}</div>
+      ${parkedStripHtml}
       ${incHtml}
       ${card.html}
       <div class="dispatch-table-wrap" data-scroll-key="dispatch-table-wrap">
@@ -426,16 +490,36 @@ export function renderDispatchView(host: ViewHost) {
       });
     });
 
-    if (selectedTrain) {
+    if (selectedParked && parkedCard) {
+      bindDispatchParkedCardEvents(host, el, selectedParked, parkedCard.defaultDepSec);
+    } else if (selectedTrain) {
       bindDispatchCommandCardEvents(host, el, sim, selectedTrain, passingGroups, card.defaultDepSec);
     }
+
+    el.querySelectorAll<HTMLButtonElement>("[data-pick-parked]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tsId = btn.dataset.pickParked;
+        if (!tsId) return;
+        host.selectedParkedTrainsetId = tsId;
+        host.selectedTrainId = null;
+        host.dispatchHoldStopIdx = null;
+        host.dispatchStopModIdx = null;
+        host.dispatchTurnbackStopIdx = null;
+        host.dispatchTurnbackDepHm = "";
+        host.dispatchNonBlockConfirmTrainId = null;
+        host.refreshSelectedHighlightOnly();
+        if (host.isViewVisible("map")) host.renderCanvas();
+        renderDispatchView(host);
+      });
+    });
 
     el.querySelectorAll<HTMLTableRowElement>("tr[data-dispatch-pick-train]").forEach((row) => {
       row.addEventListener("click", (ev) => {
         const target = ev.target as HTMLElement | null;
         if (target?.closest("button, select, input, a")) return;
         const tid = row.dataset.dispatchPickTrain;
-        if (!tid || tid === host.selectedTrainId) return;
+        if (!tid || (tid === host.selectedTrainId && !host.selectedParkedTrainsetId)) return;
+        host.selectedParkedTrainsetId = null;
         host.selectedTrainId = tid;
         host.dispatchHoldStopIdx = null;
         host.dispatchTurnbackStopIdx = null;
@@ -443,8 +527,7 @@ export function renderDispatchView(host: ViewHost) {
         host.refreshSelectedHighlightOnly();
         if (host.isViewVisible("map")) host.renderCanvas();
         if (host.isViewVisible("diagram")) {
-          host.renderDiagramPane();
-          host.scrollDiagramToTrain(tid);
+          host.refreshDiagramSvgOnly();
         }
         renderDispatchView(host);
       });

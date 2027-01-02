@@ -53,6 +53,12 @@ export interface TrainTurnbackStopCandidate {
 interface GraphReachCache {
   nodeToGroup: Map<string, boolean>;
   nodeToNode: Map<string, boolean>;
+  nodeById: Map<string, TrackNode>;
+  edgeById: Map<string, TrackEdge>;
+  groups: ReturnType<typeof getStationDisplayGroups>;
+  groupById: Map<string, ReturnType<typeof getStationDisplayGroups>[number]>;
+  nodesByGroupId: Map<string, TrackNode[]>;
+  edgesByNode: Map<string, TrackEdge[]>;
 }
 
 const graphReachCacheMap = new WeakMap<TrackGraph, GraphReachCache>();
@@ -60,7 +66,33 @@ const graphReachCacheMap = new WeakMap<TrackGraph, GraphReachCache>();
 function getGraphReachCache(graph: TrackGraph): GraphReachCache {
   let cache = graphReachCacheMap.get(graph);
   if (!cache) {
-    cache = { nodeToGroup: new Map(), nodeToNode: new Map() };
+    const nodeById = new Map<string, TrackNode>();
+    for (const n of graph.nodes) nodeById.set(n.id, n);
+    const edgeById = new Map<string, TrackEdge>();
+    for (const e of graph.edges) edgeById.set(e.id, e);
+    const groups = getStationDisplayGroups(graph);
+    const groupById = new Map(groups.map((g) => [g.id, g]));
+    const nodesByGroupId = new Map<string, TrackNode[]>();
+    for (const n of graph.nodes) {
+      if (n.kind !== "station" && n.kind !== "depot") continue;
+      const gId = getNodeGroupId(graph, n.id);
+      const list = nodesByGroupId.get(gId);
+      if (list) list.push(n);
+      else nodesByGroupId.set(gId, [n]);
+    }
+    for (const list of nodesByGroupId.values()) {
+      list.sort((a, b) => (a.platformNumber ?? a.stablingSlot ?? 0) - (b.platformNumber ?? b.stablingSlot ?? 0));
+    }
+    cache = {
+      nodeToGroup: new Map(),
+      nodeToNode: new Map(),
+      nodeById,
+      edgeById,
+      groups,
+      groupById,
+      nodesByGroupId,
+      edgesByNode: buildEdgesByNode(graph),
+    };
     graphReachCacheMap.set(graph, cache);
   }
   return cache;
@@ -613,21 +645,7 @@ export function getTrainTurnbackStopCandidates(
 
   if (minTbIdx >= train.effectiveStops.length) return [];
 
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-  const edgeById = new Map(graph.edges.map((e) => [e.id, e]));
-  const groups = getStationDisplayGroups(graph);
-  const groupById = new Map(groups.map((g) => [g.id, g]));
-  const nodesByGroupId = new Map<string, TrackNode[]>();
-  for (const n of graph.nodes) {
-    if (n.kind !== "station" && n.kind !== "depot") continue;
-    const gId = getNodeGroupId(graph, n.id);
-    const list = nodesByGroupId.get(gId);
-    if (list) list.push(n);
-    else nodesByGroupId.set(gId, [n]);
-  }
-  for (const list of nodesByGroupId.values()) {
-    list.sort((a, b) => (a.platformNumber ?? a.stablingSlot ?? 0) - (b.platformNumber ?? b.stablingSlot ?? 0));
-  }
+  const { nodeById, edgeById, groupById, nodesByGroupId } = getGraphReachCache(graph);
 
   const curEdge = train.edgeId ? edgeById.get(train.edgeId) : undefined;
   const curProg =

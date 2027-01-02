@@ -21,6 +21,7 @@ import {
   getStationDisplayGroups,
 } from "../../core/topology";
 import type { Timetable, TrackNode, TrainClass, TrainSchedule } from "../../core/types";
+import { getSavedScrollPosition } from "../controllers/panelDomHelpers";
 import {
   escapeHtml,
   formatHm,
@@ -455,6 +456,15 @@ function bindTrainsListAndBatchEvents(
     host.trainListChunkRaf = null;
   }
   if (tbodyTrainList && remainingTrains.length > 0) {
+    const trainListBox = el.querySelector<HTMLElement>('[data-scroll-key="train-list"]');
+    const targetSavedScroll = getSavedScrollPosition(el, "train-list");
+    let userScrolledTrainList = false;
+    const onUserScroll = () => {
+      userScrolledTrainList = true;
+    };
+    trainListBox?.addEventListener("wheel", onUserScroll, { passive: true, once: true });
+    trainListBox?.addEventListener("pointerdown", onUserScroll, { passive: true, once: true });
+
     let offset = 0;
     const appendNextChunk = () => {
       host.trainListChunkRaf = null;
@@ -465,6 +475,10 @@ function bindTrainsListAndBatchEvents(
         "beforeend",
         slice.map((tr) => buildTrainRowHtml(tr, selectedTrain?.id, host.selectedBatchTrainIds, nodeById)).join(""),
       );
+      if (trainListBox && targetSavedScroll && !userScrolledTrainList) {
+        trainListBox.scrollTop = targetSavedScroll.top;
+        trainListBox.scrollLeft = targetSavedScroll.left;
+      }
       offset += slice.length;
       if (offset < remainingTrains.length) {
         host.trainListChunkRaf = requestAnimationFrame(appendNextChunk);

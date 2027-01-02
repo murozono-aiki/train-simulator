@@ -504,7 +504,8 @@ export interface TurnbackTakeoverCandidate {
 }
 
 /**
- * 指定駅（到着番線 arrivalPlatformNodeId）で折返す際に引き継ぎ可能な既存未発車列車候補を返す。
+ * 指定駅または車庫（arrivalPlatformNodeId）で折返し・出庫する際に引き継ぎ可能な既存未発車列車候補を返す。
+ * trainId が空文字（未割当・留置編成）の場合もそのまま候補を抽出できる。
  */
 export function getTurnbackTakeoverCandidates(
   sim: SimulationState,
@@ -512,23 +513,24 @@ export function getTurnbackTakeoverCandidates(
   trainId: string,
   arrivalPlatformNodeId: string,
 ): TurnbackTakeoverCandidate[] {
-  const srcTr = sim.trains.find((t) => t.trainId === trainId);
+  const srcTr = trainId ? sim.trains.find((t) => t.trainId === trainId) : undefined;
   const arrNode = getNodeById(graph, arrivalPlatformNodeId);
-  if (!srcTr || !arrNode) return [];
+  if (!arrNode) return [];
   const arrGroupId = getNodeGroupId(graph, arrivalPlatformNodeId);
-  const arrPlat = arrNode.platformNumber ?? 1;
+  const arrPlat = arrNode.platformNumber ?? arrNode.stablingSlot ?? 1;
+  const isDepotAnchor = arrNode.kind === "depot";
   const out: TurnbackTakeoverCandidate[] = [];
 
   for (const cand of sim.trains) {
     if (cand.trainId === trainId || cand.cancelled || cand.status !== "scheduled") continue;
-    if (cand.isDeadhead) continue;
+    if (cand.isDeadhead && !isDepotAnchor) continue;
     const stopIdx = cand.effectiveStops.findIndex(
       (s, idx) => idx < cand.effectiveStops.length - 1 && getNodeGroupId(graph, s.nodeId) === arrGroupId,
     );
     if (stopIdx < 0) continue;
     const nextStop = cand.effectiveStops[stopIdx + 1];
     if (!nextStop) continue;
-    // 到着番線から次駅へ物理到達できる列車のみ候補に含める（ワープ防止）
+    // 到着番線/留置線から次駅へ物理到達できる列車のみ候補に含める（ワープ防止）
     const routeCheck = computeRoutePathWithWaypoints(graph, arrivalPlatformNodeId, nextStop.nodeId, [], {
       allowSwitchback: false,
     });
@@ -552,9 +554,11 @@ export function getTurnbackTakeoverCandidates(
   }
 
   out.sort((a, b) => {
-    const aOpp = a.direction !== srcTr.direction ? 0 : 1;
-    const bOpp = b.direction !== srcTr.direction ? 0 : 1;
-    if (aOpp !== bOpp) return aOpp - bOpp;
+    if (srcTr) {
+      const aOpp = a.direction !== srcTr.direction ? 0 : 1;
+      const bOpp = b.direction !== srcTr.direction ? 0 : 1;
+      if (aOpp !== bOpp) return aOpp - bOpp;
+    }
     return a.departureSec - b.departureSec;
   });
   return out;

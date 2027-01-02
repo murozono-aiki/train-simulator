@@ -402,6 +402,15 @@ export type DispatchAction =
   | { type: "MANUAL_REVERSE_DIRECTION"; trainId: string }
   | { type: "MANUAL_DRIVE_COMMAND"; trainId: string; command: "proceed" | "stop" }
   | { type: "TOGGLE_SIGNAL_OVERRIDE"; trainId: string; enabled: boolean }
+  | { type: "TOGGLE_MANUAL_AUTO_DOCK"; trainId: string; enabled: boolean }
+  | { type: "MANUAL_PASSENGER_SERVICE"; trainId: string; action: "open" | "close" }
+  | { type: "PARK_MANUAL_TRAIN"; trainId: string }
+  | { type: "START_MANUAL_FOR_PARKED_TRAINSET"; trainsetId: string }
+  | {
+      type: "ASSIGN_PARKED_TRAINSET_DUTY";
+      trainsetId: string;
+      assignment: Exclude<TurnbackAssignmentOption, { mode: "none" }>;
+    }
   | { type: "SET_MANUAL_SIGNAL"; signalId: string; mode: "auto" | "R" | "YY" | "G" }
   | { type: "SET_MANUAL_SWITCH"; nodeId: string; targetEdgeId: string | null };
 
@@ -496,8 +505,18 @@ export interface TrainRuntimeState {
   manualSignalOverride?: boolean;
   /** 手動運転時の発車／停止指令 */
   manualCommand?: "stop" | "proceed";
-  /** 退行運転で前駅ホームへ帰着停車した物理ノードID */
+  /** 退行運転・手動運転で駅ホームまたは車庫へ帰着停車した物理ノードID */
   manualArrivedNodeId?: string;
+  /** 列車番号未割当の留置・待機編成から手動運転へ起動した入換・臨時編成か */
+  isUnassignedConsist?: boolean;
+  /** 手動運転時に次の駅ホーム進入で自動減速停車するか（客扱い・運用割当向け） */
+  manualAutoDockNextStation?: boolean;
+  /** 手動運転中の駅客扱い（ドア開閉）状態 */
+  manualDoorState?: "closed" | "open";
+  /** 手動客扱いの自動ドア閉予定時刻 [秒] */
+  manualDoorCloseAtSec?: number;
+  /** 手動客扱いを最後に実施した駅ホームノードID */
+  manualLastServedNodeId?: string;
   /** 特定列車の手動操作モード（AUTO / 手動進路 / 無閉塞運転） */
   manualDriveMode?: ManualDriveMode;
   /** 手動操作の有効スコープ（列車全体 / 次の折返しまで / 次駅到着まで / 時限指定） */

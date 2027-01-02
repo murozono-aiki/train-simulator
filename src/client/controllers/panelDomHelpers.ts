@@ -1,18 +1,82 @@
 /**
  * パネル再描画時のスクロール位置・フォーカス保持、および列車選択時の連動スクロールを担当する DOM ヘルパー。
  * ポップアウト（別ウィンドウ分離）中でも安全に動作するよう panelEl.ownerDocument を使用する。
+ * 読み込み中プレースホルダーやスロット移動を跨いでもスクロール量がリセットされないよう
+ * パネル単位の永続スナップショット（WeakMap）で記憶・復元する。
  */
+
+const panelScrollStore = new WeakMap<HTMLElement, Map<string, { top: number; left: number }>>();
+const FALLBACK_SCROLL_SELECTOR =
+  ".panel-scroll-box, .diagram-wrap, .dispatch-table-wrap, .log-list, .reach-matrix-wrap, .reach-svg-wrap";
+
+function getScrollKeyForElement(el: HTMLElement, fallbackIndex: number): string {
+  return el.dataset.scrollKey ?? `__auto_${el.className.split(/\s+/)[0] || el.tagName}_${fallbackIndex}`;
+}
+
+export function capturePanelScrollSnapshot(panelEl: HTMLElement): Map<string, { top: number; left: number }> {
+  let saved = panelScrollStore.get(panelEl);
+  if (panelEl.dataset.loadingPlaceholder === "1" && saved) {
+    return saved;
+  }
+  saved = saved ? new Map(saved) : new Map<string, { top: number; left: number }>();
+  saved.set("__root__", { top: panelEl.scrollTop, left: panelEl.scrollLeft });
+
+  panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
+    saved!.set(el.dataset.scrollKey!, { top: el.scrollTop, left: el.scrollLeft });
+  });
+  let autoIdx = 0;
+  panelEl.querySelectorAll<HTMLElement>(FALLBACK_SCROLL_SELECTOR).forEach((el) => {
+    if (el.dataset.scrollKey) return;
+    saved!.set(getScrollKeyForElement(el, autoIdx++), { top: el.scrollTop, left: el.scrollLeft });
+  });
+
+  panelScrollStore.set(panelEl, saved);
+  return saved;
+}
+
+export function getSavedScrollPosition(
+  panelEl: HTMLElement,
+  scrollKey: string,
+): { top: number; left: number } | undefined {
+  return panelScrollStore.get(panelEl)?.get(scrollKey);
+}
+
+export function restorePanelScrollSnapshot(
+  panelEl: HTMLElement,
+  snapshot?: Map<string, { top: number; left: number }>,
+): void {
+  const saved = snapshot ?? panelScrollStore.get(panelEl);
+  if (!saved) return;
+  const rootPos = saved.get("__root__");
+  if (rootPos) {
+    panelEl.scrollTop = rootPos.top;
+    panelEl.scrollLeft = rootPos.left;
+  }
+  panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
+    const prev = saved.get(el.dataset.scrollKey!);
+    if (prev !== undefined) {
+      el.scrollTop = prev.top;
+      el.scrollLeft = prev.left;
+    }
+  });
+  let autoIdx = 0;
+  panelEl.querySelectorAll<HTMLElement>(FALLBACK_SCROLL_SELECTOR).forEach((el) => {
+    if (el.dataset.scrollKey) return;
+    const prev = saved.get(getScrollKeyForElement(el, autoIdx++));
+    if (prev !== undefined) {
+      el.scrollTop = prev.top;
+      el.scrollLeft = prev.left;
+    }
+  });
+}
+
 export function preservePanelScrollAndFocusDom(
   panelEl: HTMLElement,
   pendingFocusRef: { selector: string | null },
   renderFn: () => void,
 ) {
-  const savedScrolls = new Map<string, { top: number; left: number }>();
-  const panelScrollTop = panelEl.scrollTop;
-  const panelScrollLeft = panelEl.scrollLeft;
-  panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
-    savedScrolls.set(el.dataset.scrollKey!, { top: el.scrollTop, left: el.scrollLeft });
-  });
+  const savedScrolls = capturePanelScrollSnapshot(panelEl);
+  delete panelEl.dataset.loadingPlaceholder;
 
   const ownerDoc = panelEl.ownerDocument;
   const active = ownerDoc.activeElement as HTMLElement | null;
@@ -28,15 +92,7 @@ export function preservePanelScrollAndFocusDom(
   renderFn();
 
   const restoreScrolls = () => {
-    panelEl.scrollTop = panelScrollTop;
-    panelEl.scrollLeft = panelScrollLeft;
-    panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
-      const prev = savedScrolls.get(el.dataset.scrollKey!);
-      if (prev !== undefined) {
-        el.scrollTop = prev.top;
-        el.scrollLeft = prev.left;
-      }
-    });
+    restorePanelScrollSnapshot(panelEl, savedScrolls);
   };
   restoreScrolls();
 
@@ -52,12 +108,31 @@ export function preservePanelScrollAndFocusDom(
     }
   }
   queueMicrotask(restoreScrolls);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (!panelEl.isConnected) return;
+      // プレースホルダーや再レイアウト後に 0 へ落ちた要素だけ安全に再復元
+      const rootPos = savedScrolls.get("__root__");
+      if (rootPos && rootPos.top > 0 && panelEl.scrollTop === 0) {
+        panelEl.scrollTop = rootPos.top;
+      }
+      if (rootPos && rootPos.left > 0 && panelEl.scrollLeft === 0) {
+        panelEl.scrollLeft = rootPos.left;
+      }
+      panelEl.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((el) => {
+        const prev = savedScrolls.get(el.dataset.scrollKey!);
+        if (!prev) return;
+        if (prev.top > 0 && el.scrollTop === 0) el.scrollTop = prev.top;
+        if (prev.left > 0 && el.scrollLeft === 0) el.scrollLeft = prev.left;
+      });
+    });
+  }
 }
 
 export function scrollDiagramToTrainDom(panelEl: HTMLElement | null, trainId: string) {
   if (!panelEl) return;
   const wrap = panelEl.querySelector<HTMLElement>(".diagram-wrap");
-  const svg = wrap?.querySelector<SVGSVGElement>("svg");
+  const svg = wrap?.querySelector<SVGSVGElement>("#diagram-svg") ?? wrap?.querySelector<SVGSVGElement>("svg");
   if (!wrap || !svg) return;
   const poly = svg.querySelector<SVGPolylineElement>(`polyline[data-train-id="${CSS.escape(trainId)}"]`);
   const ptsAttr = poly?.getAttribute("points");
@@ -93,7 +168,9 @@ export function scrollDiagramToTrainDom(panelEl: HTMLElement | null, trainId: st
   const vb = svg.viewBox?.baseVal;
   const scaleX = vb && vb.width > 0 ? svg.clientWidth / vb.width : 1;
   const scaleY = vb && vb.height > 0 ? svg.clientHeight / vb.height : 1;
-  wrap.scrollLeft = Math.max(0, targetX * (scaleX || 1) - wrap.clientWidth * 0.45);
+  const stickyLeftPx = Number(svg.dataset.plotLeft) || 148;
+  const visiblePlotWidth = Math.max(120, wrap.clientWidth - stickyLeftPx);
+  wrap.scrollLeft = Math.max(0, targetX * (scaleX || 1) - stickyLeftPx - visiblePlotWidth * 0.45);
   if (wrap.scrollHeight > wrap.clientHeight + 8) {
     wrap.scrollTop = Math.max(0, targetY * (scaleY || 1) - wrap.clientHeight * 0.45);
   } else if (panelEl.scrollHeight > panelEl.clientHeight + 8) {

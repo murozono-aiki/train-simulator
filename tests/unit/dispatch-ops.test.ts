@@ -7,12 +7,14 @@ import {
   computeTrainManualHazardOverlay,
   createInitialSimulationState,
   fastForwardSimulationTo,
+  getParkedConsistDetails,
   getSwitchBranchOptions,
   getTrainEffectiveManualMode,
   getTrainTurnbackStopCandidates,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
   getUpcomingSwitchesForTrain,
+  resolveManualTrainStationOrDepotNode,
   stepSimulation,
 } from "../../src/core/simulation";
 import { getNodeGroupId } from "../../src/core/topology";
@@ -599,5 +601,121 @@ describe("v1.9.1: route-ordered manual switches & 2-platform-3-track physical tu
     expect(updated.effectiveStops[updated.effectiveStops.length - 1].nodeId).toBe("st-6-p2");
     expect(sim.trains.length).toBe(prevCount + 1);
     expect(sim.trains[sim.trains.length - 1].effectiveStops[0].nodeId).toBe("st-6-p2");
+  });
+
+  it("v1.10.0: selects parked/unassigned consists, starts manual mode, performs station passenger service with door interlock, and assigns duty", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+
+    const sampleStationNode = graph.nodes.find((n) => n.kind === "station" && n.stationGroupId === "st-1");
+    expect(sampleStationNode).toBeTruthy();
+    const spareSetId = "SPARE-UNASSIGNED-1";
+    const ttWithSpare = {
+      ...tt,
+      trainsets: [
+        ...(tt.trainsets ?? []),
+        {
+          id: spareSetId,
+          name: "予備01",
+          dutyNumber: "99予備",
+          cars: 4,
+          capacity: 580,
+          homeNodeId: sampleStationNode!.id,
+          assignedTrainIds: [],
+        },
+      ],
+    };
+
+    let sim = createInitialSimulationState(dm, graph, ttWithSpare, 20261230);
+    const parkedDetails = getParkedConsistDetails(sim, graph);
+    const spareDetail = parkedDetails.find((p) => p.trainsetId === spareSetId);
+    expect(spareDetail).toBeTruthy();
+    expect(spareDetail!.kind).toBe("unassigned_spare");
+
+    const beforeTrainCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "START_MANUAL_FOR_PARKED_TRAINSET",
+      trainsetId: spareSetId,
+    });
+    expect(sim.trains.length).toBe(beforeTrainCount + 1);
+    const manualTr = sim.trains[sim.trains.length - 1];
+    expect(manualTr.isUnassignedConsist).toBe(true);
+    expect(manualTr.manualMode).toBe(true);
+    expect(manualTr.edgeId).toBeTruthy();
+    expect(sim.parkedTrainsets?.some((p) => p.trainsetId === spareSetId)).toBe(false);
+
+    const loc = resolveManualTrainStationOrDepotNode(graph, manualTr);
+    expect(loc?.isStationPlatform).toBe(true);
+    expect(loc?.node.id).toBe(sampleStationNode!.id);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "MANUAL_PASSENGER_SERVICE",
+      trainId: manualTr.trainId,
+      action: "open",
+    });
+    let cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualDoorState).toBe("open");
+    expect(cur.passengers).toBeGreaterThan(0);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "MANUAL_DRIVE_COMMAND",
+      trainId: manualTr.trainId,
+      command: "proceed",
+    });
+    cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualCommand).toBe("stop");
+
+    sim = stepSimulation(sim, graph, 90);
+    cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualDoorState).toBe("closed");
+
+    const dests = getTurnbackDestinationCandidates(graph, sampleStationNode!.id);
+    expect(dests.length).toBeGreaterThan(0);
+    const countBeforeAssign = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "ASSIGN_TURNBACK_DUTY",
+      trainId: manualTr.trainId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: Math.round(sim.timeSec) + 60,
+        trainClass: "local",
+      },
+    });
+    expect(sim.trains.length).toBe(countBeforeAssign + 1);
+    const assigned = sim.trains[sim.trains.length - 1];
+    expect(assigned.trainsetId).toBe(spareSetId);
+    expect(assigned.effectiveStops[0].nodeId).toBe(sampleStationNode!.id);
+    expect(assigned.effectiveStops[assigned.effectiveStops.length - 1].nodeId).toBe(dests[0].nodeId);
+  });
+
+  it("v1.10.0: directly assigns duty to a depot-stabled consist via ASSIGN_PARKED_TRAINSET_DUTY", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    const depotParked = getParkedConsistDetails(sim, graph).find((p) => p.parked.depotGroupId);
+    expect(depotParked).toBeTruthy();
+    if (!depotParked) return;
+
+    const dests = getTurnbackDestinationCandidates(graph, depotParked.nodeId);
+    expect(dests.length).toBeGreaterThan(0);
+    const prevCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "ASSIGN_PARKED_TRAINSET_DUTY",
+      trainsetId: depotParked.trainsetId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: Math.round(sim.timeSec) + 120,
+        trainClass: "deadhead",
+      },
+    });
+    expect(sim.trains.length).toBe(prevCount + 1);
+    const created = sim.trains[sim.trains.length - 1];
+    expect(created.trainsetId).toBe(depotParked.trainsetId);
+    expect(created.effectiveStops[0].nodeId).toBe(depotParked.nodeId);
   });
 });

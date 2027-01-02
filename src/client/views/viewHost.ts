@@ -163,6 +163,7 @@ export interface ViewHost {
   selectedStationGroupId: string | null;
   selectedTrainId: string | null;
   selectedTrainsetId: string | null;
+  selectedParkedTrainsetId: string | null;
 
   // スジ図状態
   diagramLineMode: string;

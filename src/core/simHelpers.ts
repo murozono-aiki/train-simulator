@@ -109,11 +109,17 @@ export function computeParkedTrainsets(
     );
     if (active) continue;
 
-    // 始発時刻順
+    // 始発時刻順（帰着済みは実際の到着時刻順で最新の物理位置を採用）
     const ordered = [...list].sort(
       (a, b) => (a.effectiveStops[0]?.departureSec ?? 0) - (b.effectiveStops[0]?.departureSec ?? 0),
     );
-    const finished = ordered.filter((t) => t.status === "returned");
+    const finished = ordered
+      .filter((t) => t.status === "returned")
+      .sort(
+        (a, b) =>
+          (a.arrivedAtSec ?? a.effectiveStops[a.effectiveStops.length - 1]?.arrivalSec ?? 0) -
+          (b.arrivedAtSec ?? b.effectiveStops[b.effectiveStops.length - 1]?.arrivalSec ?? 0),
+      );
     const nextScheduled = ordered.find((t) => !t.cancelled && t.status === "scheduled");
     let refNodeId: string | undefined;
     let cars = ordered[0].cars;
