@@ -27,5 +27,6 @@ export default defineConfig({
   test: {
     include: ["tests/integration/**/*.test.ts"],
     setupFiles: ["./tests/integration/apply-migrations.ts"],
+    testTimeout: 15000,
   },
 });

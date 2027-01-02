@@ -8,6 +8,296 @@
 
 ---
 
+## [1.9.1] - 2027-01-02
+
+### 変更内容
+- **手動運転における分岐器・信号機の通過順表示・左右表記・レイアウト崩れ修正**:
+  - `src/core/simSwitchAdvisor.ts`（新規）を追加し、選択列車が現在の進路で前方に通過する対向分岐器を通過順・前方距離付きで抽出する `getUpcomingSwitchesForTrain` と、前方信号機を通過順で抽出する `getUpcomingSignalsForTrain` を実装。
+  - 各分岐選択肢は進行方向ベクトルと分岐先サンプル点の符号付き外積から `直進` / `左へ` / `右へ`（同側複数は `左外` / `右外`）を算出し、分岐先を前方へ探索した日本語方面名（例: `右へ: 港北 2番線`、`左へ: 渡り→中央方面`）で表示。自動生成の英字エッジ ID（`e-m-*` 等）を UI および手動転換ログ（`SET_MANUAL_SWITCH`）から撤去。
+  - `src/client/styles/main.css` の `.dispatch-subbox`・`.dispatch-manual-grid`・`.dispatch-manual-item` に `min-width: 0`・`overflow: hidden`・`text-overflow: ellipsis`・2列グリッド制約を適用し、長い分岐名・選択肢テキストでもカードやセレクトボックスの横レイアウトが崩れないよう修正。
+  - `src/client/views/dispatchView.ts` の `computeDispatchStructuralKey` に選択列車の現在エッジ・進行向きを追加し、再生中に分岐を通過するたびに前方分岐器リストが自動更新されるよう改善。
+- **2面3線駅（2番線中線）の折返し候補欠落および折返し不可駅混入の修正**:
+  - `src/core/simSwitchAdvisor.ts` に `getTrainTurnbackStopCandidates` を実装（グラフ単位の `WeakMap` キャッシュ付き）。各駅グループの全番線について「現在位置／直前停車駅からワープなしで進入可能」かつ「元来た方面（直前の別駅グループ）へスイッチバックなしで出発可能」を物理検証し、2面3線駅で通常1番線/3番線予定の列車であっても2番線（上下共用中線）での折返し候補（`2番線へ進入し折返`）を自動提示し、山切り実行時に2番線へ自動番線変更して折り返せるように修正。
+  - 物理的に折返し不可能な駅（渡り線のない2面2線・4線駅等）を山切り候補ドロップダウンおよびテーブルのクイック「山切り」ボタンから除外。
+  - `getTurnbackDestinationCandidates` に折返し元列車の進行方向（`preferReverseFromDirection`）引数を追加し、新規折返し列車作成の行先候補で逆方向（元来た方面）の駅を先頭表示するよう改善。
+  - `dispatchCommandCard.ts`・`dispatchView.ts` で抑止中（`held`）・故障中（`faulted`）列車の次駅インデックス計算が停車中と同じ扱いになり既通過駅を候補に含めてしまう不具合を修正。
+- **大幅な機能追加時の複雑化防止ルール整備**:
+  - `AGENTS.md`（および共通スキル `setup-project-docs`）へ、リファクタリング先行・責務レイヤー境界・単一状態変更入口・設計先行・ガードレール同時追加の規約を追記。
+
+### 設計決定 (ADR)
+
+#### ADR-035: 手動分岐器の進路順・相対方向提示と、物理到達性に基づく折返し候補判定の分離
+- **背景**:
+  - 従来の手動分岐器一覧は「列車座標からの直線距離順」で並べていたため後方・対向線の分岐が混在し、選択肢にも英字エッジ ID が出て分かりにくく、長い名称で CSS Grid / Flexbox が横はみ出しを起こしていた。
+  - また、山切り・折返し候補は `node.canTurnback || node.kind === "station"` の静的フラグのみを見ていたため、物理的に折返せない駅が候補に混入する一方、2面3線駅では予定番線（1番線/3番線）のままだと逆方向へ出られず2番線（中線）折返しが機能しない問題があった。
+- **決定**:
+  - `src/core/simSwitchAdvisor.ts` として純粋な経路解析ヘルパーを独立モジュール化し、進行方向からの相対左右判定（S字分岐対応のため分岐先距離サンプル点を使用）と、駅グループ全番線を対象とした物理的折返し可能性検証（`WeakMap<TrackGraph, ...>` キャッシュ付き）を提供する。
+- **影響・利点**:
+  - 駅IDや番線数に依存するハードコードなしに、自動生成・手動編集いずれの2面3線駅・シーサス駅・単線支線でも物理的に正確な折返し候補のみが提示され、手動分岐操作も直感的かつレイアウト崩れなく操作できる。
+
+---
+
+## [1.9.0] - 2027-01-02
+
+### 変更内容
+- **クライアント状態管理の純粋モジュール化とライフサイクル一本化**:
+  - `src/client/state/workspaceState.ts`（新規）: 廃止予定だった二重管理フィールド `bottomTab` を完全撤去し、`primaryView` / `secondaryView` / `layoutMode` / `bottomCollapsed` / `mobileTab` および `isWorkspaceViewVisible`・`parseUiPrefs` を純粋関数へ分離。
+  - `src/client/state/appLifecycle.ts`（新規）: `UndoHistory`・`SimSnapshotHistory`・マップ識別キー（`documentKey`）付き `BaselineSnapshot` を分離。
+  - `src/client/main.ts` に単一の編集コミット入口 `commitDocumentEdit` とドキュメント読込入口 `loadNewDocument` を導入し、Undo 履歴・解析キャッシュ・下書き保存・`simSnapshots` 初期化・`baselineSnapshot` 整合チェックの呼び忘れを構造的に解消。
+- **巨大ファイル `src/client/main.ts`（8,261 行 → 1,485 行）のビュー・コントローラ単位分割**:
+  - `src/client/views/` 配下に `viewHost.ts`・`shellTemplate.ts`・`topbarView.ts`・`diagramView.ts`・`timetableCompareBar.ts`・`timetableTrainsView.ts`・`timetableStopEditor.ts`・`timetablePatternView.ts`・`timetableDutiesView.ts`・`timetableStationReachView.ts`・`dispatchCommandCard.ts`・`dispatchView.ts`・`trackEditorView.ts`（計 13 ファイル、すべて 900 行以内）を切り出し。
+  - `src/client/controllers/` 配下に `canvasEditController.ts`・`shellBindings.ts`・`persistenceController.ts`・`simLoopController.ts`・`popoutController.ts`・`panelDomHelpers.ts`・`analysisHelpers.ts`（計 7 ファイル）を切り出し、イベント配線・永続化・再生ループ・別窓管理を分離。
+- **コア層の大規模モジュール分割（外部 API 互換維持）**:
+  - `src/core/simulation.ts`（4,287 行）を `simHelpers.ts`・`simRouting.ts`・`simManual.ts`・`simDispatch.ts`・`simulation.ts` へ責務分離（`simulation.ts` から全公開 API を再エクスポート）。
+  - `src/core/autogen.ts`（3,646 行）を `autogenTrack.ts`・`autogenTimeline.ts`・`autogenTimetable.ts`・`autogen.ts`（ファサード）へ責務分離。
+- **構造的原因に起因する不具合の一括修正**:
+  - 別マップ読込・新規作成時に旧マップの `baselineSnapshot`（Before/After 基準案）が残留して差し戻しで破損する不具合を修正（`documentKey` 照合＋自動クリア）。
+  - `resetSimulation`・読込・Undo/Redo 時に巻戻し用 `simSnapshots` が残留する不具合を修正。
+  - クラウド読込でもローカル `.tnet` 読込同様に Undo 履歴を積むよう統一。
+  - スジ図ポップアウト時に `#diagram-now-line` が更新されない不具合を `getPanelEl("diagram")` 経由参照へ修正。`onSelectSignal`・`computeSelectedTrainHighlight`・モバイルタブ切替の旧 `bottomTab` / 不要キャッシュ破棄も修正。
+  - キャンバス上のノード・ベジェ制御点ドラッグに `onDragStart` / `onDragEnd` を追加し、Undo 対応＋ドラッグ終了時一括保存へ改善。`+`/`-`/`0`/矢印キーをキャンバス外フォーカス時でも有効化。
+  - `src/core/crew.ts` の乗務員別駅ワープ不具合、`src/core/oudia.ts` の `Dia.` 二重出力・単一時刻発時刻解釈、`src/core/tnet.ts` の旧 `512KB` エラー文言、`src/client/api.ts` の非 JSON エラー時の HTTP ステータス欠落、`worker/index.ts` のハードコードバージョン（`package.json` 参照へ変更）を修正。
+- **機械的ガードレール・クライアント単体テスト・ドキュメント整備**:
+  - ゼロ外部依存の静的検査スクリプト `scripts/check-code-health.mjs`（`npm run lint`）を追加し、`.github/workflows/ci.yml` に組み込み（`as any`・`bottomTab` 再導入・ポップアウト内部の `root.querySelector`・ファイル行数上限・バージョン同期を自動検証）。
+  - `tests/unit/client-state.test.ts`（新規）を追加し、ワークスペース状態遷移・履歴・基準案整合・乗務員・OuDia・API エラーを単体テスト化。
+  - `AGENTS.md` へ AI エージェント実装規約を追記し、`docs/architecture/overview.md` の旧マップサイズ記載とコンポーネント図を更新。
+
+### 設計決定 (ADR)
+
+#### ADR-034: クライアント／コアの責務分割・編集パイプライン一本化と静的コード健全性ガードレール
+- **背景**:
+  - `v1.0.0〜v1.8.0` の急速な機能拡張により `src/client/main.ts`（8,261 行・122 フィールド）・`src/core/simulation.ts`（4,287 行）・`src/core/autogen.ts`（3,646 行）が肥大化し、AI エージェントや開発者が局所修正を行うたびに「Undo/キャッシュ/`simSnapshots`/`baselineSnapshot` の呼び忘れ」「旧 `bottomTab` と `secondaryView` の不整合」「ポップアウト時の `root.querySelector` 欠落」といった回帰バグが発生しやすい構造になっていた。
+- **決定**:
+  - 状態変更の入口を `commitDocumentEdit` / `loadNewDocument` へ集約し、ビュー描画・イベント処理を `src/client/views/`、純粋状態ロジックを `src/client/state/`、シミュレーションおよび自動生成の責務を `sim*` / `autogen*` へ分離する。
+  - 外部依存を追加せず `scripts/check-code-health.mjs`（`npm run lint`）を CI へ組み込み、禁止パターンと肥大化を機械的に検知する。
+- **影響・利点**:
+  - 今後のバグ修正・UX 改善において変更対象ファイルが局所化され、人間にも AI エージェントにも見通しが良く、別箇所への意図しない副作用を起こしにくい基盤が整う。
+
+---
+
+## [1.8.0] - 2026-12-31
+
+### 変更内容
+- **選択・編集フィルタ「線路以外（`non-track`）」での路線形状編集の完全ロック**:
+  - `src/client/canvas/mapCanvas.ts` にて `selectFilter === "non-track"` 時にスロート分岐点（`junction`）・車止め（`bumper`）・ベジェ制御点ハンドルのヒットテストおよび描画を完全抑止し、ノードドラッグ（`dragMode = "node"`）へ遷移しない（マップパンのみ）よう改修。
+  - `src/client/main.ts` に `isTrackEditingLocked()` を追加し、`updateEdgeControlPoint` / `moveNodeAndEndpoints` をハードガード。`配線・設備` タブでもロック中バナー（ワンクリック解除ボタン `#btn-unlock-track-edit` 付き）を表示し、配線・制御点・駅/車庫構成の全編集 UI を無効化。ダイヤ編集や運行再生中の誤ドラッグによる路線変形を完全に防止。
+- **スジ図 SVG 上の直接編集・待避/接続提案・勾配/余裕インライン警告**:
+  - `src/client/canvas/diagramSvg.ts`・`src/client/main.ts` にて、スジ図上の選択列車各駅ハンドル（`data-drag-stop-idx`）およびスジ線（`data-drag-train-id`）の左右ドラッグによる直接時刻調整を実装。スナップ単位を `30秒` / `60秒` / `物理基準＋余裕（+10%）` から切替可能。
+  - ドラッグ中は常駐の `#diagram-preview-layer` へ `renderDiagramDragGhostHtml` で対象列車のゴーストスジのみを $O(\text{停車駅数})$ で差分描画し、`detectNetworkConflicts` を一切走らせないことで ADR-030 の高速応答を維持。ドロップ時のみ Undo 履歴積込・モデル反映・診断を実行。
+  - 同方向優等×緩行の接近・追い越し区間を自動検出する `detectOvertakeAndConnectionCandidates` と `<g id="diagram-overtake-layer">` マーカー（`待` / `接`）を追加。クリックすると提案バーを表示し、`直前駅で待避`（`applyOvertakeProposal`）または `次駅で接続`（`applyConnectionProposal`）を 1 クリック適用可能。
+  - 物理基準所要を下回る負余裕区間（`marginSec < -5`）をスジ図上へ直接強調するインライン警告（`data-margin-alert="1"`・トグル切替可）を追加。
+- **パターンダイヤ・途中駅自動補完・箱ダイヤ・Before/After 比較・`.oud` ラウンドトリップ保護の強化**:
+  - `src/core/timetable.ts` にパターングループの `2本に1本間引き`（`thinPatternGroup`）・`種別一括置換`（`replacePatternGroupClass`）・`時間帯境界整理`（`fadePatternGroupBoundaries`）を追加し、パターンダイヤ UI の登録済みグループ一覧へ操作を統合。
+  - `autoFillTrainFromStop`（`以降自動` / `時刻自動調整`）に **`番線方針（空き番線優先 / 番線固定）`**・**`手入力・SB保護`**（手入力ピン留め時刻 `manuallyPinned`・通過指定時刻・スイッチバック停車時分を保護）・**`折返し自動ペア`**（終着駅の適合未割当返り列車を同一編成へ自動連結）の各オプションを追加。
+  - `時刻表・運用` の主要サブタブ（列車ダイヤ / パターン / 箱ダイヤ）上部へ **Before / After ダイヤ案比較スナップショットバー**（`localStorage` 永続化・列車数/必要編成数/警告総数＆内訳/移動時間・輸送達成率の差分色分け・1 クリック `基準案へ差し戻す`）を追加。
+  - `箱ダイヤ` サブタブに集約サマリー（`必要編成数(ピーク)` vs `割当済稼働編成`・`未割当スジ`・`出庫欠損` / `入庫欠損`）と、1 クリックで車庫発着回送を連結補完する `addMissingDepotDeadhead` ボタンを追加。
+  - `src/core/oudia.ts` の `.oud` / `.oud2` 読込時に複数番線駅の仮番線へ `platformUncertain: true` を付与し、`auditTimetableWarnings` の `"uncertain_platform"` 警告・駅別テーブルの `未確定番線` バッジ・1 クリック `未確定番線を自動補完`（`resolveUncertainPlatforms`）を実装。
+- `tests/unit/phase3.test.ts`・`tests/e2e/sujimia.spec.ts` に単体・E2E テストを追加し、`package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.8.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-033: 「線路以外」モードの完全路線ロックと、非破壊・低負荷なスジ図直接編集＆ダイヤ案比較アーキテクチャ
+- **背景**:
+  - ダイヤ編集や運行再生中にマップ上で列車や駅を選択しようとして、分岐点やベジェ制御点を誤ってドラッグし路線形状を崩してしまう操作ミスが発生していた（特にスロート分岐点が `stationGroupId` を保持していたため従来の `non-track` フィルタをすり抜けていた）。
+  - また、テーブル編集中心のダイヤ作成では「スジ図を見ながら直感的にスジを動かす」「待避・接続を 1 クリックで試す」「改正前後を比較して悪化したら即差し戻す」「パターン本数調整や `.oud` 番線補完を安全に行う」ワークフローの効率化が求められていた。
+- **決定**:
+  - `selectFilter === "non-track"` を明示的な「路線編集ロック」状態として扱い、Canvas のノード/制御点ドラッグと `配線・設備` タブの編集操作を二層で遮断する（解除導線も明示表示）。
+  - スジ図ドラッグは常駐 `#diagram-preview-layer` の軽量ゴースト差し替えに限定し、ドラッグ中は `detectNetworkConflicts` を一切呼ばずドロップ時に一括コミット＋Undo 登録することで ADR-030 の描画・診断性能を厳守する。
+  - パターン間引き・種別置換・自動補完の手入力/SB保護・Before/After スナップショット差し戻し・`.oud` 未確定番線明示はいずれも既存の非破壊編集ポリシー（編集をブロックせず警告＋Undo/ロールバック可能）と完全整合させる。
+
+---
+
+## [1.7.0] - 2026-12-31
+
+### 変更内容
+- **途中駅の折り返し線（2 面 3 線中線）および途中駅渡り線（シーサス）の自動生成と通常運行での活用**:
+  - `src/core/autogen.ts` において、10〜30 駅の大都市圏自動生成路線に複数の途中駅折返し中線（2 面 3 線・双方向中線ホーム）を配置し、標準 8 駅・大都市圏双方の主要途中駅（4〜5 番線駅）の外側スロートへ実シーサスクロッシング（両渡り線・`R >= 165m`）を追加。
+  - 通常自動生成ダイヤ（`autoGenerateTimetable` / `autoGenerateUrbanDenseTimetable`）でも途中駅の折返し中線を積極的に使用する区間普通列車（`区間普通 ... 中線折返し` / `中線始発`）を自動生成するよう拡張。非常時の山切り折返しだけでなく通常運行のダイヤ表現を充実化（`fatal=0`・重複留置 0・運用ワープ 0）。
+- **特定列車手動操作・指令 UI の直感化（「4 ブロック構成」＋戻し忘れ防止・段階的ガードレール・ハザード可視化）**:
+  - `src/core/types.ts`・`src/core/simulation.ts` に `ManualDriveMode`（`auto` / `manual_route` / `non_block`）・`ManualOperationScope`（`train` / `until_turnback` / `next_station` / `timed`）、および一括解除アクション（`SET_TRAIN_MANUAL_DRIVE_MODE` / `CLEAR_ALL_NON_BLOCK` / `REVERT_ALL_MANUAL_TO_AUTO`）とハザード算出関数 `computeTrainManualHazardOverlay` を追加。
+  - 状態優先順位を `無閉塞 / 手動進路` > `指令の抑止・延発` > `合流ベース自動待避 (ADR-029)` > `通常スジ追従` として一貫適用。`non_block` への切替には「`閉塞信号無視・衝突リスクあり`」の明示確認と **25 km/h 以下または停車中** の段階的ガードレールを強制し、時限満了・次駅到着・折返し到達時は自動で `AUTO` 復帰して `[自動復帰]` ログとトースト通知を出力（自動復帰時は `autoOvertakeBypassUntilSec` も同時にクリア）。
+  - `src/client/main.ts`・`src/client/styles/main.css` にて選択列車指令カードを **4 ブロック構成**（`① 発車・停止系 [延発 +1/+2/+3/+5分・抑止/解除・先駅抑止]` / `② 停車・通過系 [臨時停車・臨時通過・ライブ番線変更]` / `③ 運転モード・保安装置 [AUTO / 手動進路 / 無閉塞 25k・スコープ・時限・段階的確認パネル・自由運転/エンド交換/周辺分岐器・信号機]` / `④ ダイヤ変更・山切り・運用整理 [先駅山切り・引継ぎ/新規折返し・待避・先発・差替・全運休]`）へ整理。
+  - トップバーに常駐する手動介入件数ボタン（`手動: N本（無閉塞 M）`）と運行整理上部の集約バー（対象列車チップ・個別 `AUTO復帰`・`無閉塞のみ一括解除`・`全自動復帰`）を追加し、戻し忘れを防止。手動モード切替時は `invalidateAnalysisCache()` を呼ばず高速応答を維持。
+  - `src/client/canvas/mapCanvas.ts` に手動進路の予定経路（琥珀破線）・無閉塞 25km/h 注意区間（黄帯）・前方在線／不通危険区間（赤斜線ハッチング＋`⚠ 在線:...` バッジ）・列車上部の `⚠ 前方在線あり（衝突注意）` 警告バナーを追加し、手動介入中列車の `[無閉塞 ...]` / `[手動進路 ...]` バッジを常時表示。
+  - `src/client/canvas/diagramSvg.ts` の動的層に手動介入中列車の `[無閉塞:...]` / `[手動進路]` ラベルおよび右上サマリー凡例（`手動介入中: X本`）を追加。
+- `tests/unit/phase5.test.ts`（途中駅 3 線折返し・渡り線・通常運行区間普通）・`tests/unit/dispatch-ops.test.ts`（手動進路/無閉塞ガードレール・25km/h 赤信号通過・時限＆次駅到着自動復帰・一括解除・ハザードオーバーレイ）・`tests/e2e/sujimia.spec.ts`（4 ブロック指令パネル・ガードレール・トップバー件数・一括解除 E2E）を追加。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.7.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-032: 途中駅折返し中線の通常運用活用と 4 ブロック特定列車手動操作・戻し忘れ防止アーキテクチャ
+- **背景**:
+  - 途中駅での折返し運転（山切りや区間運転）を自然に行うには、両端ターミナルだけでなく途中駅にも 2 面 3 線の中線や渡り線をあらかじめ備え、平常ダイヤでも活用されている配線構造が望ましい。
+  - また、特定列車の手動介入（手動進路・無閉塞運転）は便利である一方、UI が散在すると「どの列車を手動にしたか分からない」「無閉塞のまま戻し忘れる」「危険な操作を誤爆する」リスクが高い。
+- **決定**:
+  - 自動生成ネットワークで途中駅の 2 面 3 線折返し駅と主要途中駅シーサス渡り線を標準装備し、自動ダイヤ生成でも中線発着の区間普通を組み込む。
+  - 選択列車の指令カードを「発車・停止 / 停車・通過 / 運転モード・保安 / ダイヤ変更」の 4 ブロックへ構造化し、手動モードへ有効スコープ（`列車全体 / 次折返まで / 次駅着まで / 時限`）と自動復帰を標準装備する。
+  - 危険度の高い無閉塞運転は即ブロックせず「低速・停車条件＋インライン警告確認」の段階的ガードレールで実行可能にしつつ、トップバー件数ボタン・集約一括解除バー・マップ上ハザードハッチング・スジ図バッジで全画面から介入状態を一目で把握・即時解除できるようにする。
+
+---
+
+## [1.6.0] - 2026-12-31
+
+### 変更内容
+- **過密・多駅自動生成ダイヤの 11:30 頃途切れバグの修正**:
+  - `src/core/autogen.ts` (`autoGenerateUrbanDenseTimetable`) において、FIFO 先頭編成のみを評価し、待機中に他列車が同一ホームを予約すると全イベントが永久失敗して 11:30 頃からダイヤが途切れるデッドロックを解消。
+  - 全待機編成の優先度順評価、`getNextOtherBookingOnPlatform` によるホーム占有衝突の事前回避、日中余剰編成の車庫一時入庫→夕ラッシュ再出庫（`tryMiddayReturnToDepot`）を導入し、16〜30 駅過密設定でも始発 05 時台〜終電 22/23 時台まで連続運行（`fatal=0`）を実現。
+- **山切り時の逆走・ワープ根本防止および物理不変条件の徹底**:
+  - `src/core/simulation.ts` に `isPhysicallyConnectedTransition`・`findForwardContinuationPath`・`reconcileTrainLegPathsAfterEdit` を導入。走行中の `SHORT_TURN` / `EXTRA_STOP` / `SKIP_STOP` / `CHANGE_PLATFORM_LIVE` 時に現在エッジ・進行方向からの物理連続前方経路を検証し、すでに通過・発車済みの駅への山切りや不連続経路への変更を拒否。
+  - `stepSimulation` 内で走行中のエッジ途中での `edgeReversed` 反転・非接続エッジ遷移・駅到達時の遠距離座標スナップを禁止し、構造的に列車ワープが発生しないよう強化。
+  - `src/client/main.ts` のクイック「山切り」ボタンも必ず現在位置より先の最寄り折返し可能駅を対象とするよう修正。
+- **先の駅での抑止予約・折り返し駅指定・折り返し後の運用割当（既存運用引継ぎ／新規列車作成）**:
+  - `DispatchAction` に `HOLD_AT_STATION` / `CANCEL_HOLD_AT_STATION` / 拡張 `SHORT_TURN`（`stopIndex`・`assignment`） / `ASSIGN_TURNBACK_DUTY` を追加。
+  - 駅到着時に自動で停止・抑止する先駅抑止予約、および折り返し駅到着後の編成に「本来別編成が担う予定だった既存未発車列車を出発番線自動変更付きで引き継ぐ（`takeover`）」または「新規折返し列車を作成して充当する（`create_new`）」運用割当を実装。
+- **線区不通時などの手動特殊運転（進行方向反転・自動 25km/h 制限・無閉塞・手動信号/分岐器）**:
+  - `TOGGLE_MANUAL_MODE`・`MANUAL_REVERSE_DIRECTION`（停車中のみ同一座標・無ワープのエンド交換）・`MANUAL_DRIVE_COMMAND`（手動発車/停止）・`TOGGLE_SIGNAL_OVERRIDE`（無閉塞運転）・`SET_MANUAL_SIGNAL`（`auto` / `R` / `YY` / `G`）・`SET_MANUAL_SWITCH`（在線インターロック付き手動開通方向指定）を実装。
+  - 退行運転および信号無視（無閉塞運転）時は自動で **25 km/h** 制限（不通エッジからの退行脱出時は **15 km/h**）を適用し、退行で前駅ホームへ戻ると自動停止・帰着記録（`manualArrivedNodeId`）してそのまま折返し運用を割当可能。
+  - `src/client/canvas/mapCanvas.ts` に `[手動]` / `[退行]` 列車バッジ、手動信号 `M` バッジ、手動分岐器鎖錠の琥珀色矢印オーバーレイを追加。
+- **マップ選択連動の自動スクロールと運行整理パネルのスクロール位置維持**:
+  - マップ上で列車を選択した際に `スジ図`（対象列車スジ＋現在時刻付近）および `運行整理`（対象列車行）へ自動スクロール。
+  - `運行整理` の 350ms 再生更新を軽量インプレース更新（`updateDispatchLiveCells`）化し、ボタン操作や再生中も `.dispatch-table-wrap` のスクロール位置がトップへ戻らないよう `preservePanelScrollAndFocus`（マイクロタスク復元ガード付き）と専用スクロール領域を整備。
+- `tests/unit/phase5.test.ts`（30 駅過密 06〜21 時台連続運行検証）・`tests/unit/dispatch-ops.test.ts`（新規: ワープ防止・先駅抑止・折返し引継ぎ/新規作成・手動退行 25km/h・手動信号/分岐器）・`tests/e2e/sujimia.spec.ts`（詳細整理カード・スクロール保持 E2E）を追加。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.6.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-031: 構造的ワープ防止不変条件・折返し運用再割当・手動特殊運転（退行 25km/h 制限）の設計
+- **背景**:
+  - 従来の「山切り」はグラフ先頭の折返し駅を機械的に選択し、走行中の列車でも `effectiveStops` を切り詰めて経路を最初から引き直していたため、現在エッジ上で突然逆向きになり別線路へワープする非現実的な挙動が発生していた。
+  - また、実運転整理では「先の駅で抑止する」「折返し駅で別編成予定の列車を番線変更して引き継ぐ／臨時折返し列車を作る」「駅間進出後に前方不通となった際、手動で信号・分岐・エンド交換を行い 25km/h 以下の退行運転で前駅へ戻る」といった柔軟な指令操作が求められる。
+- **決定**:
+  - 全経路遷移に `isPhysicallyConnectedTransition` と `findForwardContinuationPath` を強制し、物理的に前方から連続到達できないライブ編集は必ず拒否する。
+  - 逆走が必要な異常時は自動運行のワープではなく、停車確認→無ワープのエンド交換（`reverseTrainInPlace`）→自動 25km/h 速度制限付き手動運転＋手動信号/分岐鎖錠（在線インターロック付き）という現実の鉄道手順として明示的にモデル化する。
+  - 運行整理パネルの再生更新は構造変化がない限りセル値のみを書き換え、詳細操作カード＋独立スクロールテーブルにより操作時のスクロール戻りを根本解消する。
+
+---
+
+## [1.5.0] - 2026-12-31
+
+### 変更内容
+- **マップ設定の小数サイズ入力エラー修正**:
+  - `#map-setup-modal` のサイズプリセット `100x62` で縦幅が小数 `62.5` に設定され HTML5 の `step="1"` 整数検証に引っかかっていた不具合を修正し、`42×26`・`70×44`・`100×62` のすべてを整数 km プリセットへ統一。`generateProceduralDemandMap` も明示指定された `heightMeters` を厳密に保持するよう更新。
+- **自動生成路線の全面改修（固有地名・多様な本線線形・ターミナル両渡り折返し・両スロート車庫接続・端ホーム支線）**:
+  - `src/core/demand.ts` に 60 種の地名接頭辞×14 種の接尾辞（840 通り以上）と `generateUniqueTownName` / `sampleCorridorSpine` を追加し、30 駅生成時でも `新駅15` 等の機械的な駅名が発生しないように修正。
+  - シードに応じて 5 種類の本線線形（斜め右上り・斜め右下り・J字北曲がり・逆J字南曲がり・緩やかな S 字）を自動生成するよう多様化し、駅向き（`orientationRad`）も最大 `±68°` まで線形に沿って自然配置（既定の基準シード `20261230` 8 駅のみ回帰互換の東西線形を維持）。
+  - 10〜30 駅向けの簡易生成関数を廃止し、標準〜30 駅を単一の `autoGenerateTrackNetwork` へ統合。全 3 番線以上の駅にスロート分岐を整備し、両端ターミナル外側に実シーサスクロッシング（両渡り線）を設置＋シーサス外側サブエッジのみに信号を配置することで、ターミナル全番線での折返しを完全可能化。両端車庫（`depot-west` / `depot-east`、大都市圏は各 16 線）も上下両スロートへ双方向接続。
+  - 支線生成を 1〜2 本・各 1〜3 駅へ拡充。ハブ駅は 5 番線構成とし、中央番線ではなく**端のホーム（1 番線または最終番線）**を支線専用端ホームとして外側法線側へ分岐させ、`findCrossingWithParams` により本線・他エッジとの平面交差ゼロかつ適正駅間距離（2.4〜4.2 km）・`R >= 160m` を保証。
+- **都市高頻度ダイヤ（`urban-dense`）の車庫出入場・循環運用化**:
+  - 車庫を使わずターミナル同一番線に編成が重複留置されていた問題を解消。`depot-west` / `depot-east` の個別留置番線から `出庫回送` → 両端ターミナル全番線での交互折返し循環 → `入庫回送` まで一貫運用するフリートスケジューラへ刷新し、複数駅支線シャトルも自動生成（`fatal=0`・重複留置 0・運用ワープ 0・収支不整合 0）。
+- **大量列車時のタブ切替タイムラグ根本解消**:
+  - `src/core/topology.ts` (`detectNetworkConflicts`): 平面交差ペア・区間経路・複数経路判定を `WeakMap` キャッシュ化し、単線区間衝突・番線占有重複・平面交差通過チェックを O(N²) 入れ子ループからバケット化＋スイープライン / 2 ポインタ O(N log N) へ高速化（30 駅高頻度テストを 29.7 秒→約 6.5 秒、競合診断単体を数十 ms 以下へ短縮）。
+  - `src/core/timetable.ts` (`computeTrainLegMargins` / `auditTimetableWarnings`): 区間物理所要時間の `WeakMap` キャッシュを追加。
+  - `src/client/main.ts`: タブ切替・ワークフロー切替・サブタブ切替・列車選択のみの操作から `invalidateAnalysisCache()` を撤去（`refreshSelectedHighlightOnly()` へ分離）し、`auditTimetableWarnings` / `getTrainsetDuties` もキャッシュ化。遅延描画をダブル `requestAnimationFrame` 化して「読み込み中…」を確実に描画したうえで、列車一覧テーブル・スジ図 SVG をイベント委譲＋120 行チャンク描画へ移行。
+- `tests/unit/phase5.test.ts`（固有駅名・両端折返し到達性・車庫出入場/重複留置ゼロ・端ホーム非交差支線・線形多様性・診断性能テスト）および `tests/e2e/sujimia.spec.ts`（マップ設定整数プリセット検証）を追加。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.5.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-030: 自動生成トポロジの一本化・端ホーム支線配線・O(N log N) 競合診断およびキャッシュ分離
+- **背景**:
+  - 10〜30 駅の大規模都市圏生成が別実装の簡易直線ジェネレータだったため、スロート分岐・両渡り線・支線が欠落し、ターミナル折返し不能や車庫未使用によるターミナル重複留置、`新駅N` 乱立を招いていた。
+  - また、タブ切替や列車選択のたびに `invalidateAnalysisCache()` が分析キャッシュを破棄し、`detectNetworkConflicts` 内の O(M²) 入れ子ループ（240 列車×30 駅で数億回反復）が同期実行されていたことが、タイムラグの根本原因だった。
+- **決定**:
+  - 標準 8 駅〜30 駅すべてを統一 `autoGenerateTrackNetwork` で生成し、シード別の多様な本線曲線（斜め・J字・S字）、端ホーム接続の非交差複数駅支線、両端シーサス＋両スロート接続車庫、および車庫ベース循環ダイヤを標準仕様とする。
+  - `detectNetworkConflicts` / `auditTimetableWarnings` を `WeakMap` キャッシュ＋スイープライン O(N log N) へ書き換え、UI 側もデータ変更と単なる選択・タブ切替のキャッシュ無効化を厳密に分離し、ダブル rAF 遅延描画とイベント委譲・チャンク描画を併用する。
+- **影響・利点**:
+  - 任意規模の自動生成マップがそのまま現実的な折返し・車庫出入場・支線運行に対応し、200〜300 本規模のダイヤでもタブ切替や列車選択が瞬時に応答する。
+
+---
+
+## [1.4.0] - 2026-12-31
+
+### 変更内容
+- **停止位置目標ノード（`stop_marker`）と入換・スイッチバック柔軟化**:
+  - `TrackNodeKind` に `"stop_marker"` を追加し、`placeStopMarkerOnEdge` / `deleteStopMarkerNode` を実装。信号設置と同じ要領で線路上をクリックして先頭車両の停止位置目標を設置でき、削除時は分割された前後エッジを 1 本へ復元（既存信号も再マップ保持）。
+  - `computeRoutePathWithWaypoints` で経由地での進行方向反転を検出し `switchbackAtStart: true` を自動付与、`applyInPlacePlatformTurnback` をホーム以外の停止位置目標・引上線での折返しに対応させ、正雀駅型の「前進→停止目標で折返し→逆方向へ入庫」ダイヤをダミー駅なしで実現。
+  - `createCustomTrainSchedule` および列車追加フォームに任意の `入換・SB停車秒`（`switchbackDwellSec`）を追加（既定は停目 30 秒・駅 90 秒、5〜600 秒で柔軟に設定可能）。
+- **時刻表＋線路合流に基づく自動待避判定と手動「待避」チェック撤去**:
+  - `stepSimulation` 内の `findPendingScheduledOvertaker` により、同一駅で自列車より先に発車・通過予定かつ同一の合流先線路（ホーム外共通エッジ）へ向かう未通過列車をすべて自動検出し、2 列車連続通過待ち等でも取りこぼしなく自動待避するように改修。
+  - 指令画面の `抑止解除` / `先発順序` 時は一時バイパス（`autoOvertakeBypassUntilSec`）で手動運転整理を優先。これに伴い、時刻表編集テーブルの手動 `待避` チェックボックス列を廃止。
+- **別ウィンドウ / PiP 再表示不能バグの修正**:
+  - `PopoutManager` の `returnPopout` を冪等化し、`pagehide` / `beforeunload` / `unload` 発火時に `document.adoptNode` で子ウィンドウから親ドキュメントへ DOM を確実に戻すよう修正。`SujimiaApp` 側も要素参照キャッシュ（`viewElements`）と `#view-parking` への再接続により、閉じるボタン押下後も何度でも再表示・再分離できるよう修正。
+- **大量列車時のタブ切替タイムラグ解消**:
+  - `computeRoutePathWithWaypoints`（経由地なし経路）を `WeakMap` キャッシュ化。
+  - 列車数 25 本以上の状態でスジ図・時刻表・運行整理へ切り替える際、先に「読み込み中…」プレースホルダーを即時表示して `requestAnimationFrame` で遅延描画する方式を導入し、タブ遷移時の画面フリーズを解消。
+- `tests/unit/switchback.test.ts`（停止目標設置/削除・正雀型入換・2列車連続自動待避）・`tests/unit/popout.test.ts`（新規）・`tests/e2e/sujimia.spec.ts`（停止目標ツール・待避列非表示・別窓開閉/再表示往復）を追加・更新。
+- `package.json`・`worker/index.ts`・`docs/web-ui/design.md` を `1.4.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-029: 停止位置目標ノードの導入と「待避／接続待ち」チェックの時刻表・合流自動判定への一本化
+- **背景**:
+  - 阪急正雀駅のような「本線側へ一定距離前進したのち折返して車庫へ入る」入換では、旅客ホームを持たない先頭車両の停止位置のみを表すノードが必要だった。
+  - 一方、ダイヤ作成ソフト（OuDia 等）は時刻表の着発時刻の前後関係のみで待避・緩急接続を表現しており、手動の「待避」チェックボックス方式では「2 列車連続の通過待ち」や「接続待ち」との二重管理・設定漏れが起きやすい課題があった。
+- **決定**:
+  - 線路エッジ上に信号機と同じ手順で配置・削除できる `stop_marker` ノードを導入し、入換・スイッチバック経由地として扱えるようにする。
+  - 手動の `待避` チェックボックス（および同種の `接続待ち` チェックボックス追加）は廃止し、時刻表の着発・通過時刻と「先で同一線路へ合流するか」のトポロジ情報から運行エンジンが自動判定する方式へ一本化する。異常時や先発変更は指令画面の `先発順序` / `抑止解除` で上書き可能とする。
+- **影響・利点**:
+  - 2 列車以上の連続通過待ちや複々線（非合流）での独立発車が設定レスで正確に動作し、UI の編集項目も簡潔になる。
+
+---
+
+## [1.3.0] - 2026-12-31
+
+### 変更内容
+- **スイッチバック（特殊運行形態）対応**:
+  - `TrainStop.switchback?`・`RoutePathEdge.switchbackAtStart?`・`computeRoutePathWithWaypoints` での折返しペナルティ付き自動フォールバック（`allowSwitchback: true`）を実装。
+  - `createCustomTrainSchedule` でスイッチバック駅を自動検出し、`pass: false, turnback: true, switchback: true`・最小停車 `90s` を設定。`updateTrainStopTimes` でも通過化を防止。
+  - `applyInPlacePlatformTurnback` で同一エッジ逆走退出（単線・Z型スイッチバック）に対応し、スジ図に `⇄` マーカー、時刻表に `[SB⇄]` バッジ、`配線・設備` に `折返し／スイッチバック可能駅` トグルを追加。
+- **Phase 4（ウィンドウ分離・マルチディスプレイ）**:
+  - `src/client/popoutManager.ts`（新規）: DOM ポータル方式による別ウィンドウ分離（`popup`）および Document Picture-in-Picture（`pip`・対応ブラウザのみ）を実装。親子連動クローズ、子ウィンドウのリサイズ追従、戻す／前面へプレースホルダー表示、クロスレルム安全な `tagName` 判定を導入。
+- **Phase 5（カスタム需要・大規模・過密化・圧縮保存）**:
+  - `DemandField` にパラメトリック表現（`nuclei?`, `terrainStrength?`, `terrainEdits?`, `parametricOnly?`）を追加し、`createBlankDemandMap` / `addOrUpdateDemandNucleus` / `removeDemandNucleus` / `applyTerrainBrush` を実装。`mapCanvas.ts` の `fieldCanvas` キャッシュをオブジェクト参照/`WeakMap` ベースへ刷新。
+  - `#btn-map-setup` / `#map-setup-modal`（42×26 / 70×44 / 100×62.5km / カスタム、ランダム・カスタム・白紙、駅数 0/8/16/24/30＋複々線、標準/都市部高頻度日中8分ダイヤ）と `需要編集` ツールを追加。
+  - `.tnet` のパラメトリック省略保存（`TNET_MAX_BYTES = 4MB` / 圧縮上限 `512KB`）および `worker/routes/routes.ts` での D1 `gz:`（gzip + base64）透過圧縮・展開を実装。
+- **Phase 6（運転整理・スジ図3色・評価レポート・乗務員・OuDia互換）**:
+  - スジ図 `#diagram-dynamic-layer` に遅延（`>20s`）・抑止・故障列車の予測スジ（橙破線 `#d97706`）を描画し、マップの線区不通ハイライトを `#be185d` へ強化。
+  - 運行整理アクション 4 種（`EXTRA_STOP` / `SKIP_STOP` / `DELAY_DEPARTURE` / `CHANGE_PLATFORM_LIVE` + 不可理由ツールチップ `canChangePlatformLive`）、接続待ち（`connectionWait`）、混雑率推定・ラベル表示、支障シード再現、時刻ジャンプ（`fastForwardSimulationTo`）とスナップショット巻戻し（最大20件）、運行評価レポート（`#report-modal`）を追加。
+  - `src/core/crew.ts`（新規・既定 OFF 警告専用）および `src/core/oudia.ts`（新規・`.oud`/`.oud2` インポート・エクスポート）を実装。
+- `tests/unit/switchback.test.ts`・`tests/unit/phase5.test.ts`・`tests/unit/phase6.test.ts`（新規）、`tests/integration/routes.test.ts`（D1 `gz:` 往復）、`tests/e2e/sujimia.spec.ts`（Phase 4–6）を追加。
+- `package.json`・`worker/index.ts`・`docs/records/ROADMAP.md` を `1.3.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-026: スイッチバック折返しの明示フラグと通過禁止保証
+- **背景**: 折返し可能駅や単線・Z型配線で進行方向反転を伴う運行経路に対応するため、経路探索と物理シミュレーション・時刻表編集の整合を保つ必要があった。
+- **決定**: 探索時に `+2500m` の折返しペナルティ付きフォールバック（`allowSwitchback`）でスイッチバック経路を自動検出し、`TrainStop.switchback` で通過不可・最小停車90秒を強制する。
+
+#### ADR-027: 大規模カスタム需要のパラメトリック `.tnet` と D1 `gz:` 透過圧縮
+- **背景**: Phase 0 ベンチマークで 30駅・300本時の非圧縮 JSON が `1367.7 KB`（gzip `108.9 KB`）と旧 `512 KB` 上限を超過した。
+- **決定**: `.tnet` JSON 保存時に `nuclei` を持つ `demandField` の 3 グリッド配列を省略して読込時に再構築する。加えて Workers API（D1 保存時）で 200 KB 超のペイロードを `gz:<base64>` として gzip 圧縮保存（上限: 圧縮後 512 KB / 展開後 4 MB）し、互換性と容量余裕を両立する。
+
+#### ADR-028: 予測スジ3色化・Phase 6 運行整理拡張・乗務員警告モード（既定OFF）・OuDia 互換
+- **背景**: 現実の運転整理に近い体験と既存ダイヤ作成ソフト（OuDia 系）との相互運用を提供しつつ、スジミアの「警告と禁止を分ける」「ゼロ依存軽量」原則を維持する必要がある。
+- **決定**: 予測スジは動的層へ橙破線で追加描画し、乗務員運用は抑止せず警告のみ（既定 OFF）、`.oud`/`.oud2` は追加依存なしの純粋 TypeScript パーサ／エクスポータとして実装する。
+
+---
+
+## [1.2.0] - 2026-12-31
+
+### 変更内容
+- **Phase 3（ダイヤ編集の抜本的効率化）**:
+  - **パターンダイヤ**（`src/core/timetable.ts`, `src/client/canvas/diagramSvg.ts`, `src/client/main.ts`）: `TrainSchedule.patternGroupId?` と `PatternTimetableRule` を追加し、周期・時間帯プリセット（朝ラッシュ/日中/夕ラッシュ/終日）・往復同時展開からプレビュー生成（スジ図上 `#diagram-preview-layer` に半透明破線表示）→ 一括展開/同一ID再展開による修正 → グループ削除と概算必要編成数算出を実装。
+  - **連続入力・一括操作・余裕時分可視化**: `tryParseTimeToSec` をテンキー 4 桁（`0730`）・6 桁（`073015`）対応へ拡張し、時刻セルでの `Enter` キーによる次駅同名セル自動移動を実装。列車一覧に複数選択チェックボックスと一括操作バー（`±シフト`・`コピー/貼付`・`N分間隔×M回複製`・`一括削除`）、駅別発着時刻テーブルに物理基準時分ベースの `余裕` 列を追加。
+  - **リアルタイム診断（編集を止めない警告）**: `auditTimetableWarnings`（$O(N \log N)$）を実装し、時隔不足（`<120s`）・番線競合・最小折返し不足/時刻逆転・運用駅/番線不一致・物理所要時間不足を折りたたみ診断バーで通知。
+  - **駅時刻表 & CSV/印刷**: `buildStationTimetable` / `exportStationTimetableCsv`（UTF-8 BOM 付き）と `駅時刻表` サブタブ（発車標風「次の発車」ストリップ、方面別/時別一覧表、CSV 出力、`@media print` 印刷/PDF CSS）を追加。
+  - **運用表（箱ダイヤ）**: `src/client/canvas/boxDutySvg.ts` を新規追加し、`03:00–26:00` 帯グラフ SVG・運用警告強調・クイック編成付替・未割当スジ 1 クリック割当を実装。
+- `tests/unit/phase3.test.ts`（新規）および `tests/e2e/sujimia.spec.ts` に Phase 3 検証テストを追加。
+- `package.json`・`worker/index.ts`・`docs/records/ROADMAP.md`・`docs/web-ui/design.md` を `1.2.0` に同期。
+
+### 設計決定 (ADR)
+
+#### ADR-025: パターンダイヤの差分非破壊モデル・テンキー連続入力・$O(N \log N)$ 診断と駅時刻表/箱ダイヤ
+- **背景**: ROADMAP Phase 3 として、本数の多いダイヤ作成の手間を大幅に減らしつつ、OuDia 水準の確認・編集・出力機能（パターンプレビュー、一括操作、警告、駅時刻表、箱ダイヤ、余裕時分）を統合する必要があった。
+- **決定**:
+  - `.tnet` v1 後方互換を保つため `patternGroupId?` を省略可能フィールドとして追加し、パターン展開は同一 ID での差し替え更新・一括削除を可能とする。複製列車は編成重複を避けるため既定で未割当スジとする。
+  - `auditTimetableWarnings` は駅/方向別・番線別・編成別にグルーピング＋ソートした $O(N \log N)$ 実装とし、編集自体は禁止せず警告のみとする（OuDia の自由度方針）。
+  - 駅時刻表は発車標風表示＋CSV（BOM付）＋`@media print` 専用 CSS で追加依存なしに印刷/PDF 保存へ対応する。
+- **影響・利点**:
+  - パターン展開と一括操作・テンキー連続入力によりダイヤ作成速度が大幅に向上し、Phase 5 のパターン式自動生成へ直接接続できる部品が整った。
+
+---
+
 ## [1.1.0] - 2026-12-31
 
 ### 変更内容

@@ -1,8 +1,22 @@
 import {
+  formatManualScopeLabel,
+  getTrainEffectiveManualMode,
+} from "../../core/simulation";
+import { computeTrainLegMargins } from "../../core/timetable";
+import {
   getNodeGroupId,
   getStationDisplayGroups,
 } from "../../core/topology";
-import type { NetworkConflict, SimulationState, Timetable, TrackGraph, TrainRuntimeState } from "../../core/types";
+import type {
+  NetworkConflict,
+  OvertakeConnectionCandidate,
+  SimulationState,
+  Timetable,
+  TrackGraph,
+  TrainRuntimeState,
+  TrainSchedule,
+  TrainStop,
+} from "../../core/types";
 import { escapeHtml, formatHm, trainClassColor } from "../format";
 
 export type StationDisplayGroup = ReturnType<typeof getStationDisplayGroups>[number];
@@ -135,6 +149,14 @@ export interface DiagramRenderParams {
   lineMode?: string;
   /** 任意の時間帯フィルタ（未指定時は timetable.startSec〜endSec） */
   viewRange?: { minT: number; maxT: number };
+  /** パターンダイヤプレビュー用の仮想列車群（半透明破線で重ね描き） */
+  previewTrains?: TrainSchedule[];
+  /** 勾配・余裕マイナス区間のインライン警告表示（既定 true） */
+  showMarginAlerts?: boolean;
+  /** 待避・緩急接続候補ハイライト一覧 */
+  overtakeCandidates?: OvertakeConnectionCandidate[];
+  /** 選択中の待避・接続候補ID */
+  selectedOvertakeCandidateId?: string | null;
 }
 
 interface PlacedRow {
@@ -289,8 +311,10 @@ function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutCo
   };
 }
 
-function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable): string[] {
+function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable, simNowSec?: number): string[] {
   const {
+    width,
+    margin,
     minT,
     maxT,
     yBySectionGroup,
@@ -305,14 +329,19 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable)
   const padSec = 300;
   const cullMin = minT - padSec;
   const cullMax = maxT + padSec;
+  let manualRouteCount = 0;
+  let nonBlockCount = 0;
 
   for (const train of timetable.trains) {
     if (train.isSpare || train.stops.length < 2) continue;
     const rt = runtimeByTrainId.get(train.id);
     if (!rt) continue;
+    const effMode = !rt.cancelled && rt.status !== "returned" ? getTrainEffectiveManualMode(rt) : "auto";
+    if (effMode === "non_block") nonBlockCount++;
+    else if (effMode === "manual_route") manualRouteCount++;
     const hasShortTurn = Boolean(rt.shortTurnNodeId);
     const hasTrail = rt.actualTrail.length >= 2;
-    if (!hasShortTurn && !hasTrail) continue;
+    if (!hasShortTurn && !hasTrail && effMode === "auto") continue;
 
     const isCancelled = rt.cancelled;
     const isConflict = conflictTrainIds.has(train.id);
@@ -382,17 +411,172 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable)
         }
       }
     }
+
+    // 予測スジ（3色スジ: 計画=細線 / 実績=太線 / 予測=橙点線）
+    if (
+      !rt.cancelled &&
+      rt.status !== "returned" &&
+      (rt.delaySec > 20 || rt.heldByUser || rt.faulted) &&
+      rt.effectiveStops.length >= 2
+    ) {
+      const predDelay = rt.heldByUser || rt.faulted ? Math.max(rt.delaySec, 120) : rt.delaySec;
+      const startIdx = Math.max(0, Math.min(rt.currentStopIndex, rt.effectiveStops.length - 1));
+      let curPredSeg: { secId: string; pts: string[] } | null = null;
+      const predSegs: Array<{ pts: string[] }> = [];
+      for (let i = startIdx; i < rt.effectiveStops.length - 1; i++) {
+        const sA = rt.effectiveStops[i];
+        const sB = rt.effectiveStops[i + 1];
+        const tA = Math.max(ctx.minT - 300, sA.departureSec + predDelay * Math.pow(0.92, i - startIdx));
+        const tB = Math.max(tA + 10, sB.arrivalSec + predDelay * Math.pow(0.92, i - startIdx + 1));
+        if (tB < cullMin || tA > cullMax) {
+          curPredSeg = null;
+          continue;
+        }
+        const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+        const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          curPredSeg = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          curPredSeg = null;
+          continue;
+        }
+        if (!curPredSeg || curPredSeg.secId !== secId) {
+          curPredSeg = { secId, pts: [`${tx(tA).toFixed(1)},${yA.toFixed(1)}`] };
+          predSegs.push(curPredSeg);
+        }
+        curPredSeg.pts.push(`${tx(tB).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const ps of predSegs) {
+        if (ps.pts.length >= 2) {
+          parts.push(
+            `<polyline points="${ps.pts.join(" ")}" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="3,2" opacity="0.88" data-predicted-train-id="${escapeHtml(train.id)}"/>`,
+          );
+        }
+      }
+    }
+
+    // 手動進路・無閉塞モードの動的バッジ（スジ図上でもモード状態を即時可視化）
+    if (effMode !== "auto") {
+      const anchorPt = rt.actualTrail[rt.actualTrail.length - 1];
+      const anchorStop = rt.effectiveStops[Math.min(rt.currentStopIndex, rt.effectiveStops.length - 1)];
+      const badgeT = simNowSec ?? anchorPt?.timeSec ?? anchorStop?.departureSec;
+      const anchorNodeId = anchorPt?.nodeId ?? anchorStop?.nodeId;
+      if (badgeT !== undefined && badgeT >= cullMin && badgeT <= cullMax && anchorNodeId) {
+        const gId = nodeGroupById.get(anchorNodeId) ?? anchorNodeId;
+        const yPos = rowYByGroupFallback.get(gId);
+        if (yPos !== undefined) {
+          const bx = tx(badgeT);
+          const scopeShort = formatManualScopeLabel(rt.manualScope, rt.manualOverrideUntilSec, simNowSec);
+          const badgeTxt = effMode === "non_block" ? `${train.number}[無閉塞:${scopeShort}]` : `${train.number}[手動進路]`;
+          const fillCol = effMode === "non_block" ? "#b91c1c" : "#b45309";
+          const bw = Math.max(54, badgeTxt.length * 5.6 + 8);
+          parts.push(
+            `<g data-manual-badge-train-id="${escapeHtml(train.id)}"><rect x="${(bx + 3).toFixed(1)}" y="${(yPos - 13).toFixed(1)}" width="${bw.toFixed(1)}" height="12" rx="2" fill="${fillCol}" opacity="0.94"/><text x="${(bx + 6).toFixed(1)}" y="${(yPos - 4).toFixed(1)}" font-size="8" font-weight="bold" fill="#ffffff" font-family="monospace">${escapeHtml(badgeTxt)}</text></g>`,
+          );
+        }
+      }
+    }
+  }
+
+  if (manualRouteCount > 0 || nonBlockCount > 0) {
+    const legendTxt = `手動介入中: ${manualRouteCount + nonBlockCount}本（手動進路 ${manualRouteCount} / 無閉塞 ${nonBlockCount}）`;
+    const lx = Math.max(margin.left + 8, width - margin.right - 230);
+    parts.push(
+      `<g data-manual-legend="1"><rect x="${lx.toFixed(1)}" y="${(margin.top + 3).toFixed(1)}" width="224" height="16" rx="2" fill="${nonBlockCount > 0 ? "#fef2f2" : "#fffbeb"}" stroke="${nonBlockCount > 0 ? "#b91c1c" : "#b45309"}" stroke-width="1"/><text x="${(lx + 6).toFixed(1)}" y="${(margin.top + 14).toFixed(1)}" font-size="9.5" font-weight="bold" fill="${nonBlockCount > 0 ? "#991b1b" : "#92400e"}">${escapeHtml(legendTxt)}</text></g>`,
+    );
   }
   return parts;
 }
 
 /**
- * 運行再生中に差分更新する動的レイヤ（実績スジ・途中折返しマーカー）の SVG HTML のみを返す。
+ * 運行再生中に差分更新する動的レイヤ（実績スジ・途中折返しマーカー・手動モードバッジ）の SVG HTML のみを返す。
  */
 export function renderDiagramDynamicLayerHtml(params: DiagramRenderParams): string {
   const ctx = buildDiagramLayoutContext(params);
   if (!ctx) return "";
-  return buildDynamicLayerParts(ctx, params.timetable).join("");
+  return buildDynamicLayerParts(ctx, params.timetable, params.sim?.timeSec).join("");
+}
+
+/**
+ * スジ図ドラッグ中に #diagram-preview-layer へ差し込むゴーストスジ＆スナップ時刻表示を生成する。
+ * 全面再描画や競合診断を一切走らせず、対象列車のみ O(停車駅数) で描画する（ADR-030準拠）。
+ */
+export function renderDiagramDragGhostHtml(params: {
+  graph: TrackGraph;
+  timetable: Timetable;
+  ghostStops: TrainStop[];
+  lineMode?: string;
+  viewRange?: { minT: number; maxT: number };
+  labelText: string;
+}): string {
+  const ctx = buildDiagramLayoutContext({
+    graph: params.graph,
+    timetable: params.timetable,
+    sim: null,
+    conflicts: [],
+    selectedTrainId: null,
+    lineMode: params.lineMode ?? "all",
+    viewRange: params.viewRange,
+  });
+  if (!ctx || params.ghostStops.length < 2) return "";
+  const { nodeGroupById, pickSectionForStopPair, yBySectionGroup, tx } = ctx;
+  const parts: string[] = [];
+  let prevSecId: string | null = null;
+  const segs: string[][] = [];
+  let labelX = 0;
+  let labelY = 0;
+  for (let i = 0; i < params.ghostStops.length - 1; i++) {
+    const sA = params.ghostStops[i];
+    const sB = params.ghostStops[i + 1];
+    const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+    const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+    const secId = pickSectionForStopPair(gA, gB);
+    if (!secId) {
+      prevSecId = null;
+      continue;
+    }
+    const yA = yBySectionGroup.get(`${secId}:${gA}`);
+    const yB = yBySectionGroup.get(`${secId}:${gB}`);
+    if (yA === undefined || yB === undefined) {
+      prevSecId = null;
+      continue;
+    }
+    if (prevSecId !== secId) {
+      segs.push([`${tx(sA.arrivalSec).toFixed(1)},${yA.toFixed(1)}`]);
+      if (labelX === 0) {
+        labelX = tx(sA.departureSec);
+        labelY = yA;
+      }
+      prevSecId = secId;
+    }
+    if (!sA.pass && sA.departureSec > sA.arrivalSec) {
+      segs[segs.length - 1].push(`${tx(sA.departureSec).toFixed(1)},${yA.toFixed(1)}`);
+    }
+    segs[segs.length - 1].push(`${tx(sB.arrivalSec).toFixed(1)},${yB.toFixed(1)}`);
+    if (!sB.pass && sB.departureSec > sB.arrivalSec) {
+      segs[segs.length - 1].push(`${tx(sB.departureSec).toFixed(1)},${yB.toFixed(1)}`);
+    }
+  }
+  for (const seg of segs) {
+    if (seg.length >= 2) {
+      parts.push(
+        `<polyline points="${seg.join(" ")}" fill="none" stroke="#0d9488" stroke-width="2.6" stroke-dasharray="5,3" opacity="0.92" data-drag-ghost="1"/>`,
+      );
+    }
+  }
+  if (labelX > 0 && params.labelText) {
+    const bw = Math.max(82, params.labelText.length * 6.2 + 12);
+    parts.push(
+      `<rect x="${(labelX + 6).toFixed(1)}" y="${Math.max(ctx.margin.top + 2, labelY - 16).toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="2" fill="#0f766e" opacity="0.94"/>`,
+      `<text x="${(labelX + 11).toFixed(1)}" y="${Math.max(ctx.margin.top + 13, labelY - 5).toFixed(1)}" font-size="9.5" font-weight="bold" fill="#ffffff" font-family="monospace">${escapeHtml(params.labelText)}</text>`,
+    );
+  }
+  return parts.join("");
 }
 
 /**
@@ -402,7 +586,17 @@ export function renderDiagramDynamicLayerHtml(params: DiagramRenderParams): stri
  * - 静的計画層（#diagram-static-layer）と動的実績層（#diagram-dynamic-layer）を分離し、時間窓外をカリング
  */
 export function renderDiagramSvg(params: DiagramRenderParams): string {
-  const { timetable, sim, selectedTrainId, lineMode = "all" } = params;
+  const {
+    graph,
+    timetable,
+    sim,
+    selectedTrainId,
+    lineMode = "all",
+    previewTrains,
+    showMarginAlerts = true,
+    overtakeCandidates = [],
+    selectedOvertakeCandidateId = null,
+  } = params;
   const ctx = buildDiagramLayoutContext(params);
   if (!ctx) {
     return `<svg id="diagram-svg" viewBox="0 0 800 160" xmlns="http://www.w3.org/2000/svg"><text x="20" y="80" fill="#555" font-size="13">駅を2つ以上配置するとスジ図が表示されます。</text></svg>`;
@@ -589,7 +783,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
       const seg = segments[si];
       if (seg.pts.length >= 2) {
         parts.push(
-          `<polyline points="${seg.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 2.8 : isConflict ? 2.4 : isDeadhead ? 1.3 : 1.6}" stroke-dasharray="${dash}" opacity="${isCancelled ? 0.45 : 0.92}" data-train-id="${escapeHtml(train.id)}" style="cursor:pointer"/>`,
+          `<polyline points="${seg.pts.join(" ")}" fill="none" stroke="${baseColor}" stroke-width="${isSelected ? 2.8 : isConflict ? 2.4 : isDeadhead ? 1.3 : 1.6}" stroke-dasharray="${dash}" opacity="${isCancelled ? 0.45 : 0.92}" data-train-id="${escapeHtml(train.id)}" data-drag-train-id="${escapeHtml(train.id)}" style="cursor:ew-resize"><title>${escapeHtml(train.number)}（左右ドラッグで一括シフト / クリックで選択）</title></polyline>`,
         );
         if (si === 0) {
           const [sx, sy] = seg.pts[0].split(",");
@@ -610,6 +804,59 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
         }
       }
     }
+
+    // 勾配・余裕マイナス（物理所要超過）のインライン警告オーバーレイ
+    if (showMarginAlerts && !isCancelled && effectiveStops.length >= 2) {
+      const margins = computeTrainLegMargins(graph, train);
+      for (const m of margins) {
+        if (m.marginSec >= -5) continue;
+        const sA = effectiveStops[m.fromStopIndex];
+        const sB = effectiveStops[m.toStopIndex];
+        if (!sA || !sB) continue;
+        const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+        const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) continue;
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) continue;
+        const x1 = tx(sA.departureSec);
+        const x2 = tx(sB.arrivalSec);
+        const mx = (x1 + x2) * 0.5;
+        const my = (yA + yB) * 0.5;
+        const tip = `所要不足: ${train.number} 余裕 ${m.marginSec}秒（設定 ${m.scheduledSec}秒 < 基準 ${m.basePhysicsSec}秒）`;
+        parts.push(
+          `<g data-margin-alert="1" data-train-id="${escapeHtml(train.id)}"><title>${escapeHtml(tip)}</title><line x1="${x1.toFixed(1)}" y1="${yA.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${yB.toFixed(1)}" stroke="#e11d48" stroke-width="3.2" stroke-dasharray="3,2" opacity="0.88"/><circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="4.5" fill="#e11d48" stroke="#fff" stroke-width="1"/><text x="${mx.toFixed(1)}" y="${(my + 2.8).toFixed(1)}" text-anchor="middle" font-size="7.5" font-weight="bold" fill="#fff">!</text></g>`,
+        );
+      }
+    }
+
+    // 選択中列車の各駅ドラッグハンドル（左右ドラッグで当該駅以降の時刻をスナップ調整）
+    if (isSelected && !isCancelled) {
+      for (let i = 0; i < effectiveStops.length; i++) {
+        const st = effectiveStops[i];
+        if (st.departureSec < cullMin || st.arrivalSec > cullMax) continue;
+        const gId = nodeGroupById.get(st.nodeId) ?? st.nodeId;
+        const stY = ctx.rowYByGroupFallback.get(gId);
+        if (stY === undefined) continue;
+        const hx = tx(st.pass ? st.arrivalSec : st.departureSec);
+        parts.push(
+          `<circle cx="${hx.toFixed(1)}" cy="${stY.toFixed(1)}" r="4.8" fill="#ffffff" stroke="#0d9488" stroke-width="2" data-drag-train-id="${escapeHtml(train.id)}" data-drag-stop-idx="${i}" style="cursor:ew-resize"><title>${escapeHtml(train.number)} 第${i + 1}駅（${formatHm(st.pass ? st.arrivalSec : st.departureSec)}）左右ドラッグで時刻調整</title></circle>`,
+        );
+      }
+    }
+
+    // スイッチバック（方向転換）駅マーカー ⇄
+    for (const st of effectiveStops) {
+      if (!st.switchback) continue;
+      const gId = nodeGroupById.get(st.nodeId) ?? st.nodeId;
+      const sbY = ctx.rowYByGroupFallback.get(gId);
+      if (sbY !== undefined) {
+        parts.push(
+          `<text x="${(tx(st.arrivalSec) + 2).toFixed(1)}" y="${(sbY - 3).toFixed(1)}" font-size="10" font-weight="bold" fill="#7c3aed" data-switchback-marker="1">⇄</text>`,
+        );
+      }
+    }
   }
 
   if (conflictEdgeIds.size > 0) {
@@ -619,10 +866,82 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
   }
   parts.push(`</g>`);
 
-  // 動的レイヤ（実績スジ・途中折返しマーカーのみ再生中に差分更新）
+  // 動的レイヤ（実績スジ・途中折返しマーカー・手動モードバッジのみ再生中に差分更新）
   parts.push(`<g id="diagram-dynamic-layer">`);
-  parts.push(...buildDynamicLayerParts(ctx, timetable));
+  parts.push(...buildDynamicLayerParts(ctx, timetable, sim?.timeSec));
   parts.push(`</g>`);
+
+  // 待避・緩急接続の候補ハイライト層
+  if (overtakeCandidates.length > 0) {
+    parts.push(`<g id="diagram-overtake-layer">`);
+    for (const cand of overtakeCandidates) {
+      if (cand.timeSec < cullMin || cand.timeSec > cullMax) continue;
+      const secId = pickSectionForStopPair(cand.precedeStationGroupId, cand.nextStationGroupId);
+      const yA = secId ? yBySectionGroup.get(`${secId}:${cand.precedeStationGroupId}`) : ctx.rowYByGroupFallback.get(cand.precedeStationGroupId);
+      const yB = secId ? yBySectionGroup.get(`${secId}:${cand.nextStationGroupId}`) : ctx.rowYByGroupFallback.get(cand.nextStationGroupId);
+      if (yA === undefined || yB === undefined) continue;
+      const cx = tx(cand.timeSec);
+      const cy = (yA + yB) * 0.5;
+      const isSelCand = selectedOvertakeCandidateId === cand.id;
+      const fill = cand.kind === "overtake" ? "#d97706" : "#2563eb";
+      const label = cand.kind === "overtake" ? "待" : "接";
+      const tip = `${cand.kind === "overtake" ? "待避候補" : "緩急接続候補"}: ${cand.slowNumber} × ${cand.fastNumber}（${cand.precedeStationName}〜${cand.nextStationName}）クリックでワンクリック提案`;
+      parts.push(
+        `<g data-overtake-cand-id="${escapeHtml(cand.id)}" style="cursor:pointer"><title>${escapeHtml(tip)}</title><circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isSelCand ? 9 : 7}" fill="${fill}" fill-opacity="${isSelCand ? 0.96 : 0.82}" stroke="${isSelCand ? "#111827" : "#ffffff"}" stroke-width="${isSelCand ? 2 : 1.2}"/><text x="${cx.toFixed(1)}" y="${(cy + 3).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#ffffff">${label}</text></g>`,
+      );
+    }
+    parts.push(`</g>`);
+  }
+
+  // パターンダイヤ＆ドラッグゴースト用プレビュー層（常にDOM上に常駐させドラッグ中差分描画に利用）
+  if (previewTrains && previewTrains.length > 0) {
+    parts.push(`<g id="diagram-preview-layer" data-preview-count="${previewTrains.length}">`);
+    for (const pTr of previewTrains) {
+      if (pTr.stops.length < 2) continue;
+      const firstStop = pTr.stops[0];
+      const lastStop = pTr.stops[pTr.stops.length - 1];
+      if (lastStop.departureSec < cullMin || firstStop.arrivalSec > cullMax) continue;
+      const pts: string[] = [];
+      let prevSecId: string | null = null;
+      const segs: string[][] = [];
+      for (let i = 0; i < pTr.stops.length - 1; i++) {
+        const sA = pTr.stops[i];
+        const sB = pTr.stops[i + 1];
+        const gA = nodeGroupById.get(sA.nodeId) ?? sA.nodeId;
+        const gB = nodeGroupById.get(sB.nodeId) ?? sB.nodeId;
+        const secId = pickSectionForStopPair(gA, gB);
+        if (!secId) {
+          prevSecId = null;
+          continue;
+        }
+        const yA = yBySectionGroup.get(`${secId}:${gA}`);
+        const yB = yBySectionGroup.get(`${secId}:${gB}`);
+        if (yA === undefined || yB === undefined) {
+          prevSecId = null;
+          continue;
+        }
+        if (prevSecId !== secId) {
+          segs.push([`${tx(sA.arrivalSec).toFixed(1)},${yA.toFixed(1)}`]);
+          prevSecId = secId;
+        }
+        segs[segs.length - 1].push(`${tx(sB.arrivalSec).toFixed(1)},${yB.toFixed(1)}`);
+      }
+      for (const seg of segs) {
+        if (seg.length >= 2) {
+          parts.push(
+            `<polyline points="${seg.join(" ")}" fill="none" stroke="#0d9488" stroke-width="2" stroke-dasharray="5,3" opacity="0.72"/>`,
+          );
+          if (pts.length === 0) pts.push(seg[0]);
+        }
+      }
+    }
+    parts.push(
+      `<text x="${margin.left + 8}" y="${margin.top + (conflictEdgeIds.size > 0 ? 27 : 13)}" font-size="10.5" font-weight="bold" fill="#0f766e">パターンプレビュー表示中（${previewTrains.length}本・半透明破線）</text>`,
+    );
+    parts.push(`</g>`);
+  } else {
+    parts.push(`<g id="diagram-preview-layer" data-preview-count="0"></g>`);
+  }
 
   // 現在時刻カーソル線
   if (sim) {

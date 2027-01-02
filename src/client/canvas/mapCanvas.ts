@@ -21,6 +21,11 @@ import {
   TRAIN_CAR_LEN_M,
 } from "../../core/control";
 import {
+  computeTrainManualHazardOverlay,
+  formatManualScopeLabel,
+  getTrainEffectiveManualMode,
+} from "../../core/simulation";
+import {
   computeStationTrackOffsets,
   DEPOT_STABLING_LEN_M,
   estimateTurnoutNumberForRadius,
@@ -48,7 +53,9 @@ export type CanvasTool =
   | "place-station"
   | "place-depot"
   | "place-signal"
+  | "place-stop-marker"
   | "pick-waypoint"
+  | "edit-demand"
   | "delete";
 
 export type SelectTargetFilter = "all" | "non-track" | "track" | "station" | "signal" | "train";
@@ -94,13 +101,17 @@ export interface MapCanvasOptions {
   onSelectNode: (nodeId: string) => void;
   onSelectSignal: (signalId: string) => void;
   onSelectTrain: (trainId: string) => void;
+  onDragStart?: (kind: "node" | "p1" | "p2", id: string) => void;
+  onDragEnd?: (kind: "node" | "p1" | "p2", id: string) => void;
   onMoveControlPoint: (edgeId: string, which: "p1" | "p2", worldPos: Point2D) => void;
   onMoveNode: (nodeId: string, worldPos: Point2D) => void;
   onBuildTrackSegment: (ev: BuildTrackEvent) => { lastNodeId: string; endPoint: Point2D; endTangent: Point2D } | null;
   onPlaceStation: (point: Point2D, snap: SnapTarget | null) => void;
   onPlaceDepot: (point: Point2D, snap: SnapTarget | null) => void;
   onPlaceSignal: (edgeId: string, t: number, dir: "forward" | "backward" | "both") => void;
+  onPlaceStopMarker?: (edgeId: string, t: number) => void;
   onPickWaypoint: (wp: Omit<RouteWaypoint, "id">) => void;
+  onEditDemandClick?: (worldPos: Point2D) => void;
   onDeleteTarget: (kind: "edge" | "node" | "signal", id: string) => void;
 }
 
@@ -135,7 +146,10 @@ export class MapCanvasRenderer {
   private latestSim: SimulationState | null = null;
 
   private fieldCanvas: HTMLCanvasElement | null = null;
-  private cachedFieldSeed: number | null = null;
+  private cachedFieldRef: DemandField | null = null;
+  private cachedFieldShowDemand: boolean | null = null;
+  private fieldIdMap = new WeakMap<DemandField, number>();
+  private nextFieldId = 1;
 
   // 静的背景・軌道レイヤ用オフスクリーンキャッシュ
   private staticLayerCanvas: HTMLCanvasElement | null = null;
@@ -312,7 +326,8 @@ export class MapCanvasRenderer {
     }
     fctx.putImageData(img, 0, 0);
     this.fieldCanvas = c;
-    this.cachedFieldSeed = field.seed * 10 + (this.opts.showDemand ? 1 : 0);
+    this.cachedFieldRef = field;
+    this.cachedFieldShowDemand = this.opts.showDemand;
   }
 
   private getSignalScreenPos(
@@ -474,6 +489,12 @@ export class MapCanvasRenderer {
 
       if (!this.latestGraph) return;
 
+      // 需要・地形編集モード
+      if (this.opts.tool === "edit-demand") {
+        this.opts.onEditDemandClick?.(world);
+        return;
+      }
+
       // 経由地ピックモード
       if (this.opts.tool === "pick-waypoint") {
         const hitSig = this.hitTestSignal(sx, sy);
@@ -518,6 +539,15 @@ export class MapCanvasRenderer {
             edgeT: snap.t ?? 0.5,
             label: `線路 ${snap.edgeId}`,
           });
+        }
+        return;
+      }
+
+      // 停止目標設置モード（信号設置と同様に線路上をクリック）
+      if (this.opts.tool === "place-stop-marker") {
+        const snapSm = snapConnectionToExistingEdge(this.latestGraph, world, Math.max(220, 22 / this.zoom));
+        if (snapSm?.kind === "edge" && snapSm.edgeId && snapSm.t !== undefined) {
+          this.opts.onPlaceStopMarker?.(snapSm.edgeId, Math.max(0.05, Math.min(0.95, snapSm.t)));
         }
         return;
       }
@@ -650,11 +680,13 @@ export class MapCanvasRenderer {
           if (Math.hypot(sx - sp1.x, sy - sp1.y) <= 13) {
             this.dragMode = "p1";
             this.dragId = edge.id;
+            this.opts.onDragStart?.("p1", edge.id);
             return;
           }
           if (Math.hypot(sx - sp2.x, sy - sp2.y) <= 13) {
             this.dragMode = "p2";
             this.dragId = edge.id;
+            this.opts.onDragStart?.("p2", edge.id);
             return;
           }
         }
@@ -689,23 +721,37 @@ export class MapCanvasRenderer {
         }
       }
 
-      // 駅・車庫・ノード
+      // 駅・車庫・停止目標（線路以外フィルタ時は分岐点・車止めを対象外とし、ノードドラッグを完全禁止）
       if (allowStation) {
+        const isNonTrackLocked = filter === "non-track";
         for (const node of this.latestGraph.nodes) {
-          if (
-            (filter === "station" || filter === "non-track") &&
+          if (isNonTrackLocked) {
+            if (node.kind !== "station" && node.kind !== "depot" && node.kind !== "stop_marker") {
+              continue;
+            }
+          } else if (
+            filter === "station" &&
             node.kind !== "station" &&
             node.kind !== "depot" &&
+            node.kind !== "stop_marker" &&
             !node.stationGroupId &&
             !node.depotGroupId
           ) {
             continue;
           }
           const sp = this.worldToScreen(node.position.x, node.position.y);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" || filter === "non-track" ? 18 : 11)) {
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= (filter === "station" || isNonTrackLocked ? 18 : 11)) {
             this.opts.onSelectNode(node.id);
-            this.dragMode = "node";
-            this.dragId = node.id;
+            if (isNonTrackLocked) {
+              // 線路以外モードでは一切のノード移動を行わず、ドラッグ時は地図パンのみ許可する
+              this.dragMode = "pan";
+              this.panStartButton = e.button;
+              this.panDraggedPx = 0;
+            } else {
+              this.dragMode = "node";
+              this.dragId = node.id;
+              this.opts.onDragStart?.("node", node.id);
+            }
             return;
           }
         }
@@ -772,6 +818,9 @@ export class MapCanvasRenderer {
 
       if (this.dragMode === "none") return;
 
+      // 「選択・編集 = 線路以外」のときは一切の路線形状ドラッグ編集を禁止する
+      if (this.opts.selectFilter === "non-track") return;
+
       if ((this.dragMode === "p1" || this.dragMode === "p2") && this.dragId) {
         this.opts.onMoveControlPoint(this.dragId, this.dragMode, {
           x: Math.round(world.x),
@@ -792,6 +841,9 @@ export class MapCanvasRenderer {
       // ドラッグなしの短い右クリック（<= 5px）のみ連続敷設を終了する
       if (this.dragMode === "pan" && this.panStartButton === 2 && this.panDraggedPx <= 5) {
         this.cancelBuildChain();
+      }
+      if ((this.dragMode === "node" || this.dragMode === "p1" || this.dragMode === "p2") && this.dragId) {
+        this.opts.onDragEnd?.(this.dragMode, this.dragId);
       }
       this.dragMode = "none";
       this.dragId = null;
@@ -886,6 +938,16 @@ export class MapCanvasRenderer {
     return id;
   }
 
+  private getFieldId(field: DemandField | undefined): number {
+    if (!field) return 0;
+    let id = this.fieldIdMap.get(field);
+    if (!id) {
+      id = this.nextFieldId++;
+      this.fieldIdMap.set(field, id);
+    }
+    return id;
+  }
+
   private buildStaticLayerKey(
     graph: TrackGraph,
     width: number,
@@ -908,6 +970,7 @@ export class MapCanvasRenderer {
       : "";
     return [
       this.getGraphId(graph),
+      this.getFieldId(this.latestDemand?.demandField),
       this.latestDemand?.demandField?.seed ?? 0,
       width,
       height,
@@ -920,6 +983,7 @@ export class MapCanvasRenderer {
       this.opts.labelSettings.station,
       this.opts.labelSettings.track,
       this.opts.tool === "select" ? 1 : 0,
+      this.opts.selectFilter,
       this.opts.selectedEdgeId ?? "",
       this.opts.selectedNodeId ?? "",
       this.opts.selectedStationGroupId ?? "",
@@ -1015,6 +1079,7 @@ export class MapCanvasRenderer {
 
     if (this.latestSim) {
       this.drawIncidentZones(ctx, this.latestSim);
+      this.drawManualHazardOverlay(ctx, graph, this.latestSim);
     }
     this.drawGroupLabels(ctx, this.latestSim);
     this.drawParkedTrainsets(ctx, graph, this.latestSim);
@@ -1072,8 +1137,11 @@ export class MapCanvasRenderer {
 
   private drawTerrainAndDemand(ctx: CanvasRenderingContext2D, demand: DemandMap) {
     if (demand.demandField) {
-      const cacheKey = demand.demandField.seed * 10 + (this.opts.showDemand ? 1 : 0);
-      if (!this.fieldCanvas || this.cachedFieldSeed !== cacheKey) {
+      if (
+        !this.fieldCanvas ||
+        this.cachedFieldRef !== demand.demandField ||
+        this.cachedFieldShowDemand !== this.opts.showDemand
+      ) {
         this.buildFieldCache(demand.demandField);
       }
       if (this.fieldCanvas) {
@@ -1226,7 +1294,7 @@ export class MapCanvasRenderer {
     // 同色の連続サンプル区間を1回の stroke にバッチ化して高速描画
     ctx.lineWidth = (isSelected ? 2.4 : isCrossover ? 2.1 : 1.55) / this.zoom;
     const fixedColor = hasSuspension
-      ? "#9b2c2c"
+      ? "#be185d"
       : hasSignalFault
         ? "#b45309"
         : isCrossover
@@ -1380,8 +1448,8 @@ export class MapCanvasRenderer {
       ctx.restore();
     }
 
-    // 選択中エッジのベジェ制御点
-    if (isSelected && this.opts.tool === "select") {
+    // 選択中エッジのベジェ制御点（「線路以外」フィルタ時は路線編集ロックのため非表示）
+    if (isSelected && this.opts.tool === "select" && this.opts.selectFilter !== "non-track") {
       ctx.save();
       ctx.strokeStyle = "#26466d";
       ctx.lineWidth = 1 / this.zoom;
@@ -1439,6 +1507,37 @@ export class MapCanvasRenderer {
     for (const node of graph.nodes) {
       const isSelected = this.opts.selectedNodeId === node.id;
       const deg = degree.get(node.id) ?? 0;
+
+      // 停止目標（先頭車両の停止位置のみを示す標識）
+      if (node.kind === "stop_marker") {
+        const r = Math.max(16, 5 / this.zoom);
+        ctx.save();
+        ctx.translate(node.position.x, node.position.y);
+        ctx.rotate(node.orientationRad ?? 0);
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = isSelected ? "#26466d" : "#b91c1c";
+        ctx.lineWidth = (isSelected ? 2.6 : 1.8) / this.zoom;
+        ctx.beginPath();
+        ctx.rect(-r, -r, r * 2, r * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-r * 0.6, -r * 0.6);
+        ctx.lineTo(r * 0.6, r * 0.6);
+        ctx.moveTo(r * 0.6, -r * 0.6);
+        ctx.lineTo(-r * 0.6, r * 0.6);
+        ctx.stroke();
+        ctx.restore();
+        if (isSelected || this.zoom >= 0.16) {
+          ctx.save();
+          ctx.fillStyle = "#7f1d1d";
+          ctx.font = `bold ${Math.max(9 / this.zoom, 58)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.fillText(node.name, node.position.x, node.position.y - r * 1.6);
+          ctx.restore();
+        }
+        continue;
+      }
 
       // 車止め（車庫終端・bumper）
       if (node.kind === "depot" || node.kind === "bumper") {
@@ -1523,6 +1622,106 @@ export class MapCanvasRenderer {
       ctx.fillText(txt, center.x, ly);
       ctx.restore();
     }
+  }
+
+  /**
+   * 選択列車が手動進路／無閉塞運転中のとき、予定進路ハイライト・徐行注意区間・前方在線／不通危険区間の
+   * 斜線ハッチングと警告バッジをマップ上へ同時描画する。
+   */
+  private drawManualHazardOverlay(
+    ctx: CanvasRenderingContext2D,
+    graph: TrackGraph,
+    sim: SimulationState,
+  ) {
+    const selId = this.opts.selectedTrainId;
+    if (!selId) return;
+    const overlay = computeTrainManualHazardOverlay(sim, graph, selId);
+    if (!overlay) return;
+
+    const strokeEdgeCurve = (edge: TrackEdge) => {
+      ctx.beginPath();
+      ctx.moveTo(edge.p0.x, edge.p0.y);
+      ctx.bezierCurveTo(edge.p1.x, edge.p1.y, edge.p2.x, edge.p2.y, edge.p3.x, edge.p3.y);
+      ctx.stroke();
+    };
+
+    ctx.save();
+    // 1) 手動予定進路ライン（通常選択の青と明確に区別するアンバー破線）
+    ctx.strokeStyle = overlay.mode === "non_block" ? "rgba(217, 119, 6, 0.52)" : "rgba(217, 119, 6, 0.44)";
+    ctx.lineWidth = Math.max(26, 9 / this.zoom);
+    ctx.lineCap = "round";
+    ctx.setLineDash([Math.max(90, 14 / this.zoom), Math.max(55, 8 / this.zoom)]);
+    for (const eid of overlay.plannedEdgeIds) {
+      const edge = this.cachedEdgeById.get(eid);
+      if (edge) strokeEdgeCurve(edge);
+    }
+    ctx.setLineDash([]);
+
+    // 2) 無閉塞運転時の前方徐行注意区間（25km/h上限ゾーン）
+    if (overlay.mode === "non_block" && overlay.cautionEdgeIds.length > 0) {
+      ctx.strokeStyle = "rgba(234, 179, 8, 0.42)";
+      ctx.lineWidth = Math.max(38, 13 / this.zoom);
+      ctx.lineCap = "butt";
+      for (const eid of overlay.cautionEdgeIds) {
+        const edge = this.cachedEdgeById.get(eid);
+        if (edge) strokeEdgeCurve(edge);
+      }
+    }
+
+    // 3) 在線あり／不通危険区間の赤橙ハッチング＋占有列車番号バッジ
+    const hatchSpan = Math.max(24, 6 / this.zoom);
+    const hatchStep = Math.max(70, 14 / this.zoom);
+    for (const hz of overlay.occupiedHazardEdges) {
+      const edge = this.cachedEdgeById.get(hz.edgeId);
+      if (!edge) continue;
+      const lut = getCachedArcLengthTable(edge);
+      ctx.strokeStyle = hz.suspended ? "#be185d" : "#dc2626";
+      ctx.lineWidth = Math.max(3.5, 2.2 / this.zoom);
+      ctx.beginPath();
+      for (let d = hatchStep * 0.5; d < lut.totalLengthM; d += hatchStep) {
+        const s = sampleByDistance(lut, d);
+        const hx = (s.normal.x + s.tangent.x * 0.55) * hatchSpan;
+        const hy = (s.normal.y + s.tangent.y * 0.55) * hatchSpan;
+        ctx.moveTo(s.point.x - hx, s.point.y - hy);
+        ctx.lineTo(s.point.x + hx, s.point.y + hy);
+      }
+      ctx.stroke();
+
+      const mid = sampleByDistance(lut, lut.totalLengthM * 0.5);
+      const badgeTxt = hz.suspended
+        ? `⚠ 不通区間${hz.occupantNumbers.length > 0 ? `・在線:${hz.occupantNumbers.join(",")}` : ""}`
+        : `⚠ 在線:${hz.occupantNumbers.join(",")}`;
+      const fs = Math.max(9 / this.zoom, 88);
+      ctx.font = `bold ${fs}px monospace`;
+      const tw = ctx.measureText(badgeTxt).width;
+      const bx = mid.point.x - tw / 2 - 24;
+      const by = mid.point.y + Math.max(50, 10 / this.zoom);
+      ctx.fillStyle = "rgba(185, 28, 28, 0.94)";
+      ctx.fillRect(bx, by, tw + 48, fs * 1.3);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(badgeTxt, bx + 24, by + fs * 0.98);
+    }
+
+    // 4) 前方在線あり警告バッジ（選択列車の直上に表示）
+    if (overlay.aheadOccupied) {
+      const tr = sim.trains.find((t) => t.trainId === selId);
+      if (tr) {
+        const warnTxt = "⚠ 前方在線あり（衝突注意）";
+        const fs = Math.max(9.5 / this.zoom, 94);
+        ctx.font = `bold ${fs}px sans-serif`;
+        const tw = ctx.measureText(warnTxt).width;
+        const wx = tr.position.x - tw / 2 - 26;
+        const wy = tr.position.y - Math.max(255, 30 / this.zoom);
+        ctx.fillStyle = "#b91c1c";
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = Math.max(2, 1.5 / this.zoom);
+        ctx.fillRect(wx, wy - fs, tw + 52, fs * 1.34);
+        ctx.strokeRect(wx, wy - fs, tw + 52, fs * 1.34);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(warnTxt, wx + 26, wy - fs * 0.08);
+      }
+    }
+    ctx.restore();
   }
 
   private drawGroupLabels(ctx: CanvasRenderingContext2D, sim: SimulationState | null) {
@@ -1757,19 +1956,40 @@ export class MapCanvasRenderer {
         ctx.restore();
       }
 
-      // 列車ラベル（文字情報表示設定「列車」に対応）
-      const showTrainLabel = this.opts.labelSettings.train === "always" || isSelected;
+      // 列車ラベル（文字情報表示設定「列車」に対応。手動進路／無閉塞中は常時表示して戻し忘れを防止）
+      const effMode = getTrainEffectiveManualMode(tr);
+      const showTrainLabel =
+        this.opts.labelSettings.train === "always" || isSelected || effMode !== "auto";
       if (showTrainLabel) {
         const fs = Math.max(8.5 / this.zoom, 88);
         ctx.save();
         ctx.font = `bold ${fs}px monospace`;
         const delayMin = Math.floor(tr.delaySec / 60);
         const paceTag = tr.pacingActive ? " 調整" : "";
-        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}`;
+        const scopeShort = formatManualScopeLabel(tr.manualScope, tr.manualOverrideUntilSec, sim.timeSec);
+        const manualTag =
+          effMode === "non_block"
+            ? ` [無閉塞 ${scopeShort}]`
+            : tr.manualReverse
+              ? " [退行 25k]"
+              : effMode === "manual_route"
+                ? ` [手動進路 ${scopeShort}]`
+                : "";
+        const congTag = (tr.congestionPct ?? 0) >= 100 ? ` 混${tr.congestionPct}%` : "";
+        const label = `${tr.number}(${tr.cars}両) ${Math.round(tr.speedKmh)}k${delayMin >= 1 ? ` +${delayMin}m` : paceTag}${manualTag}${congTag}`;
         const tw = ctx.measureText(label).width;
         const lx = tr.position.x - tw / 2 - 20;
         const ly = tr.position.y - Math.max(120, 14 / this.zoom);
-        ctx.fillStyle = tr.faulted || delayMin >= 3 ? "#9b2c2c" : tr.heldByUser ? "#b45309" : "#1f2937";
+        ctx.fillStyle =
+          effMode === "non_block"
+            ? "#b91c1c"
+            : tr.faulted || delayMin >= 3
+              ? "#9b2c2c"
+              : tr.manualReverse
+                ? "#0f766e"
+                : effMode === "manual_route" || tr.heldByUser
+                  ? "#b45309"
+                  : "#1f2937";
         ctx.fillRect(lx, ly - fs, tw + 40, fs * 1.24);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, lx + 20, ly - fs * 0.12);
@@ -1988,6 +2208,22 @@ export class MapCanvasRenderer {
 
       ctx.restore();
 
+      // 手動現示オーバーライド中の信号には「M」バッジを重ねて明示
+      if (sim?.manualSignalOverrides?.[sig.id]) {
+        ctx.fillStyle = "#f59e0b";
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(r + 2, -r - 1, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#111827";
+        ctx.font = "bold 8px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("M", r + 2, -r + 2);
+        ctx.textAlign = "left";
+      }
+
       // 選択時または十分拡大時は信号名・現示速度を表示（非回転・文字表示設定「信号」対応）
       const showSingleSigLabel =
         this.opts.labelSettings.signal === "always"
@@ -2008,6 +2244,37 @@ export class MapCanvasRenderer {
       }
 
       ctx.restore();
+    }
+
+    // 手動分岐器鎖錠のオーバーレイ描画（開通先方向を強調表示）
+    if (sim?.manualSwitchOverrides) {
+      for (const [nodeId, targetEdgeId] of Object.entries(sim.manualSwitchOverrides)) {
+        const nd = graph.nodes.find((n) => n.id === nodeId);
+        const edge = this.cachedEdgeById.get(targetEdgeId);
+        if (!nd || !edge) continue;
+        const screenPt = this.worldToScreen(nd.position.x, nd.position.y);
+        const rev = edge.toNodeId === nd.id;
+        const tan = curvatureAt(edge.p0, edge.p1, edge.p2, edge.p3, rev ? 1 : 0).tangent;
+        const dx = rev ? -tan.x : tan.x;
+        const dy = rev ? -tan.y : tan.y;
+        const ang = Math.atan2(dy, dx);
+        ctx.save();
+        ctx.translate(screenPt.x, screenPt.y);
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.rotate(ang);
+        ctx.fillStyle = "#f59e0b";
+        ctx.beginPath();
+        ctx.moveTo(16, 0);
+        ctx.lineTo(7, -4.5);
+        ctx.lineTo(7, 4.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
     }
   }
 
@@ -2096,6 +2363,20 @@ export class MapCanvasRenderer {
         ctx.lineTo(STATION_PLATFORM_LEN_M / 2, ty);
         ctx.stroke();
       }
+      ctx.restore();
+    }
+
+    if (this.opts.tool === "place-stop-marker") {
+      const r = Math.max(16, 5 / this.zoom);
+      ctx.save();
+      ctx.translate(snapPt.x, snapPt.y);
+      ctx.strokeStyle = "#b91c1c";
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = 1.8 / this.zoom;
+      ctx.setLineDash([20, 14]);
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.strokeRect(-r, -r, r * 2, r * 2);
+      ctx.setLineDash([]);
       ctx.restore();
     }
 

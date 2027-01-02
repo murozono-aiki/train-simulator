@@ -31,6 +31,25 @@ export interface TownLabel {
   population: number;
 }
 
+export interface DemandNucleus {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  sigmaO: number;
+  sigmaD: number;
+  ampO: number;
+  ampD: number;
+  kind: TownLabel["kind"];
+}
+
+export interface DemandTerrainEdit {
+  idx: number;
+  deltaElev: number;
+  deltaO?: number;
+  deltaD?: number;
+}
+
 /**
  * マップ全体にわたって連続的に変化する 2D 需要・地形グリッド（Simutrans 的な面的分布）
  * originGrid / destGrid / elevationGrid は 0〜100 の整数配列（row-major: y * gridCols + x）
@@ -44,6 +63,12 @@ export interface DemandField {
   destGrid: number[];
   elevationGrid: number[];
   towns: TownLabel[];
+  /** パラメトリック保存・カスタム需要編集用メタデータ */
+  nuclei?: DemandNucleus[];
+  riverConfig?: { phase: number; xBase: number; amp: number };
+  terrainStrength?: number;
+  terrainEdits?: DemandTerrainEdit[];
+  parametricOnly?: boolean;
 }
 
 export interface DemandMap {
@@ -63,7 +88,7 @@ export interface DemandMap {
 export type ControlSystem = "ATS" | "ATC" | "CBTC";
 export type TurnoutNumber = 8 | 10 | 12 | 16;
 export type CrossoverKind = "single" | "scissors";
-export type TrackNodeKind = "station" | "junction" | "depot" | "crossover" | "bumper";
+export type TrackNodeKind = "station" | "junction" | "depot" | "crossover" | "bumper" | "stop_marker";
 export type TrackCount = number;
 export type StationLayout = "1p1t" | "2p2t" | "1p2t" | "2p4t" | "3p6t";
 export type EdgeRole = "mainline" | "platform" | "turnout" | "crossover" | "depot_lead" | "stabling";
@@ -201,7 +226,17 @@ export interface TrainStop {
   platform: number;
   overtakeWait?: boolean;
   turnback?: boolean;
+  /** スイッチバック（進行方向反転）を伴う停車駅。通過不可 */
+  switchback?: boolean;
+  /** 指定駅到着時に自動抑止する予約フラグ（運行整理） */
+  holdOnArrival?: boolean;
+  /** 接続待ち設定（Phase 6） */
+  connectionWait?: { waitForTrainId: string; maxWaitSec: number };
   viaWaypoints?: RouteWaypoint[];
+  /** 外部インポート（.oud/.oud2等）で番線未確定のため仮割当になっているフラグ */
+  platformUncertain?: boolean;
+  /** ユーザーが時刻を手動入力・固定したフラグ（自動補完時の上書き保護用） */
+  manuallyPinned?: boolean;
 }
 
 export interface TrainClassStationRule {
@@ -242,6 +277,8 @@ export interface TrainSchedule {
   dutyNumber?: string;
   /** 同一編成内での運用順序（1始まり） */
   dutyOrder?: number;
+  /** パターンダイヤ展開由来のグループ識別子（一括修正・削除用） */
+  patternGroupId?: string;
 }
 
 /**
@@ -299,15 +336,74 @@ export interface Incident {
   confirmAvailableAtSec?: number;
 }
 
+export type TurnbackAssignmentOption =
+  | { mode: "none" }
+  | {
+      mode: "takeover";
+      /** 引き継ぐ既存列車ID（本来別編成が担当予定だった列車） */
+      targetTrainId: string;
+      /** 出発番線を到着番線へ自動変更するか（既定 true） */
+      overrideDeparturePlatform?: boolean;
+    }
+  | {
+      mode: "create_new";
+      /** 折返し後の終着駅ノードID */
+      destinationNodeId: string;
+      /** 折返し列車の発車時刻 [秒] */
+      departureSec: number;
+      /** 折返し列車の種別（省略時は元列車と同じ） */
+      trainClass?: TrainClass;
+      /** 任意列車番号（省略時は臨時番号を自動採番） */
+      number?: string;
+    };
+
+export type ManualDriveMode = "auto" | "manual_route" | "non_block";
+
+export type ManualOperationScope = "train" | "until_turnback" | "next_station" | "timed";
+
 export type DispatchAction =
   | { type: "HOLD_TRAIN"; trainId: string; reason?: string }
   | { type: "RELEASE_HOLD"; trainId: string }
+  | { type: "HOLD_AT_STATION"; trainId: string; stopIndex: number; reason?: string }
+  | { type: "CANCEL_HOLD_AT_STATION"; trainId: string; stopIndex: number }
   | { type: "CHANGE_PASSING_STATION"; trainId: string; stationNodeId: string }
   | { type: "REORDER_TRAINS"; stationNodeId: string; leadTrainId: string; yieldTrainId: string }
-  | { type: "SHORT_TURN"; trainId: string; turnbackNodeId: string }
+  | {
+      type: "SHORT_TURN";
+      trainId: string;
+      turnbackNodeId: string;
+      stopIndex?: number;
+      assignment?: TurnbackAssignmentOption;
+    }
+  | {
+      type: "ASSIGN_TURNBACK_DUTY";
+      trainId: string;
+      assignment: Exclude<TurnbackAssignmentOption, { mode: "none" }>;
+    }
   | { type: "CANCEL_TRAIN"; trainId: string }
   | { type: "SWAP_VEHICLE"; trainId: string }
-  | { type: "CONFIRM_SAFETY_CLEAR"; incidentId?: string };
+  | { type: "CONFIRM_SAFETY_CLEAR"; incidentId?: string }
+  | { type: "EXTRA_STOP"; trainId: string; stopIndex: number; dwellSec?: number }
+  | { type: "SKIP_STOP"; trainId: string; stopIndex: number }
+  | { type: "DELAY_DEPARTURE"; trainId: string; stopIndex: number; delaySec: number }
+  | { type: "CHANGE_PLATFORM_LIVE"; trainId: string; stopIndex: number; platform: number }
+  | {
+      type: "SET_TRAIN_MANUAL_DRIVE_MODE";
+      trainId: string;
+      mode: ManualDriveMode;
+      scope?: ManualOperationScope;
+      durationSec?: number;
+      reason?: string;
+      confirmed?: boolean;
+    }
+  | { type: "CLEAR_ALL_NON_BLOCK" }
+  | { type: "REVERT_ALL_MANUAL_TO_AUTO" }
+  | { type: "TOGGLE_MANUAL_MODE"; trainId: string; enabled: boolean }
+  | { type: "MANUAL_REVERSE_DIRECTION"; trainId: string }
+  | { type: "MANUAL_DRIVE_COMMAND"; trainId: string; command: "proceed" | "stop" }
+  | { type: "TOGGLE_SIGNAL_OVERRIDE"; trainId: string; enabled: boolean }
+  | { type: "SET_MANUAL_SIGNAL"; signalId: string; mode: "auto" | "R" | "YY" | "G" }
+  | { type: "SET_MANUAL_SWITCH"; nodeId: string; targetEdgeId: string | null };
 
 export type TrainRuntimeStatus =
   | "scheduled"
@@ -349,6 +445,8 @@ export interface TrainRuntimeState {
   dwellRemainingSec: number;
   pacingActive: boolean;
   heldByUser: boolean;
+  /** 手動運転整理（先発指示・抑止解除）により、この時刻まで自動追抜き待ちを無効化する */
+  autoOvertakeBypassUntilSec?: number;
   faulted: boolean;
   cancelled: boolean;
   shortTurnNodeId?: string;
@@ -360,6 +458,8 @@ export interface TrainRuntimeState {
   /** 速度制限の主要因 */
   limitReason: string;
   /** 進行方向の前方座標（描画用） */
+  /** 時間帯需要・間隔・編成定員から算出した推定混雑率（%） */
+  congestionPct?: number;
   position: Point2D;
   headingRad: number;
   passengers: number;
@@ -388,6 +488,24 @@ export interface TrainRuntimeState {
   arrivedPlatformEdgeId?: string;
   arrivedPlatformReversed?: boolean;
   arrivedPlatformProgM?: number;
+  /** 手動特殊運転モード（退行運転・無閉塞運転・手動進路制御） */
+  manualMode?: boolean;
+  /** 退行運転（逆走）フラグ。true 時は自動で 25km/h 速度制限を強制適用 */
+  manualReverse?: boolean;
+  /** 信号無視（無閉塞・代用閉塞）許可フラグ。true 時は自動で 25km/h 速度制限を強制適用 */
+  manualSignalOverride?: boolean;
+  /** 手動運転時の発車／停止指令 */
+  manualCommand?: "stop" | "proceed";
+  /** 退行運転で前駅ホームへ帰着停車した物理ノードID */
+  manualArrivedNodeId?: string;
+  /** 特定列車の手動操作モード（AUTO / 手動進路 / 無閉塞運転） */
+  manualDriveMode?: ManualDriveMode;
+  /** 手動操作の有効スコープ（列車全体 / 次の折返しまで / 次駅到着まで / 時限指定） */
+  manualScope?: ManualOperationScope;
+  /** 時限手動／無閉塞モードの自動失効時刻 [秒] */
+  manualOverrideUntilSec?: number;
+  /** 手動モード適用の理由（監査タイムライン用） */
+  manualOverrideReason?: string;
 }
 
 export interface DepotRuntimeState {
@@ -504,6 +622,14 @@ export interface SimulationState {
   recoveryHoldSec: number;
   nextIncidentSeq: number;
   logs: SimulationLogEntry[];
+  /** 接続待ち成功/打切り集計（Phase 6） */
+  connectionStats?: { met: number; missed: number };
+  /** 手動信号機現示オーバーライド（signalId -> "R" | "YY" | "G"） */
+  manualSignalOverrides?: Record<string, "R" | "YY" | "G">;
+  /** 手動分岐器開通方向オーバーライド（junctionNodeId -> targetEdgeId） */
+  manualSwitchOverrides?: Record<string, string>;
+  /** トラブル再現用シード（Phase 6） */
+  incidentSeed?: number;
   /** 単調増加の乱数ステート（決定論的シミュレーション） */
   rngState: number;
 }
@@ -525,4 +651,114 @@ export interface TnetSummary {
   trainCount: number;
   totalLengthKm: number;
   scenarioName: string;
+}
+
+/** パターンダイヤ作成ルール */
+export interface PatternTimetableRule {
+  id: string;
+  name: string;
+  trainClass: TrainClass;
+  startNodeId: string;
+  endNodeId: string;
+  waypoints?: RouteWaypoint[];
+  firstDepSec: number;
+  lastDepSec: number;
+  headwaySec: number;
+  roundTrip?: boolean;
+  turnbackDwellSec?: number;
+}
+
+/** ダイヤ編集中のリアルタイム診断結果（編集は阻害しない） */
+export type TimetableDiagnosticKind =
+  | "headway"
+  | "platform"
+  | "turnback"
+  | "physics_speed"
+  | "duty_continuity"
+  | "uncertain_platform";
+
+export interface TimetableDiagnostic {
+  id: string;
+  kind: TimetableDiagnosticKind;
+  severity: "warn" | "error";
+  trainIds: string[];
+  stationGroupId?: string;
+  message: string;
+}
+
+export interface StationTimetableEntry {
+  trainId: string;
+  number: string;
+  trainClass: TrainClass;
+  direction: "outbound" | "inbound";
+  departureSec: number;
+  hour: number;
+  minute: number;
+  second: number;
+  destinationName: string;
+  platform: number;
+  isDeadhead: boolean;
+}
+
+export interface StationTimetableView {
+  stationGroupId: string;
+  stationName: string;
+  outboundByHour: Record<number, StationTimetableEntry[]>;
+  inboundByHour: Record<number, StationTimetableEntry[]>;
+  allEntries: StationTimetableEntry[];
+}
+
+export interface TrainLegMargin {
+  fromStopIndex: number;
+  toStopIndex: number;
+  scheduledSec: number;
+  basePhysicsSec: number;
+  marginSec: number;
+  marginPct: number;
+}
+
+/** スジ図上の待避・緩急接続候補 */
+export interface OvertakeConnectionCandidate {
+  id: string;
+  slowTrainId: string;
+  fastTrainId: string;
+  slowNumber: string;
+  fastNumber: string;
+  slowClass: TrainClass;
+  fastClass: TrainClass;
+  direction: "outbound" | "inbound";
+  /** 接近・交差が発生する区間の直前駅グループID */
+  precedeStationGroupId: string;
+  precedeStationName: string;
+  /** 接近・交差が発生する区間の次駅グループID */
+  nextStationGroupId: string;
+  nextStationName: string;
+  /** スジ図上の代表時刻（秒） */
+  timeSec: number;
+  /** 交差または追い上げ接近 */
+  kind: "overtake" | "connection";
+  canOvertakeAtPrecede: boolean;
+  canConnectAtNext: boolean;
+}
+
+/** ダイヤ案比較（Before / After スナップショット）用メトリクス */
+export interface TimetableComparisonMetrics {
+  trainCount: number;
+  assignedTrainsetCount: number;
+  unassignedTrainCount: number;
+  maxSimultaneousTrains: number;
+  requiredFleetCount: number;
+  warnings: {
+    total: number;
+    headway: number;
+    platform: number;
+    turnback: number;
+    physics: number;
+    dutyContinuity: number;
+    uncertainPlatform: number;
+  };
+  travelTimeAchieveRate: number;
+  transportAchieveRate: number;
+  missingOutboundDepotIds: string[];
+  missingInboundDepotIds: string[];
 }

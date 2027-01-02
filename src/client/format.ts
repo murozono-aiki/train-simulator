@@ -29,7 +29,7 @@ export function formatHmsInput(sec: number): string {
 }
 
 /**
- * "7:5" / "07:05" / "24:30:00" / "26:00" / 全角 "０７：１５" を秒へ変換する（鉄道26時間表記対応）。
+ * "7:5" / "07:05" / "24:30:00" / "26:00" / 全角 "０７：１５" / テンキー "0730" / "073015" を秒へ変換する（鉄道26時間表記対応）。
  * 不正時は null。
  */
 export function tryParseTimeToSec(val: string): number | null {
@@ -52,6 +52,29 @@ export function tryParseTimeToSec(val: string): number | null {
   if (hm) {
     const h = Number(hm[1]);
     const m = Number(hm[2]);
+    if (h >= 0 && h <= 26 && m >= 0 && m <= 59) {
+      if (h === 26 && m > 0) return null;
+      return h * 3600 + m * 60;
+    }
+    return null;
+  }
+  // テンキー連続入力: 6桁 HHMMSS
+  const d6 = /^(\d{2})(\d{2})(\d{2})$/.exec(normalized);
+  if (d6) {
+    const h = Number(d6[1]);
+    const m = Number(d6[2]);
+    const s = Number(d6[3]);
+    if (h >= 0 && h <= 26 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
+      if (h === 26 && (m > 0 || s > 0)) return null;
+      return h * 3600 + m * 60 + s;
+    }
+    return null;
+  }
+  // テンキー連続入力: 4桁 HHMM
+  const d4 = /^(\d{2})(\d{2})$/.exec(normalized);
+  if (d4) {
+    const h = Number(d4[1]);
+    const m = Number(d4[2]);
     if (h >= 0 && h <= 26 && m >= 0 && m <= 59) {
       if (h === 26 && m > 0) return null;
       return h * 3600 + m * 60;

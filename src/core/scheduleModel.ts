@@ -63,15 +63,15 @@ export function getTimeOfDayDemandFactor(
 
 /**
  * 時間帯ごとの標準運転間隔（秒）を返す。
- * ラッシュ時 6分（360s）、日中 15分（900s）、早朝・深夜 20分（1200s）。
+ * ラッシュ時 6分（360s）、日中 15分（900s、overrideDaytimeSec 指定時はその値）、早朝・深夜 20分（1200s）。
  */
-export function getExpectedHeadwaySecForTime(timeSec: number): number {
+export function getExpectedHeadwaySecForTime(timeSec: number, overrideDaytimeSec?: number): number {
   const h = Math.max(3, Math.min(26, timeSec / 3600));
   if ((h >= 6.5 && h <= 9.5) || (h >= 16.5 && h <= 20.5)) {
-    return 360;
+    return overrideDaytimeSec ? Math.max(180, Math.round(overrideDaytimeSec * 0.6)) : 360;
   }
   if (h >= 9.5 && h < 16.5) {
-    return 900;
+    return overrideDaytimeSec ?? 900;
   }
   return 1200;
 }

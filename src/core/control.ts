@@ -904,10 +904,31 @@ export function computeSignalAspects(
   incidents: Incident[],
   parkedTrainsets?: ParkedTrainset[],
   preFilteredActiveTrains?: TrainRuntimeState[],
+  manualSignalOverrides?: Record<string, "R" | "YY" | "G">,
 ): Record<string, ComputedSignalAspect> {
   const signals = graph.signals ?? [];
   const result: Record<string, ComputedSignalAspect> = {};
   if (signals.length === 0) return result;
+
+  const applyManualOverrides = () => {
+    if (!manualSignalOverrides) return;
+    const edgeByIdLocal = new Map<string, TrackEdge>();
+    for (let i = 0; i < graph.edges.length; i++) edgeByIdLocal.set(graph.edges[i].id, graph.edges[i]);
+    for (let i = 0; i < signals.length; i++) {
+      const sig = signals[i];
+      const forced = manualSignalOverrides[sig.id];
+      if (!forced) continue;
+      const e = edgeByIdLocal.get(sig.edgeId);
+      const maxKmh = e?.maxSpeedKmh ?? 100;
+      if (forced === "R") {
+        result[sig.id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
+      } else if (forced === "YY") {
+        result[sig.id] = { aspect: "YY", speedLimitKmh: Math.min(25, maxKmh), clearBlocks: 1 };
+      } else {
+        result[sig.id] = { aspect: "G", speedLimitKmh: maxKmh, clearBlocks: 4 };
+      }
+    }
+  };
 
   const emergencyStop =
     incidents.length > 0 && incidents.some((i) => !i.resolved && i.type === "EMERGENCY_STOP");
@@ -915,6 +936,7 @@ export function computeSignalAspects(
     for (let i = 0; i < signals.length; i++) {
       result[signals[i].id] = { aspect: "R", speedLimitKmh: 0, clearBlocks: 0 };
     }
+    applyManualOverrides();
     return result;
   }
 
@@ -1482,6 +1504,7 @@ export function computeSignalAspects(
     };
   }
 
+  applyManualOverrides();
   return result;
 }
 

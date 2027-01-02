@@ -111,4 +111,37 @@ describe("保存路線 API（10件上限・上書き・最終使用更新・0件
     }>();
     expect(userRow?.zero_routes_since).not.toBeNull();
   });
+
+  it("512KB 超の大規模 JSON（30駅級相当）を D1 gz: 圧縮で保存・透過復元できる", async () => {
+    const reg = await exports.default.fetch("http://localhost:8787/api/auth/register/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "bigrouteuser", password: "password-big-123" }),
+    });
+    const cookie = extractCookie(reg);
+
+    const bigDoc = makeDoc("大規模テスト");
+    // 550KB 超となるよう説明文字列を拡張（gzip では非常に小さくなる）
+    bigDoc.demandMap.description = "あ".repeat(220_000);
+    const save = await exports.default.fetch("http://localhost:8787/api/routes", {
+      method: "POST",
+      headers: { Cookie: cookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "大規模テスト", document: bigDoc }),
+    });
+    expect(save.status).toBe(201);
+    const routeId = ((await save.json()) as { id: string }).id;
+
+    const rawRow = await env.DB.prepare(`SELECT payload_json FROM saved_routes WHERE id = ?`).bind(routeId).first<{
+      payload_json: string;
+    }>();
+    expect(rawRow?.payload_json.startsWith("gz:")).toBe(true);
+
+    const loaded = await exports.default.fetch(`http://localhost:8787/api/routes/${routeId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(loaded.status).toBe(200);
+    const loadedJson = (await loaded.json()) as { document: { name: string; demandMap: { description: string } } };
+    expect(loadedJson.document.name).toBe("大規模テスト");
+    expect(loadedJson.document.demandMap.description.length).toBe(220_000);
+  });
 });

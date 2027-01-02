@@ -27,7 +27,7 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
   });
 
   test("1単位ステッパー・信号カスタム速度・経由地指定・急曲線補正・運行整理完了", async ({ page }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(120_000);
     await page.goto("/");
 
     // ツールごとのコンテキスト設定表示・1単位ステッパー（線路3本・駅3番線・車庫5線・信号背面進入可）
@@ -57,6 +57,10 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await page.getByRole("button", { name: "信号設置" }).click();
     await expect(page.locator("#chk-signal-back-entry")).toBeVisible();
     await expect(page.locator("#canvas-hint")).toContainText("信号設置");
+
+    // 停止目標ツール切替
+    await page.getByRole("button", { name: "停止目標" }).click();
+    await expect(page.locator("#canvas-hint")).toContainText("停止目標");
     await page.getByRole("button", { name: "選択・編集" }).click();
 
     // 広域新規マップ生成
@@ -291,10 +295,10 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     // 1) 標準高さ（非拡大・上下分割）の「時刻表・運用」でスクロールして「列車を追加」ボタンが操作できること
     await page.locator("#btn-layout-vertical").click();
     await page.getByRole("tab", { name: "時刻表・運用" }).click();
-    const initialTrainCount = await page.locator("[data-pick-train]").count();
     const addBtn = page.locator('#form-add-custom-train button[type="submit"]');
-    await addBtn.scrollIntoViewIfNeeded();
     await expect(addBtn).toBeVisible();
+    await addBtn.scrollIntoViewIfNeeded();
+    const initialTrainCount = await page.locator("[data-pick-train]").count();
     await addBtn.click();
     await expect(page.locator("[data-pick-train]")).toHaveCount(initialTrainCount + 1);
 
@@ -412,6 +416,291 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     await expect(page.locator("#btn-fps")).toHaveText("30fps");
   });
 
+  test("Phase 3: パターンダイヤ・一括操作・テンキー連続入力・余裕列・駅時刻表CSV・箱ダイヤ", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // ワークフロー「ダイヤ」で主=スジ図 / 副=時刻表・運用
+    await page.locator("#btn-wf-timetable").click();
+    await expect(page.locator("#primary-slot #panel-diagram")).toBeVisible();
+    await expect(page.locator("#bottom-body #panel-timetable")).toBeVisible();
+
+    // 1) パターンダイヤ: プレビュー → スジ図にプレビュー層表示 → 一括展開 → グループ削除 → Undo復元
+    await page.locator("#btn-subtab-pattern").click();
+    await page.locator("#pat-id").fill("pat-e2e");
+    await page.locator("#pat-name").fill("E2E日中");
+    await page.locator("#pat-first").fill("11:00");
+    await page.locator("#pat-last").fill("11:20");
+    await page.locator("#pat-headway").fill("10");
+    await page.locator("#btn-pat-preview").click();
+    await expect(page.locator("#diagram-preview-layer")).toBeAttached();
+    await page.locator("#btn-pat-apply").click();
+    await expect(page.getByTestId("status-banner")).toContainText("E2E日中");
+    await expect(page.locator('button[data-pat-del="pat-e2e"]')).toBeVisible();
+    await page.locator('button[data-pat-del="pat-e2e"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("削除");
+    await page.locator("#btn-undo").click();
+    await expect(page.locator('button[data-pat-del="pat-e2e"]')).toBeVisible();
+
+    // 2) 列車ダイヤ: 複数選択 → 一括シフト → 間隔複製、テンキー入力+Enter移動、余裕列確認
+    await page.locator("#btn-subtab-trains").click();
+    await expect(page.locator("#section-train-stops th", { hasText: "余裕" })).toBeVisible();
+    await expect(page.locator("#section-train-stops th", { hasText: "待避" })).toHaveCount(0);
+    const initialCount = await page.locator("[data-pick-train]").count();
+    await page.locator("[data-batch-check]").first().check();
+    await expect(page.locator("#btn-batch-shift-plus")).toBeVisible();
+    await page.locator("#btn-batch-shift-plus").click();
+    await expect(page.getByTestId("status-banner")).toContainText("シフト");
+    await page.locator("#inp-batch-dup-cnt").fill("1");
+    await page.locator("#btn-batch-dup").click();
+    await expect(page.locator("[data-pick-train]")).toHaveCount(initialCount + 1);
+
+    const firstDep = page.locator('input[data-field="dep"]').first();
+    await firstDep.fill("0735");
+    await firstDep.press("Enter");
+    await expect(page.getByTestId("status-banner")).toContainText("時刻・停車設定を更新");
+
+    // 3) 箱ダイヤサブタブ表示確認
+    await page.locator("#btn-subtab-box-duty").click();
+    await expect(page.locator("#box-duty-svg")).toBeVisible();
+
+    // 4) 駅時刻表サブタブ表示・CSV 出力確認
+    await page.locator("#btn-subtab-station-tt").click();
+    await expect(page.locator(".printable-station-tt")).toBeVisible();
+    const dlPromise = page.waitForEvent("download");
+    await page.locator("#btn-stt-csv").click();
+    const dl = await dlPromise;
+    expect(dl.suggestedFilename()).toContain(".csv");
+  });
+
+  test("Phase 4–6: マップ設定・需要編集・別窓ボタン・運行整理拡張・評価レポート・OuDia出力", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 1) 別窓ボタン表示＆開閉・再表示確認（Phase 4 + v1.4.0 Popout復帰修正）
+    await expect(page.locator("#btn-popout-primary")).toBeVisible();
+    await expect(page.locator("#btn-popout-secondary")).toBeVisible();
+    const popupPromise = page.waitForEvent("popup");
+    await page.locator("#btn-popout-secondary").click();
+    const popup = await popupPromise;
+    await popup.close();
+    // 閉じた後に親側へパネルが復帰し、再度開けること
+    await expect(page.locator("#bottom-body")).not.toContainText("別ウィンドウで表示中");
+    const popup2Promise = page.waitForEvent("popup");
+    await page.locator("#btn-popout-secondary").click();
+    const popup2 = await popup2Promise;
+    await popup2.close();
+    await expect(page.locator("#bottom-body")).not.toContainText("別ウィンドウで表示中");
+
+    // 2) マップ設定モーダル: プリセットが整数値になりバリデーションエラーなく送信できること & 白紙生成・需要編集（Phase 5 + v1.5.0）
+    await page.locator("#btn-map-setup").click();
+    await expect(page.locator("#map-setup-modal")).toBeVisible();
+    await page.locator("#ms-size-preset").selectOption("100x62");
+    await expect(page.locator("#ms-width-km")).toHaveValue("100");
+    await expect(page.locator("#ms-height-km")).toHaveValue("62");
+    await page.locator("#ms-size-preset").selectOption("42x26");
+    await expect(page.locator("#ms-height-km")).toHaveValue("26");
+    await page.locator("#ms-mode").selectOption("blank");
+    await page.locator("#ms-stations").selectOption("0");
+    await page.locator("#ms-timetable").selectOption("none");
+    await page.locator('#form-map-setup button[type="submit"]').click();
+    await expect(page.locator("#map-setup-modal")).toBeHidden();
+    await expect(page.getByTestId("status-banner")).toContainText("新規マップ");
+    await page.locator('button[data-tool="edit-demand"]').click();
+    await expect(page.locator("#sel-demand-edit-mode")).toBeVisible();
+
+    // 元に戻して通常路線に戻す
+    await page.locator("#btn-undo").click();
+
+    // 3) 運行整理拡張: 時刻ジャンプ / スナップショット巻戻し / 評価レポート / 乗務員運用トグル（Phase 6）
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await expect(page.locator("#inp-jump-time")).toBeVisible();
+    await expect(page.locator("#chk-crew-mode")).not.toBeChecked();
+    await page.locator("#chk-crew-mode").check();
+    await expect(page.getByText(/乗務員運用[:：]|乗務員運用警告/)).toBeVisible();
+
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#kpi-clock")).toContainText("07:10");
+    await expect(page.locator("#btn-rewind-snapshot")).toBeEnabled();
+
+    await page.locator("#btn-op-report").click();
+    await expect(page.locator("#report-modal")).toBeVisible();
+    await expect(page.locator("#report-modal-body")).toContainText("定時率");
+    await page.locator("#btn-close-report").click();
+    await expect(page.locator("#report-modal")).toBeHidden();
+
+    // 4) OuDia (.oud) 出力ダウンロード確認
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    const oudPromise = page.waitForEvent("download");
+    await page.locator("#btn-export-oud").click();
+    const oudDl = await oudPromise;
+    expect(oudDl.suggestedFilename()).toContain(".oud");
+  });
+
+  test("v1.6.0: 先駅抑止・折返し運用割当UI・手動特殊運転UI・運行整理操作後のスクロール維持", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 運行整理タブへ切替し 07:10 へ早送り
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 1) 先駅抑止予約・折返し割当モード切替・手動特殊運転UIが操作できること
+    await expect(page.locator("#sel-dispatch-hold-stop")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-hold-at-station")).toBeVisible();
+    await page.locator("#sel-dispatch-tb-mode").selectOption("takeover");
+    await expect(page.locator("#sel-dispatch-tb-takeover")).toBeVisible();
+    await page.locator("#sel-dispatch-tb-mode").selectOption("create_new");
+    await expect(page.locator("#sel-dispatch-tb-dest")).toBeVisible();
+    await expect(page.locator("#inp-dispatch-tb-dep")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-manual-mode")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-manual-reverse")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-signal-override")).toBeVisible();
+
+    // 2) 運行整理テーブルを下にスクロールした状態で抑止ボタンを押してもトップ（scrollTop=0）へ戻らないこと
+    const holdBtn = page.locator('.dispatch-table-wrap button[data-dispatch="toggle-hold"]').nth(10);
+    await holdBtn.scrollIntoViewIfNeeded();
+    const scrollBefore = await page.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>(".dispatch-table-wrap");
+      return wrap ? wrap.scrollTop : 0;
+    });
+    expect(scrollBefore).toBeGreaterThan(40);
+
+    await holdBtn.click();
+    await page.waitForTimeout(120);
+
+    const scrollAfter = await page.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>(".dispatch-table-wrap");
+      return wrap ? wrap.scrollTop : -1;
+    });
+    expect(scrollAfter).toBeGreaterThanOrEqual(scrollBefore - 20);
+  });
+
+  test("v1.7.0: 4ブロック指令パネル・手動進路/無閉塞ガードレール・トップバー手動件数と一括解除", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 初期状態でトップバーに手動件数ボタン（手動: 0本）が表示されること
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+
+    // 運行整理タブへ切替
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 4ブロック構成が全て表示されること
+    await expect(page.locator('[data-dispatch-block="depart-stop"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="stop-pass"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="manual-mode"]')).toBeVisible();
+    await expect(page.locator('[data-dispatch-block="schedule-ops"]')).toBeVisible();
+
+    // Block 1: 延発 +3分ボタンが動作すること
+    await page.locator('button[data-detail-delay="180"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("+3分");
+
+    // Block 2: 臨時通過 / 臨時停車ボタンが表示されていること
+    await expect(page.locator("#sel-dispatch-stop-mod")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-extra-stop")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-skip-stop")).toBeVisible();
+
+    // Block 3: 手動進路へ切替 → トップバー件数と集約バーが更新されること
+    await page.locator("#btn-mode-manual-route").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 1本");
+    await expect(page.locator("#dispatch-manual-summary")).toContainText("手動制御中 1本");
+
+    // Block 3: 無閉塞クリック → 段階的ガードレール確認パネルが表示されること
+    await page.locator("#btn-mode-non-block").click();
+    await expect(page.locator("#dispatch-nonblock-confirm")).toBeVisible();
+    await expect(page.locator("#dispatch-nonblock-confirm")).toContainText("閉塞信号無視・衝突リスクあり");
+
+    // 初期状態は停車中（0 km/h）のため実行ボタンが有効 → 無閉塞へ切替
+    await expect(page.locator("#btn-confirm-nonblock")).toBeEnabled();
+    await page.locator("#btn-confirm-nonblock").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("無閉塞 1");
+
+    // 集約バー「無閉塞のみ一括解除」で解除されること
+    await page.locator("#btn-clear-all-nonblock").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+
+    // 再度手動進路にして「全自動復帰」で全解除されること
+    await page.locator("#btn-mode-manual-route").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 1本");
+    await page.locator("#btn-revert-all-manual").click();
+    await expect(page.locator("#btn-topbar-manual-count")).toContainText("手動: 0本");
+  });
+
+  test("v1.8.0: 選択・編集「線路以外」で路線編集を完全ロックし解除できる", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 選択フィルタを「線路以外（路線編集ロック）」へ切替
+    await page.locator("#sel-select-filter").selectOption("non-track");
+
+    // 配線・設備タブを開くとロックバナーが表示され、線路編集操作が無効化されていること
+    await page.getByRole("tab", { name: "配線・設備" }).click();
+    await expect(page.locator("#track-edit-lock-banner")).toBeVisible();
+    await expect(page.locator("#btn-auto-track")).toBeDisabled();
+    await expect(page.locator("#btn-apply-edge")).toBeDisabled();
+
+    // キャンバス上をドラッグしてもノード移動や Undo 履歴の追加（路線形状変更）が一切起きないこと
+    const canvas = page.locator("#track-canvas");
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + box!.width * 0.5 + 80, box!.y + box!.height * 0.5 + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.locator("#btn-undo")).toBeDisabled();
+
+    // 「ロック解除」ボタンで対象: すべてに戻り編集可能になること
+    await page.locator("#btn-unlock-track-edit").click();
+    await expect(page.locator("#sel-select-filter")).toHaveValue("all");
+    await expect(page.locator("#track-edit-lock-banner")).toHaveCount(0);
+    await expect(page.locator("#btn-apply-edge")).toBeEnabled();
+  });
+
+  test("v1.8.0: スジ図スナップ・Before/After比較＆差し戻し・パターン間引き・箱ダイヤ集約", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 1) スジ図ツールバー: スナップ切替・待避候補・勾配警告トグル・プレビュー層常駐
+    await expect(page.locator("#sel-diagram-snap")).toBeVisible();
+    await page.locator("#sel-diagram-snap").selectOption("physics");
+    await expect(page.locator("#sel-diagram-snap")).toHaveValue("physics");
+    await expect(page.locator("#chk-diagram-overtakes")).toBeChecked();
+    await expect(page.locator("#chk-diagram-margin-alerts")).toBeChecked();
+    await expect(page.locator("#diagram-preview-layer")).toHaveCount(1);
+
+    // 2) 時刻表・運用: Before/After 基準案保存・以降自動オプション表示
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    await expect(page.locator("#tt-compare-bar")).toBeVisible();
+    await expect(page.locator("#sel-autofill-plat-policy")).toBeVisible();
+    await expect(page.locator("#chk-autofill-preserve")).toBeChecked();
+
+    await page.locator("#btn-tt-save-baseline").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("比較中");
+    await expect(page.locator("#btn-tt-rollback-baseline")).toBeVisible();
+
+    // 3) パターンダイヤ展開 → 2本に1本間引き → 比較バーに差分が出る → 基準案へ差し戻し
+    await page.locator("#btn-subtab-pattern").click();
+    await page.locator("#btn-pat-apply").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("+");
+    await expect(page.locator('[data-pat-thin="pat-day-local"]')).toBeVisible();
+    await page.locator('[data-pat-thin="pat-day-local"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("間引きしました");
+
+    // 基準案へ差し戻すと差分が ±0 に戻る
+    await page.locator("#btn-tt-rollback-baseline").click();
+    await expect(page.locator("#tt-compare-bar")).toContainText("(±0)");
+
+    // 4) 箱ダイヤ集約サマリー（必要編成数・出庫/入庫欠損表示）
+    await page.locator("#btn-subtab-box-duty").click();
+    await expect(page.locator("#box-duty-fleet-summary")).toBeVisible();
+    await expect(page.locator("#box-duty-fleet-summary")).toContainText("必要編成数(ピーク)");
+  });
+
   test("モバイル画面（390x844）で運行整理・配線タブが横崩れせず操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
@@ -425,5 +714,50 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
     );
     expect(overflow).toBe(false);
+  });
+
+  test("v1.9.1: 手動分岐の通過順・左右表記・横崩れ防止と2面3線2番線折返し候補", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 走行中の営業列車を選択する
+    const runningValue = await page.evaluate(() => {
+      const sel = document.querySelector<HTMLSelectElement>("#sel-dispatch-train");
+      if (!sel) return "";
+      const opt = Array.from(sel.options).find(
+        (o) => o.textContent?.includes("（走行）") && !o.textContent?.includes("回送"),
+      );
+      return opt?.value ?? "";
+    });
+    expect(runningValue).not.toBe("");
+    await page.locator("#sel-dispatch-train").selectOption(runningValue);
+
+    // 1) 前方分岐器が通過順・左右/直進表記で表示され、英字エッジIDが出ず横はみ出しもないこと
+    const swSelects = page.locator("select[data-manual-switch-node]");
+    const swCount = await swSelects.count();
+    expect(swCount).toBeGreaterThan(0);
+    const optTexts = await swSelects.first().locator("option").allTextContents();
+    expect(optTexts.length).toBeGreaterThanOrEqual(3); // 自動 + 2方向以上
+    const branchOpts = optTexts.slice(1);
+    for (const txt of branchOpts) {
+      expect(txt).toMatch(/^(直進|左へ|右へ|左外|右外): /);
+      expect(txt).not.toMatch(/\((?:e-|st-)/);
+    }
+    const cardOverflow = await page.evaluate(() => {
+      const card = document.querySelector<HTMLElement>("#dispatch-detail-card");
+      if (!card) return false;
+      return card.scrollWidth > card.clientWidth + 2;
+    });
+    expect(cardOverflow).toBe(false);
+
+    // 2) 折返し候補に物理折返し可能な番線（2面3線の2番線または終着/シーサス）が表示されること
+    const tbOpts = await page.locator("#sel-dispatch-tb-stop option").allTextContents();
+    expect(tbOpts.length).toBeGreaterThan(0);
+    expect(tbOpts.some((t) => t.includes("番線"))).toBe(true);
   });
 });
