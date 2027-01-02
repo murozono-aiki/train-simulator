@@ -45,7 +45,25 @@ async function callApi<T>(url: string, init?: RequestInit): Promise<ApiResult<T>
       },
     });
     const text = await res.text();
-    const json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    let json: Record<string, unknown> = {};
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (parsed && typeof parsed === "object") {
+          json = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // HTML エラーページ（502/504/403 等）などの非 JSON 応答でも HTTP ステータスを保持する
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: `サーバーエラーが発生しました（HTTP ${res.status}）。`,
+            code: "NON_JSON_ERROR",
+          };
+        }
+      }
+    }
     if (!res.ok) {
       return {
         ok: false,

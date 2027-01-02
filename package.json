@@ -1,11 +1,12 @@
 {
   "name": "sujimia",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
   "description": "スジミア（Sujimia）— 路線・ダイヤ・運行整理シミュレーター",
   "scripts": {
     "dev": "cf dev",
+    "lint": "node scripts/check-code-health.mjs",
     "build": "npm run typecheck && cf build",
     "typecheck": "cf workers types && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
     "test": "npm run test:unit && npm run test:integration",

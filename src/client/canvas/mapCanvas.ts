@@ -101,6 +101,8 @@ export interface MapCanvasOptions {
   onSelectNode: (nodeId: string) => void;
   onSelectSignal: (signalId: string) => void;
   onSelectTrain: (trainId: string) => void;
+  onDragStart?: (kind: "node" | "p1" | "p2", id: string) => void;
+  onDragEnd?: (kind: "node" | "p1" | "p2", id: string) => void;
   onMoveControlPoint: (edgeId: string, which: "p1" | "p2", worldPos: Point2D) => void;
   onMoveNode: (nodeId: string, worldPos: Point2D) => void;
   onBuildTrackSegment: (ev: BuildTrackEvent) => { lastNodeId: string; endPoint: Point2D; endTangent: Point2D } | null;
@@ -678,11 +680,13 @@ export class MapCanvasRenderer {
           if (Math.hypot(sx - sp1.x, sy - sp1.y) <= 13) {
             this.dragMode = "p1";
             this.dragId = edge.id;
+            this.opts.onDragStart?.("p1", edge.id);
             return;
           }
           if (Math.hypot(sx - sp2.x, sy - sp2.y) <= 13) {
             this.dragMode = "p2";
             this.dragId = edge.id;
+            this.opts.onDragStart?.("p2", edge.id);
             return;
           }
         }
@@ -746,6 +750,7 @@ export class MapCanvasRenderer {
             } else {
               this.dragMode = "node";
               this.dragId = node.id;
+              this.opts.onDragStart?.("node", node.id);
             }
             return;
           }
@@ -836,6 +841,9 @@ export class MapCanvasRenderer {
       // ドラッグなしの短い右クリック（<= 5px）のみ連続敷設を終了する
       if (this.dragMode === "pan" && this.panStartButton === 2 && this.panDraggedPx <= 5) {
         this.cancelBuildChain();
+      }
+      if ((this.dragMode === "node" || this.dragMode === "p1" || this.dragMode === "p2") && this.dragId) {
+        this.opts.onDragEnd?.(this.dragMode, this.dragId);
       }
       this.dragMode = "none";
       this.dragId = null;

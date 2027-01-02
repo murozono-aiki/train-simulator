@@ -8,6 +8,44 @@
 
 ---
 
+## [1.9.0] - 2027-01-02
+
+### 変更内容
+- **クライアント状態管理の純粋モジュール化とライフサイクル一本化**:
+  - `src/client/state/workspaceState.ts`（新規）: 廃止予定だった二重管理フィールド `bottomTab` を完全撤去し、`primaryView` / `secondaryView` / `layoutMode` / `bottomCollapsed` / `mobileTab` および `isWorkspaceViewVisible`・`parseUiPrefs` を純粋関数へ分離。
+  - `src/client/state/appLifecycle.ts`（新規）: `UndoHistory`・`SimSnapshotHistory`・マップ識別キー（`documentKey`）付き `BaselineSnapshot` を分離。
+  - `src/client/main.ts` に単一の編集コミット入口 `commitDocumentEdit` とドキュメント読込入口 `loadNewDocument` を導入し、Undo 履歴・解析キャッシュ・下書き保存・`simSnapshots` 初期化・`baselineSnapshot` 整合チェックの呼び忘れを構造的に解消。
+- **巨大ファイル `src/client/main.ts`（8,261 行 → 1,485 行）のビュー・コントローラ単位分割**:
+  - `src/client/views/` 配下に `viewHost.ts`・`shellTemplate.ts`・`topbarView.ts`・`diagramView.ts`・`timetableCompareBar.ts`・`timetableTrainsView.ts`・`timetableStopEditor.ts`・`timetablePatternView.ts`・`timetableDutiesView.ts`・`timetableStationReachView.ts`・`dispatchCommandCard.ts`・`dispatchView.ts`・`trackEditorView.ts`（計 13 ファイル、すべて 900 行以内）を切り出し。
+  - `src/client/controllers/` 配下に `canvasEditController.ts`・`shellBindings.ts`・`persistenceController.ts`・`simLoopController.ts`・`popoutController.ts`・`panelDomHelpers.ts`・`analysisHelpers.ts`（計 7 ファイル）を切り出し、イベント配線・永続化・再生ループ・別窓管理を分離。
+- **コア層の大規模モジュール分割（外部 API 互換維持）**:
+  - `src/core/simulation.ts`（4,287 行）を `simHelpers.ts`・`simRouting.ts`・`simManual.ts`・`simDispatch.ts`・`simulation.ts` へ責務分離（`simulation.ts` から全公開 API を再エクスポート）。
+  - `src/core/autogen.ts`（3,646 行）を `autogenTrack.ts`・`autogenTimeline.ts`・`autogenTimetable.ts`・`autogen.ts`（ファサード）へ責務分離。
+- **構造的原因に起因する不具合の一括修正**:
+  - 別マップ読込・新規作成時に旧マップの `baselineSnapshot`（Before/After 基準案）が残留して差し戻しで破損する不具合を修正（`documentKey` 照合＋自動クリア）。
+  - `resetSimulation`・読込・Undo/Redo 時に巻戻し用 `simSnapshots` が残留する不具合を修正。
+  - クラウド読込でもローカル `.tnet` 読込同様に Undo 履歴を積むよう統一。
+  - スジ図ポップアウト時に `#diagram-now-line` が更新されない不具合を `getPanelEl("diagram")` 経由参照へ修正。`onSelectSignal`・`computeSelectedTrainHighlight`・モバイルタブ切替の旧 `bottomTab` / 不要キャッシュ破棄も修正。
+  - キャンバス上のノード・ベジェ制御点ドラッグに `onDragStart` / `onDragEnd` を追加し、Undo 対応＋ドラッグ終了時一括保存へ改善。`+`/`-`/`0`/矢印キーをキャンバス外フォーカス時でも有効化。
+  - `src/core/crew.ts` の乗務員別駅ワープ不具合、`src/core/oudia.ts` の `Dia.` 二重出力・単一時刻発時刻解釈、`src/core/tnet.ts` の旧 `512KB` エラー文言、`src/client/api.ts` の非 JSON エラー時の HTTP ステータス欠落、`worker/index.ts` のハードコードバージョン（`package.json` 参照へ変更）を修正。
+- **機械的ガードレール・クライアント単体テスト・ドキュメント整備**:
+  - ゼロ外部依存の静的検査スクリプト `scripts/check-code-health.mjs`（`npm run lint`）を追加し、`.github/workflows/ci.yml` に組み込み（`as any`・`bottomTab` 再導入・ポップアウト内部の `root.querySelector`・ファイル行数上限・バージョン同期を自動検証）。
+  - `tests/unit/client-state.test.ts`（新規）を追加し、ワークスペース状態遷移・履歴・基準案整合・乗務員・OuDia・API エラーを単体テスト化。
+  - `AGENTS.md` へ AI エージェント実装規約を追記し、`docs/architecture/overview.md` の旧マップサイズ記載とコンポーネント図を更新。
+
+### 設計決定 (ADR)
+
+#### ADR-034: クライアント／コアの責務分割・編集パイプライン一本化と静的コード健全性ガードレール
+- **背景**:
+  - `v1.0.0〜v1.8.0` の急速な機能拡張により `src/client/main.ts`（8,261 行・122 フィールド）・`src/core/simulation.ts`（4,287 行）・`src/core/autogen.ts`（3,646 行）が肥大化し、AI エージェントや開発者が局所修正を行うたびに「Undo/キャッシュ/`simSnapshots`/`baselineSnapshot` の呼び忘れ」「旧 `bottomTab` と `secondaryView` の不整合」「ポップアウト時の `root.querySelector` 欠落」といった回帰バグが発生しやすい構造になっていた。
+- **決定**:
+  - 状態変更の入口を `commitDocumentEdit` / `loadNewDocument` へ集約し、ビュー描画・イベント処理を `src/client/views/`、純粋状態ロジックを `src/client/state/`、シミュレーションおよび自動生成の責務を `sim*` / `autogen*` へ分離する。
+  - 外部依存を追加せず `scripts/check-code-health.mjs`（`npm run lint`）を CI へ組み込み、禁止パターンと肥大化を機械的に検知する。
+- **影響・利点**:
+  - 今後のバグ修正・UX 改善において変更対象ファイルが局所化され、人間にも AI エージェントにも見通しが良く、別箇所への意図しない副作用を起こしにくい基盤が整う。
+
+---
+
 ## [1.8.0] - 2026-12-31
 
 ### 変更内容

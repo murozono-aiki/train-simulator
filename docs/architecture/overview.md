@@ -46,18 +46,20 @@ graph TD
     Browser --> LocalDraft["localStorage / .tnet ファイル"]
 
     subgraph Frontend["クライアント層 (src/client/*)"]
-      UI["StatusBar / Inspector / Dispatch / Modals"]
-      Canvas["MapCanvas (HTML5 2D)"]
-      Diagram["DiagramSvg (SVG スジ図)"]
+      App["main.ts (オーケストレータ / commitDocumentEdit・loadNewDocument)"]
+      State["state/* (workspaceState.ts / appLifecycle.ts)"]
+      Controllers["controllers/* (canvasEdit / shellBindings / persistence / simLoop / popout)"]
+      Views["views/* (topbar / diagram / timetable* / dispatch* / trackEditor)"]
+      Canvas["MapCanvas (HTML5 2D) / DiagramSvg / BoxDutySvg / ReachabilitySvg"]
     end
 
     subgraph Core["純粋コアエンジン (src/core/*)"]
       Bezier["bezier.ts (3次ベジェ・平行オフセット・接線自動反転・LUTキャッシュ)"]
       Topology["topology.ts (物理1線駅/車庫/並設・自動渡り線・経由地探索・運用整合検出)"]
-      Demand["demand.ts / autogen.ts (25.2×15.75km広域需要・支線付自動生成)"]
+      Demand["demand.ts / autogen{Track,Timeline,Timetable}.ts (42×26km〜大都市圏需要・自動生成)"]
       Control["control.ts (逆向き現示連鎖R/YY/Y/YG/G・SPAD防止・ATS/ATC/CBTC)"]
-      Sim["timetable.ts / simulation.ts (編成運用表・ホーム先端停車・毎秒信号・整理)"]
-      Tnet["tnet.ts (.tnet gzip/JSON 入出力・旧互換)"]
+      Sim["timetable.ts / simulation.ts + sim{Helpers,Routing,Manual,Dispatch}.ts"]
+      Tnet["tnet.ts (.tnet gzip/JSON 入出力) / oudia.ts / crew.ts"]
       Lifecycle["lifecycle.ts (10件・1年・90日判定)"]
     end
 

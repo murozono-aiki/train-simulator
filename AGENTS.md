@@ -22,6 +22,7 @@
 | コマンド | 用途 |
 |---|---|
 | `npm run dev` | ローカル開発サーバー起動（`cf dev` / Workers + D1 ローカル模擬） |
+| `npm run lint` | コード保守性・アーキテクチャ規約の静的ガードレール検査（`scripts/check-code-health.mjs`） |
 | `npm run typecheck` | フロントエンドおよび Worker の TypeScript 型チェック |
 | `npm run build` | 型チェック + Cloudflare Build Output 生成（`cf build`） |
 | `npm test` | 単体テスト（Vitest）＋結合テスト（Miniflare / D1）の実行 |
@@ -50,3 +51,11 @@
   - `wrangler.jsonc` / `wrangler.toml` の新規追加禁止（本プロジェクトは `cf` CLI + `cloudflare.config.ts` を使用）。
   - 認証情報・シークレットのクライアントコード・リポジトリ埋め込み禁止。
 - 破壊的変更や外部依存関係の追加を行う際は、事前にユーザーへ確認を行ってください。
+- **コード保守性・AIエージェント実装規約（回帰バグ防止）**:
+  - `src/client/main.ts` は状態・ライフサイクルのオーケストレータに限定し（上限 1,500 行）、画面描画・イベント処理は必ず `src/client/views/*.ts` へ分離する（各ビュー 900 行以内を目安）。
+  - 路線・ダイヤの編集は原則 `commitDocumentEdit(...)`、新規マップ・`.tnet`・クラウド読込は `loadNewDocument(...)` を経由し、Undo 履歴・解析キャッシュ・`simSnapshots`・`baselineSnapshot` 整合・下書き保存を手動でバラバラに呼ばない。
+  - ワークスペース表示状態は `src/client/state/workspaceState.ts` の単一ソース（`workspace.primaryView` / `secondaryView` / `mobileTab`）で管理し、廃止済みの `bottomTab` を再導入しない。
+  - ポップアウト可能なビュー内の DOM 検索には `this.root.querySelector` を使わず、必ず `getPanelEl(view)` 経由で参照する。
+  - `worker/index.ts` にバージョン番号をハードコードしない（`package.json` から単一参照）。
+  - コア機能（`src/core/*`）の追加・修正時は肥大化した単一関数へ追記せず、責務ごとの純粋モジュール・関数へ分割する。
+  - 変更後は `npm run lint`・`npm run typecheck`・`npm test`・`npm run build`・`npm run test:e2e` を通して回帰がないことを確認する。
