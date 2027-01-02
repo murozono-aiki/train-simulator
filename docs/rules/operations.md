@@ -50,7 +50,7 @@
 - **CI（GitHub Actions）**:
   - `.github/workflows/ci.yml` で push / PR 時に静的ガードレール検査・型チェック・単体テスト・結合テスト・ビルド・Playwright E2E を自動実行します。
 - **CD（Cloudflare Workers Builds 連携済）**:
-  - 本プロジェクトは `cf` CLI（`cloudflare.config.ts`）を採用し、Cloudflare Worker **`sujimia`** と GitHub リポジトリ **`murozono-aiki/train-simulator`** を Workers Builds で連携しています。
+  - 本プロジェクトは `cf` CLI（`cloudflare.config.ts`）を採用し、Cloudflare Worker **`sujimia`** と GitHub リポジトリ **`riyoddoo/sujimia`** を Workers Builds で連携しています。
   - **本番環境**: `main` ブランチへのマージをトリガーに `npm run build` → `npx cf deploy --prebuilt` を自動実行し、`https://sujimia.riyoddoo.com` へデプロイします。
   - **Preview 環境**: 非 `main` ブランチへの push / PR をトリガーに `npm run typecheck` → `npx cf previews deploy` を自動実行し、`*-sujimia.murozono-aiki.workers.dev` へデプロイします。
   - Preview 環境では本番と完全分離した D1 データベース（`sujimia-db-preview`）を使用します。Preview URL は既定でパブリック公開されるため、必要に応じて Cloudflare Access で保護してください。
