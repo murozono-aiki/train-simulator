@@ -1,16 +1,17 @@
 import {
   canChangePlatformLive,
-  getSwitchBranchOptions,
   getTrainEffectiveManualMode,
+  getTrainTurnbackStopCandidates,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
+  getUpcomingSignalsForTrain,
+  getUpcomingSwitchesForTrain,
 } from "../../core/simulation";
 import { formatNodeDisplayName, getStationDisplayGroups } from "../../core/topology";
 import type {
   ManualOperationScope,
   SimulationState,
   TrackNode,
-  TrackSignal,
   TrainClass,
   TrainRuntimeState,
   TurnbackAssignmentOption,
@@ -45,11 +46,11 @@ export function buildDispatchCommandCardHtml(
 
   // ① 先の駅での抑止予約候補
   const minHoldIdx =
-    tr.status === "running"
-      ? Math.min(tr.effectiveStops.length, tr.currentStopIndex + 1)
+    tr.status === "stopped"
+      ? Math.max(0, tr.currentStopIndex)
       : tr.status === "scheduled"
         ? 1
-        : Math.max(0, tr.currentStopIndex);
+        : Math.min(tr.effectiveStops.length, tr.currentStopIndex + 1);
   const holdStopOptions = tr.effectiveStops
     .map((st, idx) => ({ st, idx }))
     .filter(({ idx }) => idx >= minHoldIdx);
@@ -77,38 +78,34 @@ export function buildDispatchCommandCardHtml(
     )
     .join("");
 
-  // ④ 折り返し・山切り候補（必ず現在駅以降の先の駅のみ）
-  const minTbIdx =
-    tr.status === "running"
-      ? Math.min(tr.effectiveStops.length, tr.currentStopIndex + 1)
-      : tr.status === "scheduled"
-        ? 1
-        : Math.max(1, tr.currentStopIndex);
-  const tbStopOptions = tr.effectiveStops
-    .map((st, idx) => {
-      const node = nodeById.get(st.nodeId);
-      return { st, idx, canTurnback: Boolean(node?.canTurnback || node?.kind === "station" || node?.kind === "depot") };
-    })
-    .filter(({ idx, canTurnback }) => idx >= minTbIdx && canTurnback);
+  // ④ 折り返し・山切り候補（物理的に進入かつ元来た方面へ折り返し可能な駅・番線のみ。2面3線の中線2番線も自動検出）
+  const tbStopCandidates = getTrainTurnbackStopCandidates(host.trackGraph, tr);
+  const activeTbCand =
+    (host.dispatchTurnbackStopIdx !== null
+      ? tbStopCandidates.find((c) => c.stopIndex === host.dispatchTurnbackStopIdx)
+      : undefined) ??
+    tbStopCandidates.find((c) => c.stopIndex < tr.effectiveStops.length - 1) ??
+    tbStopCandidates[0] ??
+    null;
+  host.dispatchTurnbackStopIdx = activeTbCand ? activeTbCand.stopIndex : null;
 
-  const activeTbIdx =
-    host.dispatchTurnbackStopIdx !== null && tbStopOptions.some((o) => o.idx === host.dispatchTurnbackStopIdx)
-      ? host.dispatchTurnbackStopIdx
-      : (tbStopOptions.find((o) => o.idx < tr.effectiveStops.length - 1)?.idx ?? tbStopOptions[0]?.idx ?? -1);
-  host.dispatchTurnbackStopIdx = activeTbIdx >= 0 ? activeTbIdx : null;
-
-  const tbStopOptHtml = tbStopOptions.length
-    ? tbStopOptions
-        .map(({ st, idx }) => {
-          const node = nodeById.get(st.nodeId);
-          const mark = node?.canTurnback ? " [折返設備]" : "";
-          return `<option value="${idx}" ${idx === activeTbIdx ? "selected" : ""}>${escapeHtml(formatStopShortLabel(st.nodeId))}${mark}（${formatHm(st.arrivalSec)}着）</option>`;
+  const tbStopOptHtml = tbStopCandidates.length
+    ? tbStopCandidates
+        .map((c) => {
+          const val = `${c.stopIndex}|${c.turnbackNodeId}`;
+          const isSel = activeTbCand?.stopIndex === c.stopIndex;
+          const platStr = `${c.turnbackPlatform}番線`;
+          return `<option value="${escapeHtml(val)}" ${isSel ? "selected" : ""}>${escapeHtml(c.stationName)} ${platStr} [${escapeHtml(c.reasonLabel)}]（${formatHm(c.arrivalSec)}着）</option>`;
         })
         .join("")
-    : `<option value="">折返候補なし</option>`;
+    : `<option value="">折返可能な駅なし</option>`;
 
-  const selectedTbStop = activeTbIdx >= 0 ? tr.effectiveStops[activeTbIdx] : undefined;
-  const dutyAnchorNodeId = tr.manualArrivedNodeId ?? selectedTbStop?.nodeId ?? tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId ?? "";
+  const selectedTbStop = activeTbCand ? tr.effectiveStops[activeTbCand.stopIndex] : undefined;
+  const dutyAnchorNodeId =
+    tr.manualArrivedNodeId ??
+    activeTbCand?.turnbackNodeId ??
+    tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId ??
+    "";
   const takeoverCandidates = dutyAnchorNodeId
     ? getTurnbackTakeoverCandidates(sim, host.trackGraph, tr.trainId, dutyAnchorNodeId)
     : [];
@@ -129,17 +126,19 @@ export function buildDispatchCommandCardHtml(
     : `<option value="">充当可能な既存列車なし</option>`;
 
   const destCandidates = dutyAnchorNodeId
-    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId)
+    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId, tr.direction)
     : [];
   if (destCandidates.length > 0 && !destCandidates.some((d) => d.nodeId === host.dispatchTurnbackDestNodeId)) {
     host.dispatchTurnbackDestNodeId = destCandidates[0].nodeId;
   }
+  const hasBothDirDests =
+    destCandidates.some((d) => d.isReverseDirection) && destCandidates.some((d) => !d.isReverseDirection);
   const destOptsHtml = destCandidates.length
     ? destCandidates
-        .map(
-          (d) =>
-            `<option value="${escapeHtml(d.nodeId)}" ${d.nodeId === host.dispatchTurnbackDestNodeId ? "selected" : ""}>${escapeHtml(d.name)} (${d.km.toFixed(1)}k)</option>`,
-        )
+        .map((d) => {
+          const dirMark = hasBothDirDests ? (d.isReverseDirection ? "[折返] " : "[進行先] ") : "";
+          return `<option value="${escapeHtml(d.nodeId)}" ${d.nodeId === host.dispatchTurnbackDestNodeId ? "selected" : ""}>${dirMark}${escapeHtml(d.name)} (${d.km.toFixed(1)}k)</option>`;
+        })
         .join("")
     : `<option value="">到達可能な行先なし</option>`;
 
@@ -154,53 +153,40 @@ export function buildDispatchCommandCardHtml(
     (Boolean(tr.manualArrivedNodeId) ||
       (tr.status === "stopped" && tr.currentStopIndex >= tr.effectiveStops.length - 1));
 
-  // ③ 付近の分岐器・信号機（手動制御）
-  const curPos = tr.position;
-  const nearbySwitches = host.trackGraph.nodes
-    .map((n) => ({
-      node: n,
-      opts: getSwitchBranchOptions(host.trackGraph, n.id),
-      dist: Math.hypot(n.position.x - curPos.x, n.position.y - curPos.y),
-    }))
-    .filter((x) => x.opts.length >= 2)
-    .sort((a, b) => a.dist - b.dist)
-    .slice(0, 6);
+  // ③ 現在の進路上で前方に通過する分岐器・信号機（通過順・進行方向から見た左右表記）
+  const upcomingSwitches = getUpcomingSwitchesForTrain(host.trackGraph, tr, sim.manualSwitchOverrides, 6);
+  const formatAheadDist = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(1)}km` : `${Math.round(m)}m`);
 
-  const manualSwitchHtml = nearbySwitches.length
-    ? nearbySwitches
-        .map(({ node, opts }) => {
-          const curLocked = sim.manualSwitchOverrides?.[node.id] ?? "";
+  const manualSwitchHtml = upcomingSwitches.length
+    ? upcomingSwitches
+        .map((sw) => {
+          const curLocked = sim.manualSwitchOverrides?.[sw.nodeId] ?? "";
+          const plannedOpt = sw.options.find((o) => o.isPlanned);
+          const autoLabel = plannedOpt ? `自動（${plannedOpt.directionLabel}）` : "自動";
           const optsHtml =
-            `<option value="">自動</option>` +
-            opts
+            `<option value="">${escapeHtml(autoLabel)}</option>` +
+            sw.options
               .map(
                 (o) =>
                   `<option value="${escapeHtml(o.edgeId)}" ${curLocked === o.edgeId ? "selected" : ""}>${escapeHtml(o.label)}</option>`,
               )
               .join("");
-          return `<label class="dispatch-manual-item"><span>${escapeHtml(node.name)}</span><select data-manual-switch-node="${escapeHtml(node.id)}" aria-label="${escapeHtml(node.name)}分岐">${optsHtml}</select></label>`;
+          const selectedOptLabel =
+            sw.options.find((o) => o.edgeId === curLocked)?.label ?? autoLabel;
+          const swTitle = `${sw.order}. ${sw.nodeName}（前方 ${formatAheadDist(sw.distanceAheadM)}）`;
+          return `<label class="dispatch-manual-item"><span title="${escapeHtml(swTitle)}">${sw.order}. ${escapeHtml(sw.nodeName)} <small style="color:var(--ink-muted)">(${formatAheadDist(sw.distanceAheadM)})</small></span><select data-manual-switch-node="${escapeHtml(sw.nodeId)}" aria-label="${escapeHtml(sw.nodeName)}分岐" title="${escapeHtml(selectedOptLabel)}">${optsHtml}</select></label>`;
         })
         .join("")
-    : `<span style="color:var(--ink-muted)">周辺に分岐器なし</span>`;
+    : `<span style="color:var(--ink-muted)">前方の進路上に分岐器なし</span>`;
 
-  const edgeById = new Map(host.trackGraph.edges.map((e) => [e.id, e]));
-  const nearbySignals = (host.trackGraph.signals ?? [])
-    .map((sig) => {
-      const e = edgeById.get(sig.edgeId);
-      if (!e) return null;
-      const dist = Math.hypot((e.p0.x + e.p3.x) * 0.5 - curPos.x, (e.p0.y + e.p3.y) * 0.5 - curPos.y);
-      return { sig, dist };
-    })
-    .filter((x): x is { sig: TrackSignal; dist: number } => x !== null)
-    .sort((a, b) => a.dist - b.dist)
-    .slice(0, 6);
-
-  const manualSignalHtml = nearbySignals.length
-    ? nearbySignals
-        .map(({ sig }) => {
+  const upcomingSignals = getUpcomingSignalsForTrain(host.trackGraph, tr, sim.manualSwitchOverrides, 6);
+  const manualSignalHtml = upcomingSignals.length
+    ? upcomingSignals
+        .map((sig, sIdx) => {
           const ov = sim.manualSignalOverrides?.[sig.id] ?? "";
           const aspect = sim.signalAspects?.[sig.id]?.aspect ?? "G";
-          return `<label class="dispatch-manual-item"><span>${escapeHtml(sig.name)}(${aspect})</span><select data-manual-signal-id="${escapeHtml(sig.id)}" aria-label="${escapeHtml(sig.name)}現示">
+          const sigLabel = `${sIdx + 1}. ${sig.name}(${aspect})`;
+          return `<label class="dispatch-manual-item"><span title="${escapeHtml(sigLabel)}">${escapeHtml(sigLabel)}</span><select data-manual-signal-id="${escapeHtml(sig.id)}" aria-label="${escapeHtml(sig.name)}現示">
             <option value="auto" ${!ov ? "selected" : ""}>自動</option>
             <option value="R" ${ov === "R" ? "selected" : ""}>R 停止</option>
             <option value="YY" ${ov === "YY" ? "selected" : ""}>YY 25k</option>
@@ -208,7 +194,7 @@ export function buildDispatchCommandCardHtml(
           </select></label>`;
         })
         .join("")
-    : `<span style="color:var(--ink-muted)">周辺に信号機なし</span>`;
+    : `<span style="color:var(--ink-muted)">前方の進路上に信号機なし</span>`;
 
   const delayMin = Math.floor(tr.delaySec / 60);
   const canReverseNow = tr.speedKmh <= 0.5 && !tr.cancelled && tr.status !== "returned";
@@ -238,7 +224,9 @@ export function buildDispatchCommandCardHtml(
 
   const detailNextStopIdx = Math.min(
     tr.effectiveStops.length - 1,
-    tr.status === "running" ? tr.currentStopIndex + 1 : Math.max(0, tr.currentStopIndex),
+    tr.status === "stopped" || tr.status === "scheduled"
+      ? Math.max(0, tr.currentStopIndex)
+      : tr.currentStopIndex + 1,
   );
   const detailNextStop = tr.effectiveStops[detailNextStopIdx];
   const detailNextNode = detailNextStop ? nodeById.get(detailNextStop.nodeId) : undefined;
@@ -368,11 +356,11 @@ export function buildDispatchCommandCardHtml(
           </div>
           <div class="dispatch-manual-grid">
             <div>
-              <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺分岐器（手動開通）</div>
+              <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">前方の分岐器（通過順・進行方向基準）</div>
               <div style="display:flex;flex-direction:column;gap:2px">${manualSwitchHtml}</div>
             </div>
             <div>
-              <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">周辺信号機（手動現示）</div>
+              <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">前方の信号機（通過順・手動現示）</div>
               <div style="display:flex;flex-direction:column;gap:2px">${manualSignalHtml}</div>
             </div>
           </div>
@@ -408,7 +396,7 @@ export function buildDispatchCommandCardHtml(
                 : ""
           }
           <div class="btn-row">
-            <button type="button" class="primary" id="btn-dispatch-short-turn" ${tbStopOptions.length === 0 || !isActiveTrain ? "disabled" : ""}>指定駅で山切り実行</button>
+            <button type="button" class="primary" id="btn-dispatch-short-turn" ${tbStopCandidates.length === 0 || !isActiveTrain ? "disabled" : ""}>指定駅で山切り実行</button>
             ${
               canDirectAssignAtStation
                 ? `<button type="button" id="btn-dispatch-assign-duty" ${host.dispatchTurnbackMode === "none" ? "disabled title='引継または新規作成を選択してください'" : ""}>現在駅から折返し運用を割当</button>`
@@ -690,7 +678,9 @@ export function bindDispatchCommandCardEvents(
   });
 
   el.querySelector("#sel-dispatch-tb-stop")?.addEventListener("change", (e) => {
-    const v = Number((e.target as HTMLSelectElement).value);
+    const raw = (e.target as HTMLSelectElement).value;
+    const idxPart = raw.split("|")[0];
+    const v = Number(idxPart);
     host.dispatchTurnbackStopIdx = Number.isFinite(v) ? v : null;
     host.dispatchTurnbackDepHm = "";
     host.renderDispatchPane();
@@ -713,14 +703,16 @@ export function bindDispatchCommandCardEvents(
   });
 
   el.querySelector("#btn-dispatch-short-turn")?.addEventListener("click", () => {
-    const idx = Number((el.querySelector("#sel-dispatch-tb-stop") as HTMLSelectElement | null)?.value);
+    const raw = (el.querySelector("#sel-dispatch-tb-stop") as HTMLSelectElement | null)?.value ?? "";
+    const [idxPart, nodePart] = raw.split("|");
+    const idx = Number(idxPart);
     const stop = Number.isFinite(idx) ? selectedTrain.effectiveStops[idx] : undefined;
     if (!stop) return;
     host.applyAction({
       type: "SHORT_TURN",
       trainId: selectedTrain.trainId,
       stopIndex: idx,
-      turnbackNodeId: stop.nodeId,
+      turnbackNodeId: nodePart || stop.nodeId,
       assignment: buildTurnbackAssignment(),
     });
   });

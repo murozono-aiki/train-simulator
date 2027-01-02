@@ -5,6 +5,7 @@ import {
   fastForwardSimulationTo,
   formatManualScopeLabel,
   getTrainEffectiveManualMode,
+  getTrainTurnbackStopCandidates,
 } from "../../core/simulation";
 import { formatNodeDisplayName, getStationDisplayGroups } from "../../core/topology";
 import type { SimulationState, TrainRuntimeState } from "../../core/types";
@@ -25,6 +26,7 @@ import type { ViewHost } from "./viewHost";
 export function computeDispatchStructuralKey(
   sim: SimulationState,
   nonBlockConfirmTrainId: string | null,
+  selectedTrainId?: string | null,
 ): string {
   const incKey = sim.incidents
     .map(
@@ -38,6 +40,8 @@ export function computeDispatchStructuralKey(
         `${t.trainId}:${t.status}:${t.cancelled ? 1 : 0}:${t.heldByUser ? 1 : 0}:${t.faulted ? 1 : 0}:${t.manualDriveMode ?? "auto"}:${t.manualScope ?? ""}:${t.manualMode ? 1 : 0}:${t.manualReverse ? 1 : 0}:${t.manualSignalOverride ? 1 : 0}:${t.manualCommand ?? ""}:${t.manualArrivedNodeId ?? ""}:${t.currentStopIndex}:${t.effectiveStops.length}:${t.effectiveStops.map((s) => `${s.holdOnArrival ? "H" : "."}${s.pass ? "P" : "S"}${s.platform ?? ""}`).join("")}`,
     )
     .join("|");
+  const selTr = selectedTrainId ? sim.trains.find((t) => t.trainId === selectedTrainId) : undefined;
+  const selEdgeKey = selTr ? `${selTr.edgeId ?? ""}:${selTr.edgeReversed ? 1 : 0}:${selTr.currentLegStepIndex ?? 0}` : "";
   const sigKey = Object.entries(sim.manualSignalOverrides ?? {})
     .map(([k, v]) => `${k}=${v}`)
     .sort()
@@ -46,7 +50,7 @@ export function computeDispatchStructuralKey(
     .map(([k, v]) => `${k}=${v}`)
     .sort()
     .join(",");
-  return `${sim.trains.length}#${nonBlockConfirmTrainId ?? ""}#${incKey}#${sigKey}#${swKey}#${trKey}`;
+  return `${sim.trains.length}#${nonBlockConfirmTrainId ?? ""}#${selEdgeKey}#${incKey}#${sigKey}#${swKey}#${trKey}`;
 }
 
 export function formatDispatchStatusCell(tr: TrainRuntimeState, nowSec: number): string {
@@ -75,7 +79,7 @@ export function updateDispatchLiveCellsView(host: ViewHost) {
     return;
   }
 
-  const nextKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId);
+  const nextKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId, host.selectedTrainId);
   const ownerDoc = el.ownerDocument;
   const active = ownerDoc.activeElement as HTMLElement | null;
   const userInteracting =
@@ -153,7 +157,7 @@ export function renderDispatchView(host: ViewHost) {
   const sim = host.simState;
   if (!el || !sim) return;
 
-  host.dispatchStructuralKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId);
+  host.dispatchStructuralKey = computeDispatchStructuralKey(sim, host.dispatchNonBlockConfirmTrainId, host.selectedTrainId);
 
   host.preservePanelScrollAndFocus(el, () => {
     const groups = getStationDisplayGroups(host.trackGraph);
@@ -227,27 +231,18 @@ export function renderDispatchView(host: ViewHost) {
           .filter(Boolean)
           .join(" ");
 
-        const minQuickTbIdx =
-          tr.status === "running"
-            ? Math.min(tr.effectiveStops.length, tr.currentStopIndex + 1)
-            : tr.status === "scheduled"
-              ? 1
-              : Math.max(1, tr.currentStopIndex);
-        let quickTurnStopIdx = -1;
-        let quickTurnNodeId = "";
-        for (let i = minQuickTbIdx; i < tr.effectiveStops.length - 1; i++) {
-          const stNode = nodeById.get(tr.effectiveStops[i].nodeId);
-          if (stNode?.canTurnback) {
-            quickTurnStopIdx = i;
-            quickTurnNodeId = stNode.id;
-            break;
-          }
-        }
+        const quickTbCand = getTrainTurnbackStopCandidates(host.trackGraph, tr).find(
+          (c) => c.stopIndex < tr.effectiveStops.length - 1,
+        );
+        const quickTurnStopIdx = quickTbCand ? quickTbCand.stopIndex : -1;
+        const quickTurnNodeId = quickTbCand ? quickTbCand.turnbackNodeId : "";
 
         const passTarget = passingGroups[0];
         const nextStopIdx = Math.min(
           tr.effectiveStops.length - 1,
-          tr.status === "running" ? tr.currentStopIndex + 1 : Math.max(0, tr.currentStopIndex),
+          tr.status === "stopped" || tr.status === "scheduled"
+            ? Math.max(0, tr.currentStopIndex)
+            : tr.currentStopIndex + 1,
         );
         const nextStop = tr.effectiveStops[nextStopIdx];
         const nextStopNode = nextStop ? nodeById.get(nextStop.nodeId) : undefined;

@@ -395,7 +395,7 @@ export function getSwitchBranchOptions(
     return {
       edgeId: e.id,
       targetNodeId: otherId,
-      label: `${roleLabel} → ${destLabel} (${e.id})`,
+      label: `${roleLabel} → ${destLabel}`,
     };
   });
 }
@@ -562,14 +562,18 @@ export function getTurnbackTakeoverCandidates(
 
 /**
  * 指定の物理ホームノードから新規折返し列車で到達可能な終着駅候補を返す。
+ * `preferReverseFromDirection` を指定すると、折返し元列車の逆方向（戻る方面）の駅を先頭に並べる。
  */
 export function getTurnbackDestinationCandidates(
   graph: TrackGraph,
   fromNodeId: string,
-): Array<{ groupId: string; name: string; nodeId: string; km: number }> {
+  preferReverseFromDirection?: "outbound" | "inbound",
+): Array<{ groupId: string; name: string; nodeId: string; km: number; isReverseDirection: boolean }> {
+  const fromNode = getNodeById(graph, fromNodeId);
   const fromGroupId = getNodeGroupId(graph, fromNodeId);
+  const fromKm = fromNode?.km ?? 0;
   const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station" && g.id !== fromGroupId);
-  const out: Array<{ groupId: string; name: string; nodeId: string; km: number }> = [];
+  const out: Array<{ groupId: string; name: string; nodeId: string; km: number; isReverseDirection: boolean }> = [];
   for (const g of groups) {
     let bestNodeId: string | null = null;
     for (const nid of g.nodeIds) {
@@ -580,8 +584,23 @@ export function getTurnbackDestinationCandidates(
       }
     }
     if (bestNodeId) {
-      out.push({ groupId: g.id, name: g.name, nodeId: bestNodeId, km: g.km });
+      const isReverseDirection =
+        preferReverseFromDirection === "outbound"
+          ? g.km < fromKm - 0.01
+          : preferReverseFromDirection === "inbound"
+            ? g.km > fromKm + 0.01
+            : true;
+      out.push({ groupId: g.id, name: g.name, nodeId: bestNodeId, km: g.km, isReverseDirection });
     }
+  }
+  if (preferReverseFromDirection) {
+    out.sort((a, b) => {
+      if (a.isReverseDirection !== b.isReverseDirection) return a.isReverseDirection ? -1 : 1;
+      // 折返し方面では始発端に近い（距離が長い）駅を優先し、次に近い駅を並べる
+      const da = Math.abs(a.km - fromKm);
+      const db = Math.abs(b.km - fromKm);
+      return db - da;
+    });
   }
   return out;
 }

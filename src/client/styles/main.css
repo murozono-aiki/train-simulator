@@ -1020,6 +1020,12 @@ table.ledger-table tr.row-cancelled {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dispatch-subbox .btn-row {
+  min-width: 0;
 }
 
 .dispatch-subbox-title {
@@ -1030,6 +1036,7 @@ table.ledger-table tr.row-cancelled {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
+  min-width: 0;
 }
 
 .dispatch-subbox select,
@@ -1037,6 +1044,13 @@ table.ledger-table tr.row-cancelled {
   min-height: 22px;
   padding: 1px 4px;
   font-size: 0.73rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dispatch-subbox select {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dispatch-subbox button {
@@ -1064,20 +1078,42 @@ table.ledger-table tr.row-cancelled {
 
 .dispatch-manual-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 6px;
   margin-top: 2px;
+  min-width: 0;
+}
+
+.dispatch-manual-grid > div {
+  min-width: 0;
 }
 
 .dispatch-manual-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
   align-items: center;
-  justify-content: space-between;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 0.71rem;
   background: var(--surface);
   border: 1px solid var(--border);
   padding: 2px 4px;
+}
+
+.dispatch-manual-item > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dispatch-manual-item > select {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dispatch-table-wrap {

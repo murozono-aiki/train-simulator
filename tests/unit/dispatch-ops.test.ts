@@ -9,8 +9,10 @@ import {
   fastForwardSimulationTo,
   getSwitchBranchOptions,
   getTrainEffectiveManualMode,
+  getTrainTurnbackStopCandidates,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
+  getUpcomingSwitchesForTrain,
   stepSimulation,
 } from "../../src/core/simulation";
 import { getNodeGroupId } from "../../src/core/topology";
@@ -499,4 +501,103 @@ describe("v1.7.0: specific-train manual drive modes, guardrails, auto-revert, bu
     expect(revertedOnArrival).toBe(true);
     expect(sim.logs.some((l) => l.message.includes("[自動復帰]") && l.message.includes(runner.number))).toBe(true);
   }, 20000);
+});
+
+describe("v1.9.1: route-ordered manual switches & 2-platform-3-track physical turnback candidates", () => {
+  it("lists upcoming facing switches in traversal order with relative left/right/straight labels and no raw edge IDs", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+    sim = fastForwardSimulationTo(sim, graph, 6 * 3600 + 30 * 60);
+
+    const runner = sim.trains.find(
+      (t) =>
+        t.status === "running" &&
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.currentStopIndex + 2 < t.effectiveStops.length,
+    );
+    expect(runner).toBeTruthy();
+    if (!runner) return;
+
+    const upcoming = getUpcomingSwitchesForTrain(graph, runner, sim.manualSwitchOverrides, 6);
+    expect(upcoming.length).toBeGreaterThan(0);
+
+    // 通過順（前方距離の昇順）かつ order が 1..N 連番であること
+    for (let i = 0; i < upcoming.length; i++) {
+      expect(upcoming[i].order).toBe(i + 1);
+      if (i > 0) {
+        expect(upcoming[i].distanceAheadM).toBeGreaterThanOrEqual(upcoming[i - 1].distanceAheadM);
+      }
+      expect(upcoming[i].options.length).toBeGreaterThanOrEqual(2);
+      for (const opt of upcoming[i].options) {
+        expect(["直進", "左へ", "右へ", "左外", "右外"]).toContain(opt.directionLabel);
+        expect(opt.label).toMatch(/^(直進|左へ|右へ|左外|右外): /);
+        // 自動生成の英字エッジ ID（e-m-12, st-6-thw-out-1 等）が露出していないこと
+        expect(opt.label).not.toMatch(/\((?:e-|st-)/);
+      }
+    }
+  });
+
+  it("includes 2-platform-3-track middle track (platform 2) as a turnback candidate and excludes physically non-turnback stations", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    // st-1 発 st-8 行き（1番線経由）の下り本線列車を取得（st-6 は 2面3線の中線折返し駅、st-2/st-4/st-7 は折返し不可）
+    const outboundFull = sim.trains.find(
+      (t) =>
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.direction === "outbound" &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-6") &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-7") &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-8"),
+    );
+    expect(outboundFull).toBeTruthy();
+    if (!outboundFull) return;
+
+    const cands = getTrainTurnbackStopCandidates(graph, outboundFull);
+    const candGroupIds = cands.map((c) => c.stationGroupId);
+
+    // 2面3線の st-6 は 2番線（中線）折返し候補として必ず含まれる
+    const st6Cand = cands.find((c) => c.stationGroupId === "st-6");
+    expect(st6Cand).toBeTruthy();
+    expect(st6Cand!.turnbackPlatform).toBe(2);
+    expect(st6Cand!.turnbackNodeId).toBe("st-6-p2");
+    expect(st6Cand!.requiresPlatformChange).toBe(true);
+
+    // 折返し設備のない st-2 / st-4 / st-7 は候補に含まれない
+    expect(candGroupIds).not.toContain("st-2");
+    expect(candGroupIds).not.toContain("st-4");
+    expect(candGroupIds).not.toContain("st-7");
+
+    // 折返し先の行先候補では元来た方面（逆方向）の駅が先頭になる
+    const dests = getTurnbackDestinationCandidates(graph, st6Cand!.turnbackNodeId, "outbound");
+    expect(dests.length).toBeGreaterThan(0);
+    expect(dests[0].isReverseDirection).toBe(true);
+    expect(dests[0].groupId).toBe("st-1");
+
+    // st-6 2番線で山切り＋新規折返し列車作成がワープなしで成功すること
+    const prevCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: outboundFull.trainId,
+      stopIndex: st6Cand!.stopIndex,
+      turnbackNodeId: st6Cand!.turnbackNodeId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: st6Cand!.arrivalSec + 180,
+        trainClass: "local",
+      },
+    });
+    const updated = sim.trains.find((t) => t.trainId === outboundFull.trainId)!;
+    expect(updated.shortTurnNodeId).toBe("st-6-p2");
+    expect(updated.effectiveStops[updated.effectiveStops.length - 1].nodeId).toBe("st-6-p2");
+    expect(sim.trains.length).toBe(prevCount + 1);
+    expect(sim.trains[sim.trains.length - 1].effectiveStops[0].nodeId).toBe("st-6-p2");
+  });
 });

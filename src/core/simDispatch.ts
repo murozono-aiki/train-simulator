@@ -42,6 +42,7 @@ import {
   resolveTrainLegPaths,
   reverseTrainInPlace,
 } from "./simRouting";
+import { formatManualSwitchTargetLabel } from "./simSwitchAdvisor";
 
 const INCIDENT_TYPES: IncidentType[] = [
   "PASSENGER_SURGE",
@@ -1279,11 +1280,12 @@ export function applyDispatchAction(
         );
         if (!edgeExists) break;
         nextMap[nd.id] = action.targetEdgeId;
+        const targetLabel = formatManualSwitchTargetLabel(graph, nd.id, action.targetEdgeId);
         state.logs = appendLog(
           state.logs,
           state.timeSec,
           "info",
-          `分岐器「${nd.name}」を手動で進路 ${action.targetEdgeId} へ転換・鎖錠しました。`,
+          `分岐器「${nd.name}」を手動で進路「${targetLabel}」へ転換・鎖錠しました。`,
         );
       }
       state.manualSwitchOverrides = Object.keys(nextMap).length > 0 ? nextMap : undefined;

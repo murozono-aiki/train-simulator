@@ -715,4 +715,49 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     );
     expect(overflow).toBe(false);
   });
+
+  test("v1.9.1: 手動分岐の通過順・左右表記・横崩れ防止と2面3線2番線折返し候補", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    await page.locator("#inp-jump-time").fill("07:10");
+    await page.locator("#btn-jump-time").click();
+    await expect(page.locator("#dispatch-detail-card")).toBeVisible();
+
+    // 走行中の営業列車を選択する
+    const runningValue = await page.evaluate(() => {
+      const sel = document.querySelector<HTMLSelectElement>("#sel-dispatch-train");
+      if (!sel) return "";
+      const opt = Array.from(sel.options).find(
+        (o) => o.textContent?.includes("（走行）") && !o.textContent?.includes("回送"),
+      );
+      return opt?.value ?? "";
+    });
+    expect(runningValue).not.toBe("");
+    await page.locator("#sel-dispatch-train").selectOption(runningValue);
+
+    // 1) 前方分岐器が通過順・左右/直進表記で表示され、英字エッジIDが出ず横はみ出しもないこと
+    const swSelects = page.locator("select[data-manual-switch-node]");
+    const swCount = await swSelects.count();
+    expect(swCount).toBeGreaterThan(0);
+    const optTexts = await swSelects.first().locator("option").allTextContents();
+    expect(optTexts.length).toBeGreaterThanOrEqual(3); // 自動 + 2方向以上
+    const branchOpts = optTexts.slice(1);
+    for (const txt of branchOpts) {
+      expect(txt).toMatch(/^(直進|左へ|右へ|左外|右外): /);
+      expect(txt).not.toMatch(/\((?:e-|st-)/);
+    }
+    const cardOverflow = await page.evaluate(() => {
+      const card = document.querySelector<HTMLElement>("#dispatch-detail-card");
+      if (!card) return false;
+      return card.scrollWidth > card.clientWidth + 2;
+    });
+    expect(cardOverflow).toBe(false);
+
+    // 2) 折返し候補に物理折返し可能な番線（2面3線の2番線または終着/シーサス）が表示されること
+    const tbOpts = await page.locator("#sel-dispatch-tb-stop option").allTextContents();
+    expect(tbOpts.length).toBeGreaterThan(0);
+    expect(tbOpts.some((t) => t.includes("番線"))).toBe(true);
+  });
 });

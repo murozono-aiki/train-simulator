@@ -76,6 +76,15 @@ export {
   isPhysicallyConnectedTransition,
 } from "./simRouting";
 export {
+  formatManualSwitchTargetLabel,
+  getTrainTurnbackStopCandidates,
+  getUpcomingSignalsForTrain,
+  getUpcomingSwitchesForTrain,
+  type TrainTurnbackStopCandidate,
+  type UpcomingSwitchBranchOption,
+  type UpcomingSwitchInfo,
+} from "./simSwitchAdvisor";
+export {
   applyDispatchAction,
   canChangePlatformLive,
   triggerRandomIncident,
