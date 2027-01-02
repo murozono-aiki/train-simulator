@@ -10,8 +10,9 @@
   - `main`: 常に安定して動作する本番・リリース用ブランチ（Git 連携 CD 設定時はマージで本番自動デプロイ）。
   - `feature/<name>` / `feat/<name>` / `fix/<name>` / `docs/<name>`: 機能追加・バグ修正・ドキュメント整備用ブランチ（push 時に CI および Preview 環境が自動実行・生成）。
 - **PR 記述規約**:
-  - Pull Request の作成・更新時は `.github/pull_request_template.md` をベースに、簡潔でレビューしやすい説明文（**概要 / 背景・原因（任意） / 変更内容 / 検証結果 / 確認事項・影響範囲**）を必ず記載します。
-  - PR へ追加コミットを積んだ場合は、タイトルおよび description が最新の変更全体を表すよう更新します。
+  - Pull Request の作成・更新時は `.github/pull_request_template.md` をベースに、簡潔でレビューしやすい説明文（**概要 / 背景・原因（任意） / 変更内容 / プレビュービルド / 検証結果 / 確認事項・影響範囲**）を必ず記載します。
+  - Preview 環境（Cloudflare Workers Builds の `*-sujimia.murozono-aiki.workers.dev` 等）の URL が発行・確認できる場合は、「プレビュービルド」欄に**アクセス用 URL**（および認証が必要な場合はアクセス手順）を必ず記載します。未発行・取得不可の場合はその旨を明記します。
+  - PR へ追加コミットを積んだ場合は、タイトル・description・Preview URL が最新の変更全体を表すよう更新します。
   - `gh` CLI で PR を作成・更新する際は UTF-8 ファイル経由の `--body-file` を使用し、`gh pr view <番号> --json title,body` で反映を確認します。
 - **コミット・プッシュ運用・メッセージ規約**:
   - 原則 `feature/*`・`feat/*`・`fix/*`・`docs/*` ブランチで作業し、テスト・検証に問題がないことを確認した上で、**ユーザーからの指示を待たずに**適切な作業量（意味のある区切り）ごとに Conventional Commits（`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`）でコミットし、リモート設定時はプッシュまで自動で行います。
@@ -35,18 +36,19 @@
 ## 3. テスト・品質保証方針
 
 - 実装完了時は以下を順に実行し、すべて通過することを確認します。
-  1. `npm run typecheck`
-  2. `npm run test:unit`
-  3. `npm run test:integration`（`@cloudflare/vitest-plugin` + Miniflare / D1）
-  4. `npm run build`（`cf build`）
-  5. `npm run test:e2e`（Playwright）
+  1. `npm run lint`（コード保守性・アーキテクチャ規約の静的ガードレール検査）
+  2. `npm run typecheck`
+  3. `npm run test:unit`
+  4. `npm run test:integration`（`@cloudflare/vitest-plugin` + Miniflare / D1）
+  5. `npm run build`（`cf build`）
+  6. `npm run test:e2e`（Playwright）
 
 ---
 
 ## 4. CI/CD・デプロイ方針
 
 - **CI（GitHub Actions）**:
-  - `.github/workflows/ci.yml` で push / PR 時に型チェック・単体テスト・結合テスト・ビルド・Playwright E2E を自動実行します。
+  - `.github/workflows/ci.yml` で push / PR 時に静的ガードレール検査・型チェック・単体テスト・結合テスト・ビルド・Playwright E2E を自動実行します。
 - **CD（Cloudflare Workers Builds 連携済）**:
   - 本プロジェクトは `cf` CLI（`cloudflare.config.ts`）を採用し、Cloudflare Worker **`sujimia`** と GitHub リポジトリ **`murozono-aiki/train-simulator`** を Workers Builds で連携しています。
   - **本番環境**: `main` ブランチへのマージをトリガーに `npm run build` → `npx cf deploy --prebuilt` を自動実行し、`https://sujimia.riyoddoo.com` へデプロイします。

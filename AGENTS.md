@@ -36,8 +36,9 @@
   - 原則 `feature/*`・`feat/*`・`fix/*`・`docs/*` ブランチで作業し、テストや検証に問題がないことを確認した上で、**ユーザーからの指示を待たずに**適切な作業量・意味のある区切りごとに Conventional Commits（`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:` 等）に基づいたコミットを自動で行い、リモートリポジトリが設定されている場合はプッシュ（`git push`）まで自動で行って CI 検証および Preview 環境を確認してください。
   - Git 連携 CD（Cloudflare Workers Builds）を構成している場合、`main` ブランチへのマージ（ユーザー承認・操作）をトリガーに本番自動デプロイを実行します。
 - **PR 説明文（Description）の記述ルール（GitHub 利用時）**:
-  - PR 作成・更新時は `.github/pull_request_template.md` に沿って、簡潔で過不足のない説明文（概要・背景/原因・変更内容・検証結果・確認事項/影響範囲）を必ず記載してください。
-  - PR へ追加コミットを行った場合は、タイトル・description も最新の変更全体に合わせて更新してください。
+  - PR 作成・更新時は `.github/pull_request_template.md` に沿って、簡潔で過不足のない説明文（概要・背景/原因・変更内容・プレビュービルド・検証結果・確認事項/影響範囲）を必ず記載してください。
+  - **プレビュービルドの URL 記載**: Cloudflare Workers Builds 等で Preview 環境の URL が発行・確認できる場合は、PR の「プレビュービルド」欄に**アクセス用 URL**（および認証が必要な場合はアクセス手順）を必ず記載してください。未発行または取得できない場合はその旨を明記します。
+  - PR へ追加コミットを行った場合は、タイトル・description・Preview URL も最新の変更全体に合わせて更新してください。
   - `gh pr create` / `gh pr edit` ではシェルでの改行・エスケープ欠落を防ぐため UTF-8 ファイル経由の `--body-file` を使用し、反映後に `gh pr view <PR番号> --json title,body` で内容を確認してください。
 - **本番デプロイの制限 (No Auto-Deploy)**:
   - **ユーザーから特段の指定・指示がない限り、手動での本番デプロイコマンド（`cf deploy`, `wrangler deploy` 等）の自動実行、および本番自動デプロイを発火させる `main` ブランチへの直接プッシュを行わないでください。**
