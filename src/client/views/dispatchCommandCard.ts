@@ -104,7 +104,7 @@ export function buildDispatchCommandCardHtml(
   const tbStopOptHtml = tbStopCandidates.length
     ? tbStopCandidates
         .map((c) => {
-          const val = `${c.stopIndex}|${c.turnbackNodeId}`;
+          const val = `${c.stopIndex}|${c.turnbackNodeId}|${c.stopMarkerNodeId ?? ""}`;
           const isSel = activeTbCand?.stopIndex === c.stopIndex;
           const platStr = `${c.turnbackPlatform}番線`;
           return `<option value="${escapeHtml(val)}" ${isSel ? "selected" : ""}>${escapeHtml(c.stationName)} ${platStr} [${escapeHtml(c.reasonLabel)}]（${formatHm(c.arrivalSec)}着）</option>`;
@@ -118,11 +118,16 @@ export function buildDispatchCommandCardHtml(
   const dutyAnchorNodeId =
     liveManualLoc?.node.id ??
     tr.manualArrivedNodeId ??
+    activeTbCand?.stopMarkerNodeId ??
     activeTbCand?.turnbackNodeId ??
     tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId ??
     "";
+  const dutyAnchorGroupId =
+    !liveManualLoc && !tr.manualArrivedNodeId && activeTbCand?.stopMarkerNodeId
+      ? activeTbCand.stationGroupId
+      : undefined;
   const takeoverCandidates = dutyAnchorNodeId
-    ? getTurnbackTakeoverCandidates(sim, host.trackGraph, tr.trainId, dutyAnchorNodeId)
+    ? getTurnbackTakeoverCandidates(sim, host.trackGraph, tr.trainId, dutyAnchorNodeId, dutyAnchorGroupId)
     : [];
   if (
     host.dispatchTurnbackMode === "takeover" &&
@@ -141,7 +146,7 @@ export function buildDispatchCommandCardHtml(
     : `<option value="">充当可能な既存列車なし</option>`;
 
   const destCandidates = dutyAnchorNodeId
-    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId, tr.direction)
+    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId, tr.direction, dutyAnchorGroupId)
     : [];
   if (destCandidates.length > 0 && !destCandidates.some((d) => d.nodeId === host.dispatchTurnbackDestNodeId)) {
     host.dispatchTurnbackDestNodeId = destCandidates[0].nodeId;
@@ -753,7 +758,7 @@ export function bindDispatchCommandCardEvents(
 
   el.querySelector("#btn-dispatch-short-turn")?.addEventListener("click", () => {
     const raw = (el.querySelector("#sel-dispatch-tb-stop") as HTMLSelectElement | null)?.value ?? "";
-    const [idxPart, nodePart] = raw.split("|");
+    const [idxPart, nodePart, markerPart] = raw.split("|");
     const idx = Number(idxPart);
     const stop = Number.isFinite(idx) ? selectedTrain.effectiveStops[idx] : undefined;
     if (!stop) return;
@@ -762,6 +767,7 @@ export function bindDispatchCommandCardEvents(
       trainId: selectedTrain.trainId,
       stopIndex: idx,
       turnbackNodeId: nodePart || stop.nodeId,
+      stopMarkerNodeId: markerPart || undefined,
       assignment: buildTurnbackAssignment(),
     });
   });

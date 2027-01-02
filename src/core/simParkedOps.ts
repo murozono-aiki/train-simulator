@@ -484,10 +484,12 @@ export function assignParkedTrainsetDuty(
     target.trainsetId = trainsetId;
     target.dutyNumber = detail.dutyNumber;
     target.cars = detail.cars;
+    target.awaitingTrainset = false;
     target.heldByUser = false;
     target.position = { ...anchorNode.position };
     target.km = anchorNode.km;
     if (lastDone) lastDone.nextTrainId = target.trainId;
+    propagateTrainsetDownstreamChain(state, target, trainsetId, detail.dutyNumber, detail.cars);
 
     const platNote = origPlat !== anchorPlat ? `（番線 ${origPlat}→${anchorPlat}番へ変更）` : "";
     const msg = `留置編成運用割当: ${detail.label} へ ${target.number} を充当しました${platNote}。`;
@@ -723,6 +725,63 @@ export function handleManualPassengerService(
   const msg = `[指令] 手動列車 ${tr.number} が「${formatNodeDisplayName(graph, stNode.id)}」で客扱い（ドア開・約${dyn.minDwellSec}秒 / 乗車率${congPct}%）を開始しました。`;
   state.logs = appendLog(state.logs, state.timeSec, "ok", msg);
   return { ok: true, message: msg };
+}
+
+/**
+ * 山切り・運用振替時に旧次列車以降の未発車チェーンから編成IDを完全に切り離し、
+ * 無編成ワープや別駅での幽霊出庫（元編成の消滅）を防止する。
+ */
+export function detachDownstreamScheduledChain(
+  state: SimulationState,
+  fromTrain: TrainRuntimeState,
+  excludeTrainId?: string,
+): void {
+  const oldSetId = fromTrain.trainsetId;
+  let curId = fromTrain.nextTrainId;
+  const visited = new Set<string>([fromTrain.trainId]);
+  if (fromTrain.nextTrainId && fromTrain.nextTrainId !== excludeTrainId) {
+    fromTrain.nextTrainId = undefined;
+  }
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    if (curId === excludeTrainId) break;
+    const t = state.trains.find((x) => x.trainId === curId);
+    if (!t) break;
+    const nextId = t.nextTrainId;
+    if (t.status === "scheduled" && !t.cancelled && (!oldSetId || t.trainsetId === oldSetId)) {
+      t.previousTrainId = undefined;
+      t.trainsetId = undefined;
+      t.awaitingTrainset = true;
+      t.heldByUser = true;
+      t.limitReason = "充当編成振替済（手配待ち）";
+    }
+    curId = nextId;
+  }
+}
+
+/**
+ * 既存運用の引き継ぎ先列車以降に連結している未発車チェーンへ新しい編成IDを引き継ぎ、
+ * 旧編成（例: 2番線入線待機中の別編成）が後から乗っ取られて消滅・ワープするのを防ぐ。
+ */
+export function propagateTrainsetDownstreamChain(
+  state: SimulationState,
+  rootTrain: TrainRuntimeState,
+  trainsetId: string | undefined,
+  dutyNumber: string | undefined,
+  cars: number,
+): void {
+  let curId = rootTrain.nextTrainId;
+  const visited = new Set<string>([rootTrain.trainId]);
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    const t = state.trains.find((x) => x.trainId === curId);
+    if (!t || t.cancelled || t.status !== "scheduled") break;
+    t.trainsetId = trainsetId;
+    t.dutyNumber = dutyNumber;
+    t.cars = cars;
+    t.awaitingTrainset = false;
+    curId = t.nextTrainId;
+  }
 }
 
 /**

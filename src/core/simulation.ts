@@ -771,9 +771,22 @@ export function stepSimulation(
         continue;
       }
 
-      // 始発待機（早発防止 + 前列車到着後の折返し待ちによるワープ防止）
+      // 始発待機（早発防止 + 指令抑止厳守 + 前列車到着待ち + 同一編成二重出庫/ワープ絶対禁止）
       if (train.status === "scheduled") {
         const firstStop = stops[0];
+        if (train.heldByUser || train.faulted || train.awaitingTrainset) {
+          train.speedKmh = 0;
+          train.targetSpeedKmh = 0;
+          if (train.awaitingTrainset) {
+            train.limitReason = "充当編成振替済（手配待ち）";
+          } else if (!train.limitReason || train.limitReason === "発車待機") {
+            train.limitReason = train.faulted ? "車両故障抑止" : "指令抑止中";
+          }
+          if (state.timeSec > firstStop.departureSec) {
+            train.delaySec = Math.max(train.delaySec, state.timeSec - firstStop.departureSec);
+          }
+          continue;
+        }
         if (train.previousTrainId) {
           const prevTr = trainById.get(train.previousTrainId);
           if (prevTr && !prevTr.cancelled && prevTr.status !== "returned") {
@@ -786,8 +799,24 @@ export function stepSimulation(
           }
         }
         if (state.timeSec >= firstStop.departureSec && !emgActive) {
+          // 物理編成保存則: 同じ trainsetId を別列車が現在稼働中なら絶対に出庫（複製/ワープ）させない
+          if (train.trainsetId) {
+            const setInUse = state.trains.some(
+              (o) =>
+                o.trainId !== train.trainId &&
+                o.trainsetId === train.trainsetId &&
+                !o.cancelled &&
+                o.status !== "scheduled" &&
+                o.status !== "returned",
+            );
+            if (setInUse) {
+              train.limitReason = "編成運用中（ワープ防止待機）";
+              train.delaySec = Math.max(train.delaySec, state.timeSec - firstStop.departureSec);
+              continue;
+            }
+          }
           if (enterLegStart(train, 0, true)) {
-            train.status = train.heldByUser ? "held" : "running";
+            train.status = "running";
             train.currentStopIndex = 0;
             train.lastPassedSignalSpeedKmh = undefined;
             train.lastPassedSignalAspect = undefined;
@@ -797,6 +826,20 @@ export function stepSimulation(
               ...train.actualTrail,
               { timeSec: state.timeSec, km: node?.km ?? train.km, nodeId: firstStop.nodeId },
             ];
+            signalDirty = true;
+            // 同サブステップ内の後続列車から即座に在線・番線占有を可視化（1秒ギャップ防止）
+            if (train.edgeId) {
+              const list = controlEvalCtx.activeTrainsByEdge.get(train.edgeId);
+              if (list) list.push(train);
+              else controlEvalCtx.activeTrainsByEdge.set(train.edgeId, [train]);
+              const eNow = edgeById.get(train.edgeId);
+              if (eNow?.edgeRole === "platform" && eNow.stationGroupId && eNow.platformNumber !== undefined) {
+                const pk = `${eNow.stationGroupId}:${eNow.platformNumber}`;
+                const owners = controlEvalCtx.occupiedPlatformOwners.get(pk);
+                if (owners) owners.push(`T:${train.trainId}`);
+                else controlEvalCtx.occupiedPlatformOwners.set(pk, [`T:${train.trainId}`]);
+              }
+            }
           }
         }
         continue;
@@ -1701,8 +1744,12 @@ export function stepSimulation(
         }
 
         if (train.currentStopIndex >= stops.length - 1) {
-          // 物理ホーム終着位置を記録（次列車への無ワープ折返し引継ぎ用）
-          if (edge.edgeRole === "platform") {
+          // 物理ホームまたは折返し停止目標の終着位置を記録（次列車への無ワープ折返し引継ぎ用）
+          if (
+            edge.edgeRole === "platform" ||
+            arrivedNode?.kind === "stop_marker" ||
+            arrivedStop.switchback
+          ) {
             const arrProg = train.edgeReversed
               ? edge.lengthM - train.distanceOnEdgeM
               : train.distanceOnEdgeM;

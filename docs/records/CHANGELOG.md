@@ -8,6 +8,32 @@
 
 ---
 
+## [1.10.1] - 2027-01-02
+
+### 変更内容
+- **途中主要駅の片渡り線（線路が長く続く側）＋折返し停止目標の自動配置と、停止目標経由の折返し候補対応**:
+  - `src/core/autogenTrack.ts`: 両端ターミナルは従来どおり両渡りシーサスクロッシングを維持しつつ、途中主要駅（標準8駅の `st-3` 東側・`st-5` 西側、大都市圏マップの4〜5番線途中駅）は **線路が長く続く側** へ片渡り線（`kind: "single"`）を配置するよう変更。反対方向からの折返しにも対応できるよう、渡り線外側の本線手前（最大 360m 引上げ余長）に双方向フリーな **停止位置目標（`stop_marker` / `〇〇折返停目`）** を自動設置し、閉塞・場内信号は停止目標より外側のみに配置。
+  - `src/core/simSwitchAdvisor.ts`: `getTrainTurnbackStopCandidates` を拡張し、直接折返しができない駅であっても、近傍の停止位置目標（自動生成・手動設置ともに対応）へ到着方向そのまま引き上げて反転し、片渡り線・信号条件を満たしながら元来た方面へ戻れる場合は `stopMarkerNodeId` 付き候補（`停目折返`）として提示するよう対応。
+  - `src/core/simRouting.ts`・`src/core/simTurnback.ts`（`simDispatch.ts` から責務分離）・`src/core/simDispatch.ts`・`src/core/simulation.ts`: `SHORT_TURN`・`getTurnbackTakeoverCandidates`・`getTurnbackDestinationCandidates`・`applyTurnbackAssignment`・終着時位置記録（`arrivedPlatformEdgeId`）を `stop_marker` 折返しに対応させ、`dispatchCommandCard.ts`・`dispatchView.ts` から停止目標経由の山切り・既存運用引継・新規折返し列車作成をシームレスに実行可能化。
+- **2面3線（2番線）折返し＋既存運用引継（未来発車）時の信号誤現示・編成消滅（ワープ）不具合の根本修正**:
+  - `src/core/control.ts` (`computeSignalAspects`): 複数番線へ分岐する場内信号（`2場` 等）で、前方 2,500m 以内の後続列車全員の予定経路を合算していた不具合を修正（最接近の先頭列車1本のみの予定経路で判定）。2番線入線待ちの先頭列車がいる状態で後続の1番線行き列車により場内信号が誤って青になり、先頭列車が逆向き出発信号（`出2W`）手前へ誤進入してしまう問題を解消。
+  - `src/core/types.ts`・`src/core/simParkedOps.ts`・`src/core/simTurnback.ts`・`src/core/simDispatch.ts`・`src/core/simHelpers.ts`: 運用振替・山切り時に切り離された旧次運用チェーンを `detachDownstreamScheduledChain` で一括切り離し（`trainsetId = undefined`・`awaitingTrainset = true`・`heldByUser = true`）、`RELEASE_HOLD` による無編成解除を禁止。さらに `takeover` 時は下流運用チェーンへ編成ID・運用番号・両数を `propagateTrainsetDownstreamChain` で整合伝播。
+  - `src/core/simulation.ts`: `scheduled` 列車の発車判定に厳格な物理編成保存ガード（`heldByUser` / `faulted` / `awaitingTrainset` の出庫禁止、同一 `trainsetId` が他列車で稼働中のワープ防止待機、発車成立時の同一サブステップ内 `controlEvalCtx`・`signalDirty` 即時更新）を追加し、旧次運用の幽霊出庫による待機編成の消滅（ワープ）と占有空白を根絶。
+
+### 設計決定 (ADR)
+
+#### ADR-037: 途中駅の片渡り線＋停止目標折返し構造と、編成所有権・場内信号フィルタの厳格化
+- **背景**:
+  - 従来の自動生成は途中駅へ両渡りシーサスを短い側（例: `st-5` 東側）に配置していたため折返し運用に使いづらく、また停止目標を使った反対方向折返しが運行整理の候補に表示されなかった。
+  - さらに、2面3線（`st-6` 2番線）で山切り＋未来発車の既存運用を引継いだ際、①切り離された旧次列車が `trainsetId` を保持したまま `heldByUser` 状態で定刻に線路上へ幽霊出庫してしまい、2番線待機中の編成が別地点へ奪われて消滅（ワープ）する不具合、②場内信号が後続列車の別番線進路を合算して青現示となり待機列車がスロートへ誤進入する不具合が複合発生していた。
+- **決定**:
+  - 途中駅は現実の鉄道配線に倣い「線路が長く続く側への片渡り線＋反対方向用の停止目標（双方向フリー引上げ区間）」へ統一し、自動生成・手動設置を問わず物理グラフ到達性ベースで停止目標折返し候補を自動検出する。
+  - 編成の物理保存則（同一 `trainsetId` は同時に高々1本の稼働列車または1箇所の留置のみに存在、`awaitingTrainset` 列車は編成再割当まで絶対に出庫不可）を `simParkedOps.ts`・`simTurnback.ts`・`simulation.ts` の全経路で強制し、場内信号の進路フィルタは最接近列車1本に限定する。
+- **影響・利点**:
+  - 途中駅での折返し運転が上下両方向で実用的かつ直感的に行えるようになり、既存運用引継・山切り・場内信号制御におけるワープおよび誤進入を構造的に防止できる。また `applyTurnbackAssignment` を `src/core/simTurnback.ts` へ分離したことで `simDispatch.ts` の保守性も向上した。
+
+---
+
 ## [1.10.0] - 2027-01-02
 
 ### 変更内容

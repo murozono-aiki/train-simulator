@@ -90,6 +90,7 @@ export function computeParkedTrainsets(
 ): ParkedTrainset[] {
   const bySet = new Map<string, TrainRuntimeState[]>();
   for (const tr of trains) {
+    if (tr.awaitingTrainset) continue;
     const key = tr.trainsetId ?? tr.trainId;
     const list = bySet.get(key);
     if (list) list.push(tr);

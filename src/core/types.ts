@@ -373,6 +373,8 @@ export type DispatchAction =
       trainId: string;
       turnbackNodeId: string;
       stopIndex?: number;
+      /** 停止目標を経由して折り返す場合の停止目標ノードID */
+      stopMarkerNodeId?: string;
       assignment?: TurnbackAssignmentOption;
     }
   | {
@@ -509,6 +511,8 @@ export interface TrainRuntimeState {
   manualArrivedNodeId?: string;
   /** 列車番号未割当の留置・待機編成から手動運転へ起動した入換・臨時編成か */
   isUnassignedConsist?: boolean;
+  /** 充当編成が山切り・振替等で切り離され、別編成の充当待ち状態か（物理編成なしのため単独出庫・留置描画しない） */
+  awaitingTrainset?: boolean;
   /** 手動運転時に次の駅ホーム進入で自動減速停車するか（客扱い・運用割当向け） */
   manualAutoDockNextStation?: boolean;
   /** 手動運転中の駅客扱い（ドア開閉）状態 */

@@ -299,6 +299,7 @@ export function renderDispatchView(host: ViewHost) {
             : undefined;
         const quickTurnStopIdx = quickTbCand ? quickTbCand.stopIndex : -1;
         const quickTurnNodeId = quickTbCand ? quickTbCand.turnbackNodeId : "";
+        const quickTurnMarkerId = quickTbCand?.stopMarkerNodeId ?? "";
 
         const passTarget = passingGroups[0];
         const nextStopIdx = Math.min(
@@ -357,7 +358,7 @@ export function renderDispatchView(host: ViewHost) {
                 ${platCheck}
                 ${passTarget ? `<button type="button" data-dispatch="passing" data-train-id="${escapeHtml(tr.trainId)}" data-node-id="${escapeHtml(passTarget.representativeNodeId)}">待避変更</button>` : ""}
                 <button type="button" data-dispatch="reorder" data-train-id="${escapeHtml(tr.trainId)}">先発順序</button>
-                ${quickTurnStopIdx >= 0 ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-stop-idx="${quickTurnStopIdx}" data-node-id="${escapeHtml(quickTurnNodeId)}" title="先の最寄り折返可能駅（${escapeHtml(formatNodeDisplayName(host.trackGraph, quickTurnNodeId))}）で山切り">山切り</button>` : ""}
+                ${quickTurnStopIdx >= 0 ? `<button type="button" data-dispatch="short-turn" data-train-id="${escapeHtml(tr.trainId)}" data-stop-idx="${quickTurnStopIdx}" data-node-id="${escapeHtml(quickTurnNodeId)}" data-stop-marker-id="${escapeHtml(quickTurnMarkerId)}" title="先の最寄り折返可能駅（${escapeHtml(formatNodeDisplayName(host.trackGraph, quickTurnNodeId))}${quickTbCand?.stopMarkerName ? ` / ${escapeHtml(quickTbCand.stopMarkerName)}` : ""}）で山切り">山切り</button>` : ""}
                 ${tr.faulted ? `<button type="button" class="primary" data-dispatch="swap" data-train-id="${escapeHtml(tr.trainId)}">車両差替</button>` : ""}
                 <button type="button" class="danger" data-dispatch="cancel" data-train-id="${escapeHtml(tr.trainId)}">全運休</button>
                 `
@@ -623,7 +624,8 @@ export function renderDispatchView(host: ViewHost) {
           }
         } else if (kind === "short-turn" && nodeId) {
           const stopIndex = btn.dataset.stopIdx !== undefined ? Number(btn.dataset.stopIdx) : undefined;
-          host.applyAction({ type: "SHORT_TURN", trainId, stopIndex, turnbackNodeId: nodeId });
+          const stopMarkerNodeId = btn.dataset.stopMarkerId || undefined;
+          host.applyAction({ type: "SHORT_TURN", trainId, stopIndex, turnbackNodeId: nodeId, stopMarkerNodeId });
         } else if (kind === "swap") {
           host.applyAction({ type: "SWAP_VEHICLE", trainId });
         } else if (kind === "cancel") {

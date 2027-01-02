@@ -1128,32 +1128,38 @@ export function computeSignalAspects(
           if (!sInfo) continue;
           const sIdx = sInfo.sigIndex;
 
-          if (sInfo.branches.length > 1 && leg && leg.length > 0) {
+          const prevPrio = approachPriorityByIdx[sIdx];
+          const isCloser =
+            !prevPrio ||
+            distM < prevPrio.distM ||
+            (Math.abs(distM - prevPrio.distM) < 10 && curRank > prevPrio.classRank);
+
+          if (!prevPrio) {
+            approachPriorityByIdx[sIdx] = { distM, classRank: curRank };
+            approachedIndices.push(sIdx);
+          } else if (isCloser) {
+            prevPrio.distM = distM;
+            prevPrio.classRank = curRank;
+          }
+
+          // 分岐先進路フィルタは「その信号に最も近い先頭接近列車」の経路のみを使用する
+          // （後続別番線列車の経路を合成すると、先頭列車の予定番線が占有中でも別番線空きで青現示になるバグを防ぐ）
+          if (isCloser && sInfo.branches.length > 1 && leg && leg.length > 0) {
             if (!futureEdgeIds) {
               futureEdgeIds = new Set<string>();
               const endK = Math.min(leg.length, idx + 6);
               for (let k = idx; k < endK; k++) {
                 futureEdgeIds.add(leg[k].edgeId);
               }
+              const nextStop = tr.effectiveStops[tr.currentStopIndex + 1];
+              if (nextStop?.pass && tr.legPaths?.[tr.currentStopIndex + 1]) {
+                const nextLeg = tr.legPaths[tr.currentStopIndex + 1];
+                for (let k = 0; k < Math.min(4, nextLeg.length); k++) {
+                  futureEdgeIds.add(nextLeg[k].edgeId);
+                }
+              }
             }
-            const prevSet = approachingRouteEdgesByIdx.get(sIdx);
-            if (prevSet) {
-              for (const eid of futureEdgeIds) prevSet.add(eid);
-            } else {
-              approachingRouteEdgesByIdx.set(sIdx, new Set(futureEdgeIds));
-            }
-          }
-
-          const prevPrio = approachPriorityByIdx[sIdx];
-          if (!prevPrio) {
-            approachPriorityByIdx[sIdx] = { distM, classRank: curRank };
-            approachedIndices.push(sIdx);
-          } else if (
-            distM < prevPrio.distM ||
-            (Math.abs(distM - prevPrio.distM) < 10 && curRank > prevPrio.classRank)
-          ) {
-            prevPrio.distM = distM;
-            prevPrio.classRank = curRank;
+            approachingRouteEdgesByIdx.set(sIdx, new Set(futureEdgeIds));
           }
         }
       };
