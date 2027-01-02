@@ -504,36 +504,72 @@ export interface TurnbackTakeoverCandidate {
 }
 
 /**
- * 指定駅（到着番線 arrivalPlatformNodeId）で折返す際に引き継ぎ可能な既存未発車列車候補を返す。
+ * 指定駅または車庫（arrivalPlatformNodeId）で折返し・出庫する際に引き継ぎ可能な既存未発車列車候補を返す。
+ * trainId が空文字（未割当・留置編成）の場合もそのまま候補を抽出できる。
  */
 export function getTurnbackTakeoverCandidates(
   sim: SimulationState,
   graph: TrackGraph,
   trainId: string,
   arrivalPlatformNodeId: string,
+  anchorStationGroupId?: string,
 ): TurnbackTakeoverCandidate[] {
-  const srcTr = sim.trains.find((t) => t.trainId === trainId);
+  const srcTr = trainId ? sim.trains.find((t) => t.trainId === trainId) : undefined;
   const arrNode = getNodeById(graph, arrivalPlatformNodeId);
-  if (!srcTr || !arrNode) return [];
-  const arrGroupId = getNodeGroupId(graph, arrivalPlatformNodeId);
-  const arrPlat = arrNode.platformNumber ?? 1;
+  if (!arrNode) return [];
+  const isStopMarkerAnchor = arrNode.kind === "stop_marker";
+  const arrGroupId =
+    isStopMarkerAnchor && anchorStationGroupId
+      ? anchorStationGroupId
+      : getNodeGroupId(graph, arrivalPlatformNodeId);
+  const arrPlat = arrNode.platformNumber ?? arrNode.stablingSlot ?? 1;
+  const isDepotAnchor = arrNode.kind === "depot";
+  const groupStations = isStopMarkerAnchor
+    ? graph.nodes.filter((n) => n.kind === "station" && getNodeGroupId(graph, n.id) === arrGroupId)
+    : [];
   const out: TurnbackTakeoverCandidate[] = [];
 
   for (const cand of sim.trains) {
     if (cand.trainId === trainId || cand.cancelled || cand.status !== "scheduled") continue;
-    if (cand.isDeadhead) continue;
+    if (cand.isDeadhead && !isDepotAnchor) continue;
     const stopIdx = cand.effectiveStops.findIndex(
       (s, idx) => idx < cand.effectiveStops.length - 1 && getNodeGroupId(graph, s.nodeId) === arrGroupId,
     );
     if (stopIdx < 0) continue;
+    const st = cand.effectiveStops[stopIdx];
     const nextStop = cand.effectiveStops[stopIdx + 1];
     if (!nextStop) continue;
-    // 到着番線から次駅へ物理到達できる列車のみ候補に含める（ワープ防止）
-    const routeCheck = computeRoutePathWithWaypoints(graph, arrivalPlatformNodeId, nextStop.nodeId, [], {
-      allowSwitchback: false,
-    });
-    if (!routeCheck || routeCheck.length === 0) continue;
-    const st = cand.effectiveStops[stopIdx];
+    let willChangePlatform = st.nodeId !== arrivalPlatformNodeId || st.platform !== arrPlat;
+    if (isStopMarkerAnchor) {
+      // 停止位置目標からは、対象駅の番線へ渡り線経由で入線し次駅へ出発できる列車を候補に含める
+      const orderedPlats = [
+        ...groupStations.filter((n) => n.id === st.nodeId),
+        ...groupStations.filter((n) => n.id !== st.nodeId),
+      ];
+      let matchedPlat = null;
+      for (const pn of orderedPlats) {
+        const toPlat = computeRoutePathWithWaypoints(graph, arrivalPlatformNodeId, pn.id, [], {
+          allowSwitchback: false,
+        });
+        if (!toPlat || toPlat.length === 0) continue;
+        const toNext = computeRoutePathWithWaypoints(graph, pn.id, nextStop.nodeId, [], {
+          allowSwitchback: false,
+        });
+        if (toNext && toNext.length > 0) {
+          matchedPlat = pn;
+          break;
+        }
+      }
+      if (!matchedPlat) continue;
+      willChangePlatform =
+        matchedPlat.id !== st.nodeId || (matchedPlat.platformNumber ?? 1) !== st.platform;
+    } else {
+      // 到着番線/留置線から次駅へ物理到達できる列車のみ候補に含める（ワープ防止）
+      const routeCheck = computeRoutePathWithWaypoints(graph, arrivalPlatformNodeId, nextStop.nodeId, [], {
+        allowSwitchback: false,
+      });
+      if (!routeCheck || routeCheck.length === 0) continue;
+    }
     const destStop = cand.effectiveStops[cand.effectiveStops.length - 1];
     const destNode = getNodeById(graph, destStop.nodeId);
     out.push({
@@ -543,7 +579,7 @@ export function getTurnbackTakeoverCandidates(
       direction: cand.direction,
       departureSec: st.departureSec,
       originalPlatform: st.platform,
-      willChangePlatform: st.nodeId !== arrivalPlatformNodeId || st.platform !== arrPlat,
+      willChangePlatform,
       fromStopIndex: stopIdx,
       destinationName: destNode?.name ?? destStop.nodeId,
       originalTrainsetId: cand.trainsetId,
@@ -552,9 +588,11 @@ export function getTurnbackTakeoverCandidates(
   }
 
   out.sort((a, b) => {
-    const aOpp = a.direction !== srcTr.direction ? 0 : 1;
-    const bOpp = b.direction !== srcTr.direction ? 0 : 1;
-    if (aOpp !== bOpp) return aOpp - bOpp;
+    if (srcTr) {
+      const aOpp = a.direction !== srcTr.direction ? 0 : 1;
+      const bOpp = b.direction !== srcTr.direction ? 0 : 1;
+      if (aOpp !== bOpp) return aOpp - bOpp;
+    }
     return a.departureSec - b.departureSec;
   });
   return out;
@@ -568,11 +606,14 @@ export function getTurnbackDestinationCandidates(
   graph: TrackGraph,
   fromNodeId: string,
   preferReverseFromDirection?: "outbound" | "inbound",
+  excludeGroupId?: string,
 ): Array<{ groupId: string; name: string; nodeId: string; km: number; isReverseDirection: boolean }> {
   const fromNode = getNodeById(graph, fromNodeId);
   const fromGroupId = getNodeGroupId(graph, fromNodeId);
   const fromKm = fromNode?.km ?? 0;
-  const groups = getStationDisplayGroups(graph).filter((g) => g.kind === "station" && g.id !== fromGroupId);
+  const groups = getStationDisplayGroups(graph).filter(
+    (g) => g.kind === "station" && g.id !== fromGroupId && g.id !== excludeGroupId,
+  );
   const out: Array<{ groupId: string; name: string; nodeId: string; km: number; isReverseDirection: boolean }> = [];
   for (const g of groups) {
     let bestNodeId: string | null = null;

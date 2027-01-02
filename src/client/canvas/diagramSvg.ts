@@ -186,10 +186,41 @@ interface DiagramLayoutContext {
   pickSectionForStopPair: (gA: string, gB: string) => string | null;
 }
 
-function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutContext | null {
-  const { graph, timetable, sim, conflicts, lineMode = "all", viewRange } = params;
-  const plan = extractDiagramLines(graph);
+interface CachedDiagramGeometry {
+  width: number;
+  height: number;
+  margin: { left: number; right: number; top: number; bottom: number };
+  plotW: number;
+  minT: number;
+  maxT: number;
+  sections: DiagramLineSection[];
+  placedRows: PlacedRow[];
+  dividers: Array<{ y: number; label: string }>;
+  yBySectionGroup: Map<string, number>;
+  rowYByGroupFallback: Map<string, number>;
+  nodeGroupById: Map<string, string>;
+  secIdSetByGroup: Map<string, string[]>;
+}
 
+const diagramGeometryCache = new WeakMap<TrackGraph, Map<string, CachedDiagramGeometry | null>>();
+
+function getCachedDiagramGeometry(
+  graph: TrackGraph,
+  lineMode: string,
+  minT: number,
+  maxT: number,
+): CachedDiagramGeometry | null {
+  let byKey = diagramGeometryCache.get(graph);
+  if (!byKey) {
+    byKey = new Map();
+    diagramGeometryCache.set(graph, byKey);
+  }
+  const cacheKey = `${lineMode}|${minT}|${maxT}`;
+  if (byKey.has(cacheKey)) {
+    return byKey.get(cacheKey) ?? null;
+  }
+
+  const plan = extractDiagramLines(graph);
   const sections: DiagramLineSection[] = [];
   if (lineMode === "mainline") {
     sections.push(plan.mainline);
@@ -201,14 +232,14 @@ function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutCo
   }
 
   const totalRowCount = sections.reduce((sum, s) => sum + s.rows.length, 0);
-  if (totalRowCount < 2) return null;
+  if (totalRowCount < 2) {
+    byKey.set(cacheKey, null);
+    return null;
+  }
 
   const margin = { left: 148, right: 22, top: 24, bottom: 26 };
   const rowStep = 34;
   const sectionGap = sections.length > 1 ? 30 : 0;
-
-  const minT = viewRange ? viewRange.minT : Math.min(timetable.startSec - 600, timetable.startSec);
-  const maxT = viewRange ? Math.max(minT + 1800, viewRange.maxT) : Math.max(minT + 1800, timetable.endSec);
   const spanHours = (maxT - minT) / 3600;
   const width = spanHours > 6 ? Math.min(5200, Math.round(margin.left + margin.right + spanHours * 220)) : 960;
 
@@ -248,6 +279,62 @@ function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutCo
 
   const height = Math.max(250, Math.ceil(curY + margin.bottom));
   const plotW = width - margin.left - margin.right;
+
+  const nodeGroupById = new Map<string, string>();
+  for (const n of graph.nodes) {
+    nodeGroupById.set(n.id, n.stationGroupId ?? n.depotGroupId ?? n.id);
+  }
+
+  const secIdSetByGroup = new Map<string, string[]>();
+  for (const sec of sections) {
+    for (const r of sec.rows) {
+      const list = secIdSetByGroup.get(r.id);
+      if (list) list.push(sec.id);
+      else secIdSetByGroup.set(r.id, [sec.id]);
+    }
+  }
+
+  const geom: CachedDiagramGeometry = {
+    width,
+    height,
+    margin,
+    plotW,
+    minT,
+    maxT,
+    sections,
+    placedRows,
+    dividers,
+    yBySectionGroup,
+    rowYByGroupFallback,
+    nodeGroupById,
+    secIdSetByGroup,
+  };
+  if (byKey.size > 24) byKey.clear();
+  byKey.set(cacheKey, geom);
+  return geom;
+}
+
+function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutContext | null {
+  const { graph, timetable, sim, conflicts, lineMode = "all", viewRange } = params;
+  const minT = viewRange ? viewRange.minT : Math.min(timetable.startSec - 600, timetable.startSec);
+  const maxT = viewRange ? Math.max(minT + 1800, viewRange.maxT) : Math.max(minT + 1800, timetable.endSec);
+
+  const geom = getCachedDiagramGeometry(graph, lineMode, minT, maxT);
+  if (!geom) return null;
+
+  const {
+    width,
+    height,
+    margin,
+    plotW,
+    sections,
+    placedRows,
+    dividers,
+    yBySectionGroup,
+    rowYByGroupFallback,
+    nodeGroupById,
+    secIdSetByGroup,
+  } = geom;
   const tx = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
 
   const conflictTrainIds = new Set<string>();
@@ -259,24 +346,10 @@ function buildDiagramLayoutContext(params: DiagramRenderParams): DiagramLayoutCo
     }
   }
 
-  const nodeGroupById = new Map<string, string>();
-  for (const n of graph.nodes) {
-    nodeGroupById.set(n.id, n.stationGroupId ?? n.depotGroupId ?? n.id);
-  }
-
   const runtimeByTrainId = new Map<string, TrainRuntimeState>();
   if (sim) {
     for (const rt of sim.trains) {
       runtimeByTrainId.set(rt.trainId, rt);
-    }
-  }
-
-  const secIdSetByGroup = new Map<string, string[]>();
-  for (const sec of sections) {
-    for (const r of sec.rows) {
-      const list = secIdSetByGroup.get(r.id);
-      if (list) list.push(sec.id);
-      else secIdSetByGroup.set(r.id, [sec.id]);
     }
   }
 
@@ -412,7 +485,7 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable,
       }
     }
 
-    // 予測スジ（3色スジ: 計画=細線 / 実績=太線 / 予測=橙点線）
+    // 予測スジ（3色スジ: 計画=細線 / 実績=太線 / 予測=橙点線）— 時間窓外列車は内側ループ前に早期除外
     if (
       !rt.cancelled &&
       rt.status !== "returned" &&
@@ -421,6 +494,11 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable,
     ) {
       const predDelay = rt.heldByUser || rt.faulted ? Math.max(rt.delaySec, 120) : rt.delaySec;
       const startIdx = Math.max(0, Math.min(rt.currentStopIndex, rt.effectiveStops.length - 1));
+      const firstPredT = rt.effectiveStops[startIdx].departureSec + predDelay;
+      const lastPredT = rt.effectiveStops[rt.effectiveStops.length - 1].arrivalSec + predDelay;
+      if (lastPredT < cullMin || firstPredT > cullMax) {
+        // 時間窓外の予測スジは描画をスキップ
+      } else {
       let curPredSeg: { secId: string; pts: string[] } | null = null;
       const predSegs: Array<{ pts: string[] }> = [];
       for (let i = startIdx; i < rt.effectiveStops.length - 1; i++) {
@@ -457,6 +535,7 @@ function buildDynamicLayerParts(ctx: DiagramLayoutContext, timetable: Timetable,
             `<polyline points="${ps.pts.join(" ")}" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="3,2" opacity="0.88" data-predicted-train-id="${escapeHtml(train.id)}"/>`,
           );
         }
+      }
       }
     }
 
@@ -580,6 +659,72 @@ export function renderDiagramDragGhostHtml(params: {
 }
 
 /**
+ * スジ図左端の駅名・キロ程・分岐見出し軸を固定表示（position: sticky）するためのオーバーレイ SVG を返す。
+ * #diagram-svg と完全に同一の Y 座標系・高さを共有する。
+ */
+export function renderDiagramStickyAxisSvg(params: DiagramRenderParams): string {
+  const ctx = buildDiagramLayoutContext(params);
+  if (!ctx) return "";
+  const { height, margin, placedRows, dividers } = ctx;
+  const w = margin.left;
+  const parts: string[] = [];
+  parts.push(
+    `<svg id="diagram-axis-svg" class="diagram-axis-sticky" viewBox="0 0 ${w} ${height}" width="${w}" height="${height}" style="width:${w}px;height:${height}px;min-width:${w}px" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">`,
+  );
+  parts.push(`<rect x="0" y="0" width="${w}" height="${height}" fill="#ffffff"/>`);
+  parts.push(
+    `<text x="6" y="${margin.top - 7}" font-size="9.5" font-weight="bold" fill="#57606a">km</text>`,
+  );
+  parts.push(
+    `<text x="${w - 8}" y="${margin.top - 7}" text-anchor="end" font-size="9.5" font-weight="bold" fill="#57606a">駅・車庫</text>`,
+  );
+  parts.push(
+    `<line x1="0" y1="${margin.top}" x2="${w}" y2="${margin.top}" stroke="#d8d8d0" stroke-width="0.8"/>`,
+  );
+
+  for (const div of dividers) {
+    parts.push(
+      `<rect x="0" y="${(div.y - 10).toFixed(1)}" width="${w}" height="18" fill="#eaeae5" stroke="#9c9c94" stroke-width="0.8"/>`,
+    );
+    parts.push(
+      `<text x="${w - 8}" y="${(div.y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="bold" fill="#26466d">分岐</text>`,
+    );
+  }
+
+  for (const pr of placedRows) {
+    const r = pr.group;
+    const isDepot = r.kind === "depot";
+    const stroke = pr.isJunctionDuplicate
+      ? "#26466d"
+      : isDepot
+        ? "#b0b0a8"
+        : r.hasPassingSiding
+          ? "#5a5a54"
+          : "#c8c8c2";
+    parts.push(
+      `<line x1="${w - 5}" y1="${pr.y.toFixed(1)}" x2="${w}" y2="${pr.y.toFixed(1)}" stroke="${stroke}" stroke-width="${pr.isJunctionDuplicate || r.hasPassingSiding ? 1.2 : 0.8}"/>`,
+    );
+    const tag = pr.isJunctionDuplicate
+      ? " [分岐]"
+      : isDepot
+        ? ` [庫${r.stablingCapacity ?? r.trackCount}]`
+        : ` (${r.trackCount}線)`;
+    parts.push(
+      `<text x="${w - 8}" y="${(pr.y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${pr.isJunctionDuplicate ? "#26466d" : isDepot ? "#555" : "#1a1a1a"}" font-weight="${pr.isJunctionDuplicate ? "bold" : "normal"}">${escapeHtml(r.name)}${escapeHtml(tag)}</text>`,
+    );
+    parts.push(
+      `<text x="6" y="${(pr.y + 3.5).toFixed(1)}" font-size="9" fill="#666" font-family="monospace">${r.km.toFixed(1)}k</text>`,
+    );
+  }
+
+  parts.push(
+    `<line x1="${(w - 0.5).toFixed(1)}" y1="0" x2="${(w - 0.5).toFixed(1)}" y2="${height}" stroke="#bdbdb6" stroke-width="1"/>`,
+  );
+  parts.push(`</svg>`);
+  return parts.join("");
+}
+
+/**
  * 現実の鉄道方式（OuDia / OuDiaSecond 方式）に準拠した SVG スジ図。
  * - 系統別ビュー（本線 / 各支線）
  * - 全線ビュー（本線 → 分岐帯 → 分岐駅派生行 → 支線、非経由区間は「経由なし」としてスキップ描画）
@@ -626,7 +771,7 @@ export function renderDiagramSvg(params: DiagramRenderParams): string {
 
   const parts: string[] = [];
   parts.push(
-    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="min-width:${width}px;display:block" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
+    `<svg id="diagram-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="width:${width}px;height:${height}px;min-width:${width}px;display:block;flex:0 0 auto" data-line-mode="${escapeHtml(lineMode)}" data-min-t="${minT}" data-max-t="${maxT}" data-plot-left="${margin.left}" data-plot-w="${plotW}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="列車運行図表（スジ図）">`,
   );
   parts.push(`<g id="diagram-static-layer">`);
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);

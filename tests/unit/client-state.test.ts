@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../src/client/api";
+import { computeSignalDrawMetrics } from "../../src/client/canvas/mapCanvas";
+import { FramePriorityScheduler } from "../../src/client/controllers/framePriorityScheduler";
+import { TRACK_SPACING_M } from "../../src/core/topology";
 import {
   computeDocumentKey,
   isBaselineCompatibleWithGraph,
@@ -257,5 +260,48 @@ describe("client state management & maintainability invariants", () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe(502);
     expect(res.code).toBe("NON_JSON_ERROR");
+  });
+
+  it("v1.10.0: staggers dispatch and diagram dynamic updates across frames and scales signals on zoom-out without double-track overlap", () => {
+    const sched = new FramePriorityScheduler({
+      dispatchBaseIntervalMs: 350,
+      diagramBaseIntervalMs: 500,
+    });
+
+    // 両方期限到達時でも同一フレームで同時実行せず、運行整理を優先して別フレームへ分散
+    const d1 = sched.decide(1000, {
+      dispatchVisible: true,
+      diagramVisible: true,
+      activeIncidentCount: 0,
+      delayedTrainCount: 0,
+    });
+    expect(d1).toEqual({ runDispatch: true, runDiagramDynamic: false });
+
+    const d2 = sched.decide(1016, {
+      dispatchVisible: true,
+      diagramVisible: true,
+      activeIncidentCount: 0,
+      delayedTrainCount: 0,
+    });
+    expect(d2).toEqual({ runDispatch: false, runDiagramDynamic: true });
+
+    // 高負荷・支障発生時は負荷係数が増加し間隔を緩和
+    for (let i = 0; i < 10; i++) sched.recordFrameWorkMs(30);
+    expect(sched.getLoadFactor(1, 20)).toBeGreaterThan(1.5);
+
+    // 信号サイズ: 拡大時は従来固定サイズ (scale=1)、縮小時は複線間隔の半分以内に収まる
+    const zoomedInSingle = computeSignalDrawMetrics(0.4, false, false);
+    const zoomedInBi = computeSignalDrawMetrics(0.4, false, true);
+    expect(zoomedInSingle.scale).toBe(1);
+    expect(zoomedInSingle.radius).toBeCloseTo(6.8, 3);
+    expect(zoomedInBi.radius).toBeCloseTo(7.2, 3);
+
+    for (const z of [0.2, 0.14, 0.1]) {
+      const m = computeSignalDrawMetrics(z, false, false);
+      const halfExtent = m.radius + m.haloOffset + m.haloWidth * 0.5;
+      const halfDoubleTrackSpacing = TRACK_SPACING_M * z * 0.5;
+      expect(m.scale).toBeLessThan(1);
+      expect(halfExtent).toBeLessThanOrEqual(halfDoubleTrackSpacing + 0.5);
+    }
   });
 });

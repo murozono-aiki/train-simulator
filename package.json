@@ -1,6 +1,6 @@
 {
   "name": "sujimia",
-  "version": "1.9.1",
+  "version": "1.10.1",
   "private": true,
   "type": "module",
   "description": "スジミア（Sujimia）— 路線・ダイヤ・運行整理シミュレーター",

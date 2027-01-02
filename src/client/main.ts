@@ -42,6 +42,7 @@ import {
 import { openAuthModal } from "./components/authModal";
 import { openCloudModal } from "./components/cloudModal";
 import {
+  computeDefaultSelectionsAndDrafts,
   computeSelectedHighlight,
   formatTrainModeBadge,
   summarizeManualTrains,
@@ -61,10 +62,13 @@ import {
   type CanvasEditHost,
 } from "./controllers/canvasEditController";
 import {
+  capturePanelScrollSnapshot,
   preservePanelScrollAndFocusDom,
+  restorePanelScrollSnapshot,
   scrollDiagramToTrainDom,
   scrollDispatchToTrainDom,
 } from "./controllers/panelDomHelpers";
+import { FramePriorityScheduler } from "./controllers/framePriorityScheduler";
 import {
   buildTnetDocument,
   loadBaselineFromStorage,
@@ -181,6 +185,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
   public selectedStationGroupId: string | null = null;
   public selectedTrainId: string | null = null;
   public selectedTrainsetId: string | null = null;
+  public selectedParkedTrainsetId: string | null = null;
 
   public showDemand = true;
   public showCurvatureGuides = true;
@@ -299,8 +304,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
   public speedMultiplier = 15;
   public fpsMode: FpsMode = "auto";
   private simLoop: SimLoopController;
-  private lastDiagramRedrawTs = 0;
-  private lastDispatchRedrawTs = 0;
+  private frameScheduler = new FramePriorityScheduler();
 
   public get playing(): boolean {
     return this.simLoop.playing;
@@ -465,9 +469,11 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
 
   public resetSimulation() {
     this.stopLoop();
+    this.frameScheduler.reset();
     this.simSnapshotHistory.clear();
     this.lastSnapshotMinute = -1;
     this.lastAutoRevertLogKey = "";
+    this.selectedParkedTrainsetId = null;
     this.invalidateAnalysisCache();
     this.markPanelsDirty();
     this.simState = createInitialSimulationState(this.demandMap, this.trackGraph, this.timetable);
@@ -480,31 +486,20 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
   // ===========================================================================
 
   private selectDefaults() {
-    this.selectedEdgeId =
-      this.trackGraph.edges.find((e) => e.edgeRole === "mainline")?.id ??
-      this.trackGraph.edges[0]?.id ??
-      null;
-    const groups = getStationDisplayGroups(this.trackGraph);
-    const firstSt = groups.find((g) => g.kind === "station") ?? groups[0];
-    const lastSt = [...groups].reverse().find((g) => g.kind === "station") ?? groups[groups.length - 1];
-    this.selectedStationGroupId = firstSt?.id ?? null;
-    this.selectedNodeId = firstSt?.representativeNodeId ?? this.trackGraph.nodes[0]?.id ?? null;
-    this.selectedSignalId = this.trackGraph.signals?.[0]?.id ?? null;
-    this.selectedTrainId = this.timetable.trains[0]?.id ?? null;
-    this.selectedTrainsetId = this.timetable.trains[0]?.trainsetId ?? null;
-    this.reachOriginGroupId = firstSt?.id ?? null;
+    const d = computeDefaultSelectionsAndDrafts(this.trackGraph, this.timetable);
+    this.selectedEdgeId = d.selectedEdgeId;
+    this.selectedStationGroupId = d.selectedStationGroupId;
+    this.selectedNodeId = d.selectedNodeId;
+    this.selectedSignalId = d.selectedSignalId;
+    this.selectedTrainId = d.selectedTrainId;
+    this.selectedTrainsetId = d.selectedTrainsetId;
+    this.selectedParkedTrainsetId = null;
+    this.reachOriginGroupId = d.reachOriginGroupId;
     this.reachOriginNodeId = "";
     this.reachTargetGroupId = null;
-    if (firstSt && !this.customTrainDraft.startNodeId) {
-      this.customTrainDraft.startNodeId = firstSt.representativeNodeId;
-    }
-    if (lastSt && !this.customTrainDraft.endNodeId) {
-      this.customTrainDraft.endNodeId = lastSt.representativeNodeId;
-    }
-    const firstDepot = groups.find((g) => g.kind === "depot");
-    if (firstDepot && !this.newTrainsetDraft.homeNodeId) {
-      this.newTrainsetDraft.homeNodeId = firstDepot.representativeNodeId;
-    }
+    if (!this.customTrainDraft.startNodeId) this.customTrainDraft.startNodeId = d.customTrainDraft.startNodeId;
+    if (!this.customTrainDraft.endNodeId) this.customTrainDraft.endNodeId = d.customTrainDraft.endNodeId;
+    if (!this.newTrainsetDraft.homeNodeId) this.newTrainsetDraft.homeNodeId = d.newTrainsetDraft.homeNodeId;
   }
 
   private resetUiDraftsForNewDocument() {
@@ -525,30 +520,11 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
     this.dispatchTurnbackStopIdx = null;
     this.dispatchTurnbackDepHm = "";
     this.dispatchNonBlockConfirmTrainId = null;
-    const groups = getStationDisplayGroups(this.trackGraph);
-    const firstSt = groups.find((g) => g.kind === "station") ?? groups[0];
-    const lastSt = [...groups].reverse().find((g) => g.kind === "station") ?? groups[groups.length - 1];
-    const firstDepot = groups.find((g) => g.kind === "depot");
-    this.customTrainDraft = {
-      trainClass: "local",
-      startNodeId: firstSt?.representativeNodeId ?? "",
-      endNodeId: lastSt?.representativeNodeId ?? "",
-      depText: "07:45:00",
-      trainsetId: "",
-      initialWaypointRaw: "",
-    };
-    this.newTrainsetDraft = {
-      dutyNumber: "",
-      cars: 4,
-      homeNodeId: firstDepot?.representativeNodeId ?? firstSt?.representativeNodeId ?? "",
-    };
-    this.dutyAppendDraft = {
-      assignTrainId: "",
-      nextDestNodeId: lastSt?.representativeNodeId ?? firstSt?.representativeNodeId ?? "",
-      nextClass: "local",
-      dwellMin: "4",
-    };
-    this.reachOriginGroupId = firstSt?.id ?? null;
+    const d = computeDefaultSelectionsAndDrafts(this.trackGraph, this.timetable);
+    this.customTrainDraft = d.customTrainDraft;
+    this.newTrainsetDraft = d.newTrainsetDraft;
+    this.dutyAppendDraft = d.dutyAppendDraft;
+    this.reachOriginGroupId = d.reachOriginGroupId;
     this.reachOriginNodeId = "";
     this.reachTargetGroupId = null;
   }
@@ -760,12 +736,17 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
     }
 
     if (primarySlot && secondarySlot && parking) {
+      const mountIfMoved = (el: HTMLElement, target: HTMLElement) => {
+        if (el.parentElement === target) return;
+        capturePanelScrollSnapshot(el);
+        target.appendChild(el);
+        restorePanelScrollSnapshot(el);
+      };
       for (const v of ALL_WORKSPACE_VIEWS) {
         if (this.popoutController.isPoppedOut(v)) {
           const ph = this.popoutController.ensurePlaceholder(v);
-          if (v === this.workspace.primaryView) primarySlot.appendChild(ph);
-          else if (v === this.workspace.secondaryView) secondarySlot.appendChild(ph);
-          else parking.appendChild(ph);
+          const target = v === this.workspace.primaryView ? primarySlot : v === this.workspace.secondaryView ? secondarySlot : parking;
+          if (ph.parentElement !== target) target.appendChild(ph);
           continue;
         }
         const ph = this.popoutController.getPlaceholder(v);
@@ -773,9 +754,8 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
         const el = this.getViewEl(v);
         if (!el) continue;
         el.classList.remove("hidden");
-        if (v === this.workspace.primaryView) primarySlot.appendChild(el);
-        else if (v === this.workspace.secondaryView) secondarySlot.appendChild(el);
-        else parking.appendChild(el);
+        const target = v === this.workspace.primaryView ? primarySlot : v === this.workspace.secondaryView ? secondarySlot : parking;
+        mountIfMoved(el, target);
       }
     }
 
@@ -910,6 +890,8 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       if (heavy && (v === "diagram" || v === "timetable" || v === "dispatch")) {
         const panel = this.getPanelEl(v);
         if (panel) {
+          capturePanelScrollSnapshot(panel);
+          panel.dataset.loadingPlaceholder = "1";
           panel.innerHTML = `<div class="panel-section" style="padding:24px;text-align:center;color:var(--ink-muted)">読み込み中…（${this.timetable.trains.length}本を描画しています）</div>`;
         }
         this.scheduleAfterPaint(v, () => {
@@ -1109,6 +1091,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
   }
 
   private handleSimLoopStep(dtSim: number, now: number) {
+    const workStart = performance.now();
     const prevPhase2 = this.simState?.phase2Complete ?? false;
     const prevActiveInc = this.simState?.kpi.activeIncidentCount ?? 0;
 
@@ -1134,19 +1117,25 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       }
     }
 
+    // 優先度 1（毎フレーム）: トップバー数値・路線マップ・スジ図現在時刻線のみ即時更新
     updateTopbarLiveStats(this);
     if (this.isViewVisible("map")) this.renderCanvas();
-    if (this.isViewVisible("diagram")) {
-      updateDiagramCursorLineInPanel(this);
-      if (now - this.lastDiagramRedrawTs >= 500) {
-        this.lastDiagramRedrawTs = now;
-        refreshDiagramDynamicView(this);
-      }
-    }
-    if (this.isViewVisible("dispatch") && now - this.lastDispatchRedrawTs >= 350) {
-      this.lastDispatchRedrawTs = now;
-      updateDispatchLiveCellsView(this);
-    }
+    const diagramVis = this.isViewVisible("diagram");
+    if (diagramVis) updateDiagramCursorLineInPanel(this);
+
+    // 優先度 2 / 3（フレーム分散・負荷適応）: 運行整理とスジ図動的層を別フレームへ順に配分
+    const delayedCount = this.simState
+      ? this.simState.trains.reduce((acc, t) => acc + (!t.cancelled && t.status !== "returned" && t.delaySec > 20 ? 1 : 0), 0)
+      : 0;
+    const sched = this.frameScheduler.decide(now, {
+      dispatchVisible: this.isViewVisible("dispatch"),
+      diagramVisible: diagramVis,
+      activeIncidentCount: this.simState?.kpi.activeIncidentCount ?? 0,
+      delayedTrainCount: delayedCount,
+    });
+    if (sched.runDispatch) updateDispatchLiveCellsView(this);
+    else if (sched.runDiagramDynamic) refreshDiagramDynamicView(this);
+
     if (
       (this.simState?.phase2Complete ?? false) !== prevPhase2 ||
       (this.simState?.kpi.activeIncidentCount ?? 0) !== prevActiveInc
@@ -1154,6 +1143,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       this.renderTopbar();
       this.renderBanners();
     }
+    this.frameScheduler.recordFrameWorkMs(performance.now() - workStart);
   }
 
   private stopLoop() {
@@ -1282,6 +1272,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       selectedNodeId: this.selectedNodeId,
       selectedSignalId: this.selectedSignalId,
       selectedTrainId: this.selectedTrainId,
+      selectedParkedTrainsetId: this.selectedParkedTrainsetId,
       selectedStationGroupId: this.selectedStationGroupId,
       highlightedPathEdgeIds: [],
       highlightedWaypoints: [],
@@ -1323,6 +1314,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
         this.renderCanvas();
       },
       onSelectTrain: (trainId) => {
+        this.selectedParkedTrainsetId = null;
         this.selectedTrainId = trainId;
         this.dispatchHoldStopIdx = null;
         this.dispatchTurnbackStopIdx = null;
@@ -1336,6 +1328,20 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
         }
         this.scrollDiagramToTrain(trainId);
         this.scrollDispatchToTrain(trainId);
+      },
+      onSelectParkedTrainset: (trainsetId) => {
+        this.selectedParkedTrainsetId = trainsetId;
+        this.selectedTrainId = null;
+        this.dispatchHoldStopIdx = null;
+        this.dispatchTurnbackStopIdx = null;
+        this.refreshSelectedHighlightOnly();
+        this.renderCanvas();
+        if (this.isViewVisible("dispatch")) {
+          this.renderDispatchPane();
+          this.dirtyPanels.dispatch = false;
+        } else {
+          this.markPanelsDirty(["dispatch"]);
+        }
       },
       onDragStart: (kind, id) => {
         if (this.isTrackEditingLocked()) return;
@@ -1415,6 +1421,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       selectedNodeId: this.selectedNodeId,
       selectedSignalId: this.selectedSignalId,
       selectedTrainId: this.selectedTrainId,
+      selectedParkedTrainsetId: this.selectedParkedTrainsetId,
       selectedStationGroupId: this.selectedStationGroupId,
       highlightedPathEdgeIds: hl.edgeIds,
       highlightedWaypoints: hl.waypoints,
@@ -1473,7 +1480,7 @@ class SujimiaApp implements ShellBindingHost, CanvasEditHost {
       this.dirtyPanels.dispatch = false;
     }
     if (this.isViewVisible("diagram")) {
-      this.renderDiagramPane();
+      this.refreshDiagramSvgOnly();
       this.dirtyPanels.diagram = false;
     }
   }

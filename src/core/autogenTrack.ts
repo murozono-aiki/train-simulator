@@ -8,6 +8,7 @@ import { generateUniqueTownName, sampleCorridorSpine } from "./demand";
 import {
   buildDepotTopology,
   buildStationTopology,
+  placeStopMarkerOnEdge,
   splitEdgeAtPoint,
 } from "./topology";
 import type {
@@ -783,75 +784,106 @@ export function autoGenerateTrackNetwork(
     });
   }
 
-  let lastIntermediateScissorsSeg = -10;
+  // 途中主要駅（4番線以上）は線路が長く続く側へ「片渡り線＋折返停止目標」を配置する。
+  // これにより長い側からの列車は直接折返し、反対側からの列車も停止目標経由のスイッチバックで折返可能とする。
+  const intermediateSingleBySeg = new Map<
+    number,
+    { nearWestSide: boolean; station: (typeof mainStations)[number] }
+  >();
+  if (!isLargeUrban) {
+    if (mainStations.length >= 8) {
+      // 標準 8 駅: st-3(idx 2, 東側が長い→seg 2 西端) と st-5(idx 4, 西側が長い→seg 3 東端)
+      intermediateSingleBySeg.set(2, { nearWestSide: true, station: mainStations[2] });
+      intermediateSingleBySeg.set(3, { nearWestSide: false, station: mainStations[4] });
+    } else if (mainStations.length >= 5) {
+      const midIdx = Math.floor(mainStations.length / 2);
+      const westSpan = midIdx;
+      const eastSpan = mainStations.length - 1 - midIdx;
+      if (westSpan >= eastSpan && midIdx - 1 > 0) {
+        intermediateSingleBySeg.set(midIdx - 1, { nearWestSide: false, station: mainStations[midIdx] });
+      } else if (midIdx < mainStations.length - 2) {
+        intermediateSingleBySeg.set(midIdx, { nearWestSide: true, station: mainStations[midIdx] });
+      }
+    }
+  } else {
+    let lastStIdx = -10;
+    for (let stIdx = 2; stIdx <= mainStations.length - 3; stIdx++) {
+      if (mainStations[stIdx].westNodes.length < 4) continue;
+      if (stIdx - lastStIdx < 4) continue;
+      const westSpan = stIdx;
+      const eastSpan = mainStations.length - 1 - stIdx;
+      const segIdx = westSpan >= eastSpan ? stIdx - 1 : stIdx;
+      const nearWestSide = westSpan < eastSpan;
+      if (segIdx <= 0 || segIdx >= mainStations.length - 2 || intermediateSingleBySeg.has(segIdx)) {
+        continue;
+      }
+      intermediateSingleBySeg.set(segIdx, { nearWestSide, station: mainStations[stIdx] });
+      lastStIdx = stIdx;
+    }
+  }
+
   for (let i = 0; i < mainStations.length - 1; i++) {
     const a = mainStations[i];
     const pA = stationPorts[i];
     const pB = stationPorts[i + 1];
     const isFirstSeg = i === 0;
     const isLastSeg = i === mainStations.length - 2;
-    // 途中主要駅（4番線・5番線）の外側にも実両渡り線（シーサス）を設置し、異常時山切り・途中折返しを可能にする
-    const isIntermediateScissorsCandidate =
-      !isFirstSeg &&
-      !isLastSeg &&
-      a.westNodes.length >= 4 &&
-      i - lastIntermediateScissorsSeg >= 4 &&
-      (isLargeUrban ? i >= 2 && i <= mainStations.length - 3 : i === 4);
-    const willTryScissors = isFirstSeg || isLastSeg || isIntermediateScissorsCandidate;
+    const singlePlan = !isFirstSeg && !isLastSeg ? intermediateSingleBySeg.get(i) : undefined;
+    const isTerminalScissors = isFirstSeg || isLastSeg;
+    const willTryCrossover = isTerminalScissors || Boolean(singlePlan);
     const ctrl: TrackEdge["controlSystem"] = isLargeUrban || i === 1 || i === 2 ? "ATC" : "ATS";
 
-    // 駅間は複線（下り1本・上り1本）を接続。両端および途中渡り線区間はシーサス分割後に外側本線へ信号を配置する
+    // 駅間は複線（下り1本・上り1本）を接続。両端シーサスおよび途中片渡り区間は分割後に外側本線へ信号を配置する
     const fwdEdge = connectPair(pA.eastOut, pB.westOut, {
       maxSpeedKmh: 110,
       controlSystem: ctrl,
       dir: "forward",
       preset: "4-aspect",
-      deferSignals: willTryScissors,
+      deferSignals: willTryCrossover,
     });
     const bwdEdge = connectPair(pA.eastIn, pB.westIn, {
       maxSpeedKmh: 110,
       controlSystem: ctrl,
       dir: "backward",
       preset: "4-aspect",
-      deferSignals: willTryScissors,
+      deferSignals: willTryCrossover,
     });
 
-    // 両端駅および一部途中主要駅の外側に実シーサスクロッシング（両渡り線 2 本交差・スパン確保で R>=165m 保証）
-    // 分割後の「シーサスより外側」の本線サブエッジのみに信号を置くことで、
-    // 対象駅の全番線↔上下本線間の折返し経路を 100% 双方向フリー＋対向分岐防護済みとする
-    let placedScissors = false;
-    const minScissorsEdgeLenM = isIntermediateScissorsCandidate ? 860 : 620;
-    if (willTryScissors && fwdEdge.lengthM >= minScissorsEdgeLenM && bwdEdge.lengthM >= minScissorsEdgeLenM) {
-      const evalPt = (e: TrackEdge, t: number) => {
-        const u = 1 - t;
-        return {
-          x: u * u * u * e.p0.x + 3 * u * u * t * e.p1.x + 3 * u * t * t * e.p2.x + t * t * t * e.p3.x,
-          y: u * u * u * e.p0.y + 3 * u * u * t * e.p1.y + 3 * u * t * t * e.p2.y + t * t * t * e.p3.y,
-        };
+    const evalPt = (e: TrackEdge, t: number) => {
+      const u = 1 - t;
+      return {
+        x: u * u * u * e.p0.x + 3 * u * u * t * e.p1.x + 3 * u * t * t * e.p2.x + t * t * t * e.p3.x,
+        y: u * u * u * e.p0.y + 3 * u * u * t * e.p1.y + 3 * u * t * t * e.p2.y + t * t * t * e.p3.y,
       };
-      const evalTan = (e: TrackEdge, t: number) => {
-        const u = 1 - t;
-        const dx =
-          3 * u * u * (e.p1.x - e.p0.x) +
-          6 * u * t * (e.p2.x - e.p1.x) +
-          3 * t * t * (e.p3.x - e.p2.x);
-        const dy =
-          3 * u * u * (e.p1.y - e.p0.y) +
-          6 * u * t * (e.p2.y - e.p1.y) +
-          3 * t * t * (e.p3.y - e.p2.y);
-        const len = Math.hypot(dx, dy) || 1;
-        return { x: dx / len, y: dy / len };
-      };
+    };
+    const evalTan = (e: TrackEdge, t: number) => {
+      const u = 1 - t;
+      const dx =
+        3 * u * u * (e.p1.x - e.p0.x) +
+        6 * u * t * (e.p2.x - e.p1.x) +
+        3 * t * t * (e.p3.x - e.p2.x);
+      const dy =
+        3 * u * u * (e.p1.y - e.p0.y) +
+        6 * u * t * (e.p2.y - e.p1.y) +
+        3 * t * t * (e.p3.y - e.p2.y);
+      const len = Math.hypot(dx, dy) || 1;
+      return { x: dx / len, y: dy / len };
+    };
+
+    let placedCrossover = false;
+    if (isTerminalScissors && fwdEdge.lengthM >= 620 && bwdEdge.lengthM >= 620) {
+      // 両端駅の外側に実シーサスクロッシング（両渡り線 2 本交差・スパン確保で R>=165m 保証）
       const minLen = Math.min(fwdEdge.lengthM, bwdEdge.lengthM);
       const spanDist = Math.min(Math.max(460, Math.min(780, minLen * 0.28)), minLen * 0.58);
-      const nearWestSide = isFirstSeg || isIntermediateScissorsCandidate;
+      const nearWestSide = isFirstSeg;
       const t1 = nearWestSide ? 0.05 : Math.max(0.28, 0.95 - spanDist / minLen);
       const t2Adj = nearWestSide ? Math.min(0.72, t1 + spanDist / minLen) : 0.95;
 
-      const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
-      const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: `${a.group.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: a.group.km };
+      const labelSt = nearWestSide ? a.group : mainStations[i + 1].group;
+      const nF1: TrackNode = { id: `n-xo-${edgeSeq}-f1`, name: `${labelSt.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: labelSt.km };
+      const nF2: TrackNode = { id: `n-xo-${edgeSeq}-f2`, name: `${labelSt.name}渡り分岐`, kind: "junction", position: evalPt(fwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: labelSt.km };
+      const nB1: TrackNode = { id: `n-xo-${edgeSeq}-b1`, name: `${labelSt.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t1), tracks: 1, hasPassingSiding: false, canTurnback: false, km: labelSt.km };
+      const nB2: TrackNode = { id: `n-xo-${edgeSeq}-b2`, name: `${labelSt.name}渡り分岐`, kind: "junction", position: evalPt(bwdEdge, t2Adj), tracks: 1, hasPassingSiding: false, canTurnback: false, km: labelSt.km };
 
       const tanF1 = evalTan(fwdEdge, t1);
       const tanF2 = evalTan(fwdEdge, t2Adj);
@@ -919,7 +951,6 @@ export function autoGenerateTrackNetwork(
         ],
       };
 
-      // シーサス外側の本線サブエッジへ信号機を設置（内側の渡り線・スロートは完全に双方向フリー）
       const outerFwdId = nearWestSide ? `${fwdEdge.id}-b-b` : `${fwdEdge.id}-a`;
       const outerBwdId = nearWestSide ? `${bwdEdge.id}-b-b` : `${bwdEdge.id}-a`;
       const outerFwd = graph.edges.find((e) => e.id === outerFwdId);
@@ -938,13 +969,163 @@ export function autoGenerateTrackNetwork(
           leaveTerminalThroatFree: "none",
         });
       }
-      if (isIntermediateScissorsCandidate) {
-        lastIntermediateScissorsSeg = i;
+      placedCrossover = true;
+    } else if (singlePlan && fwdEdge.lengthM >= 860 && bwdEdge.lengthM >= 860) {
+      // 途中主要駅: 線路が長く続く側へ片渡り線（B1→F2）を設置し、反対方向折返し用の停止目標を付与
+      const minLen = Math.min(fwdEdge.lengthM, bwdEdge.lengthM);
+      const spanDist = Math.min(Math.max(460, Math.min(700, minLen * 0.25)), minLen * 0.45);
+      const nearWestSide = singlePlan.nearWestSide;
+      const stGroup = singlePlan.station.group;
+      const t1 = nearWestSide ? 0.05 : Math.max(0.28, 0.95 - spanDist / minLen);
+      const t2Adj = nearWestSide ? Math.min(0.65, t1 + spanDist / minLen) : 0.95;
+
+      const nB1: TrackNode = {
+        id: `n-xo-${edgeSeq}-b1`,
+        name: `${stGroup.name}片渡り分岐`,
+        kind: "junction",
+        position: evalPt(bwdEdge, t1),
+        tracks: 1,
+        hasPassingSiding: false,
+        canTurnback: false,
+        km: stGroup.km,
+      };
+      const nF2: TrackNode = {
+        id: `n-xo-${edgeSeq}-f2`,
+        name: `${stGroup.name}片渡り分岐`,
+        kind: "junction",
+        position: evalPt(fwdEdge, t2Adj),
+        tracks: 1,
+        hasPassingSiding: false,
+        canTurnback: false,
+        km: stGroup.km,
+      };
+
+      const tanB1 = evalTan(bwdEdge, t1);
+      const tanF2 = evalTan(fwdEdge, t2Adj);
+
+      graph = splitEdgeAtPoint(graph, bwdEdge.id, t1, nB1);
+      graph = splitEdgeAtPoint(graph, fwdEdge.id, t2Adj, nF2);
+
+      const realB1 = graph.nodes.find((n) => n.id === nB1.id)!;
+      const realF2 = graph.nodes.find((n) => n.id === nF2.id)!;
+
+      const xoId = `e-xo-${edgeSeq++}`;
+      const sXo = solveSafeEdgeGeometry(realB1.position, tanB1, realF2.position, tanF2, 175);
+      const xoEdge = refreshEdgeGeometry({
+        id: xoId,
+        fromNodeId: realB1.id,
+        toNodeId: realF2.id,
+        p0: sXo.p0,
+        p1: sXo.p1,
+        p2: sXo.p2,
+        p3: sXo.p3,
+        tracks: 1,
+        gradePermille: 0,
+        controlSystem: "ATS",
+        maxSpeedKmh: 55,
+        minCurveRadiusM: sXo.minRadiusM,
+        lengthM: sXo.lengthM,
+        blockCount: 1,
+        edgeRole: "crossover",
+        turnoutNumber: 12,
+      });
+      graph = {
+        ...graph,
+        edges: [...graph.edges, xoEdge],
+        crossovers: [
+          ...graph.crossovers,
+          { id: `xo-sg-${xoId}`, nodeId: realB1.id, edgeId: xoId, kind: "single", turnoutNumber: 12 },
+        ],
+      };
+
+      // 反対方向からの列車も渡り線手前でスイッチバック折返しできるよう、外側本線の手前に停止目標を配置し、
+      // 停止目標より外側の本線エッジのみに閉塞・場内信号を置く（駅〜渡り線〜停止目標間は双方向フリー）
+      const outerFwdRaw = graph.edges.find((e) => e.id === (nearWestSide ? `${fwdEdge.id}-b` : `${fwdEdge.id}-a`));
+      const outerBwdRaw = graph.edges.find((e) => e.id === (nearWestSide ? `${bwdEdge.id}-b` : `${bwdEdge.id}-a`));
+      let signalFwdEdge = outerFwdRaw;
+      let signalBwdEdge = outerBwdRaw;
+
+      if (nearWestSide && outerFwdRaw && outerFwdRaw.lengthM >= 560) {
+        const stubLenM = Math.min(420, Math.max(260, outerFwdRaw.lengthM * 0.28));
+        const tSm = Math.min(0.38, Math.max(0.08, stubLenM / outerFwdRaw.lengthM));
+        const smRes = placeStopMarkerOnEdge(graph, outerFwdRaw.id, tSm, {
+          name: `${stGroup.name}折返停目`,
+          canTurnback: true,
+        });
+        if (smRes) {
+          graph = smRes.graph;
+          // 停止目標から片渡り対向分岐へ戻る進路を防護する折返し入換信号（背面進入可・本線進行を妨げない）
+          const stubEdge = graph.edges.find((e) => e.id === `${outerFwdRaw.id}-a`);
+          if (stubEdge) {
+            graph = {
+              ...graph,
+              signals: [
+                ...(graph.signals ?? []),
+                {
+                  id: `sig-${sigSeq++}`,
+                  name: `入換${sigSeq - 1}`,
+                  edgeId: stubEdge.id,
+                  t: 0.06,
+                  direction: "backward",
+                  allowBackEntry: true,
+                  aspectConfig: createSignalAspectConfig("3-aspect"),
+                  kind: "shunt",
+                },
+              ],
+            };
+          }
+          signalFwdEdge = graph.edges.find((e) => e.id === `${outerFwdRaw.id}-b`);
+        }
+      } else if (!nearWestSide && outerBwdRaw && outerBwdRaw.lengthM >= 560) {
+        const stubLenM = Math.min(420, Math.max(260, outerBwdRaw.lengthM * 0.28));
+        const tSm = Math.max(0.62, Math.min(0.92, 1 - stubLenM / outerBwdRaw.lengthM));
+        const smRes = placeStopMarkerOnEdge(graph, outerBwdRaw.id, tSm, {
+          name: `${stGroup.name}折返停目`,
+          canTurnback: true,
+        });
+        if (smRes) {
+          graph = smRes.graph;
+          const stubEdge = graph.edges.find((e) => e.id === `${outerBwdRaw.id}-b`);
+          if (stubEdge) {
+            graph = {
+              ...graph,
+              signals: [
+                ...(graph.signals ?? []),
+                {
+                  id: `sig-${sigSeq++}`,
+                  name: `入換${sigSeq - 1}`,
+                  edgeId: stubEdge.id,
+                  t: 0.94,
+                  direction: "forward",
+                  allowBackEntry: true,
+                  aspectConfig: createSignalAspectConfig("3-aspect"),
+                  kind: "shunt",
+                },
+              ],
+            };
+          }
+          signalBwdEdge = graph.edges.find((e) => e.id === `${outerBwdRaw.id}-a`);
+        }
       }
-      placedScissors = true;
+
+      if (signalFwdEdge) {
+        addMainlineSignalsOnEdge(signalFwdEdge, {
+          dir: "forward",
+          preset: "4-aspect",
+          leaveTerminalThroatFree: "none",
+        });
+      }
+      if (signalBwdEdge) {
+        addMainlineSignalsOnEdge(signalBwdEdge, {
+          dir: "backward",
+          preset: "4-aspect",
+          leaveTerminalThroatFree: "none",
+        });
+      }
+      placedCrossover = true;
     }
 
-    if (willTryScissors && !placedScissors) {
+    if (willTryCrossover && !placedCrossover) {
       addMainlineSignalsOnEdge(fwdEdge, { dir: "forward", preset: "4-aspect", leaveTerminalThroatFree: "none" });
       addMainlineSignalsOnEdge(bwdEdge, { dir: "backward", preset: "4-aspect", leaveTerminalThroatFree: "none" });
     }

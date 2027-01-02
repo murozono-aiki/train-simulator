@@ -7,12 +7,14 @@ import {
   computeTrainManualHazardOverlay,
   createInitialSimulationState,
   fastForwardSimulationTo,
+  getParkedConsistDetails,
   getSwitchBranchOptions,
   getTrainEffectiveManualMode,
   getTrainTurnbackStopCandidates,
   getTurnbackDestinationCandidates,
   getTurnbackTakeoverCandidates,
   getUpcomingSwitchesForTrain,
+  resolveManualTrainStationOrDepotNode,
   stepSimulation,
 } from "../../src/core/simulation";
 import { getNodeGroupId } from "../../src/core/topology";
@@ -599,5 +601,332 @@ describe("v1.9.1: route-ordered manual switches & 2-platform-3-track physical tu
     expect(updated.effectiveStops[updated.effectiveStops.length - 1].nodeId).toBe("st-6-p2");
     expect(sim.trains.length).toBe(prevCount + 1);
     expect(sim.trains[sim.trains.length - 1].effectiveStops[0].nodeId).toBe("st-6-p2");
+  });
+
+  it("v1.10.0: selects parked/unassigned consists, starts manual mode, performs station passenger service with door interlock, and assigns duty", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+
+    const sampleStationNode = graph.nodes.find((n) => n.kind === "station" && n.stationGroupId === "st-1");
+    expect(sampleStationNode).toBeTruthy();
+    const spareSetId = "SPARE-UNASSIGNED-1";
+    const ttWithSpare = {
+      ...tt,
+      trainsets: [
+        ...(tt.trainsets ?? []),
+        {
+          id: spareSetId,
+          name: "予備01",
+          dutyNumber: "99予備",
+          cars: 4,
+          capacity: 580,
+          homeNodeId: sampleStationNode!.id,
+          assignedTrainIds: [],
+        },
+      ],
+    };
+
+    let sim = createInitialSimulationState(dm, graph, ttWithSpare, 20261230);
+    const parkedDetails = getParkedConsistDetails(sim, graph);
+    const spareDetail = parkedDetails.find((p) => p.trainsetId === spareSetId);
+    expect(spareDetail).toBeTruthy();
+    expect(spareDetail!.kind).toBe("unassigned_spare");
+
+    const beforeTrainCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "START_MANUAL_FOR_PARKED_TRAINSET",
+      trainsetId: spareSetId,
+    });
+    expect(sim.trains.length).toBe(beforeTrainCount + 1);
+    const manualTr = sim.trains[sim.trains.length - 1];
+    expect(manualTr.isUnassignedConsist).toBe(true);
+    expect(manualTr.manualMode).toBe(true);
+    expect(manualTr.edgeId).toBeTruthy();
+    expect(sim.parkedTrainsets?.some((p) => p.trainsetId === spareSetId)).toBe(false);
+
+    const loc = resolveManualTrainStationOrDepotNode(graph, manualTr);
+    expect(loc?.isStationPlatform).toBe(true);
+    expect(loc?.node.id).toBe(sampleStationNode!.id);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "MANUAL_PASSENGER_SERVICE",
+      trainId: manualTr.trainId,
+      action: "open",
+    });
+    let cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualDoorState).toBe("open");
+    expect(cur.passengers).toBeGreaterThan(0);
+
+    sim = applyDispatchAction(sim, graph, {
+      type: "MANUAL_DRIVE_COMMAND",
+      trainId: manualTr.trainId,
+      command: "proceed",
+    });
+    cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualCommand).toBe("stop");
+
+    sim = stepSimulation(sim, graph, 90);
+    cur = sim.trains.find((t) => t.trainId === manualTr.trainId)!;
+    expect(cur.manualDoorState).toBe("closed");
+
+    const dests = getTurnbackDestinationCandidates(graph, sampleStationNode!.id);
+    expect(dests.length).toBeGreaterThan(0);
+    const countBeforeAssign = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "ASSIGN_TURNBACK_DUTY",
+      trainId: manualTr.trainId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: Math.round(sim.timeSec) + 60,
+        trainClass: "local",
+      },
+    });
+    expect(sim.trains.length).toBe(countBeforeAssign + 1);
+    const assigned = sim.trains[sim.trains.length - 1];
+    expect(assigned.trainsetId).toBe(spareSetId);
+    expect(assigned.effectiveStops[0].nodeId).toBe(sampleStationNode!.id);
+    expect(assigned.effectiveStops[assigned.effectiveStops.length - 1].nodeId).toBe(dests[0].nodeId);
+  });
+
+  it("v1.10.0: directly assigns duty to a depot-stabled consist via ASSIGN_PARKED_TRAINSET_DUTY", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    const depotParked = getParkedConsistDetails(sim, graph).find((p) => p.parked.depotGroupId);
+    expect(depotParked).toBeTruthy();
+    if (!depotParked) return;
+
+    const dests = getTurnbackDestinationCandidates(graph, depotParked.nodeId);
+    expect(dests.length).toBeGreaterThan(0);
+    const prevCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "ASSIGN_PARKED_TRAINSET_DUTY",
+      trainsetId: depotParked.trainsetId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: Math.round(sim.timeSec) + 120,
+        trainClass: "deadhead",
+      },
+    });
+    expect(sim.trains.length).toBe(prevCount + 1);
+    const created = sim.trains[sim.trains.length - 1];
+    expect(created.trainsetId).toBe(depotParked.trainsetId);
+    expect(created.effectiveStops[0].nodeId).toBe(depotParked.nodeId);
+  });
+
+  it("v1.10.1: places intermediate single crossovers on the longer-line side with stop markers and executes opposite-direction stop-marker turnback", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    const singleXos = (graph.crossovers ?? []).filter((c) => c.kind === "single");
+    expect(singleXos.length).toBeGreaterThanOrEqual(2);
+    const stopMarkers = graph.nodes.filter((n) => n.kind === "stop_marker" && n.canTurnback !== false);
+    expect(stopMarkers.length).toBeGreaterThanOrEqual(2);
+
+    // 上り本線列車（st-8→st-1）は st-5（西側が長い→西に片渡り＋停目）で停目折返し候補が出る
+    const inboundFull = sim.trains.find(
+      (t) =>
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.direction === "inbound" &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-5") &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-3"),
+    );
+    expect(inboundFull).toBeTruthy();
+    if (!inboundFull) return;
+
+    const inCands = getTrainTurnbackStopCandidates(graph, inboundFull);
+    const st5InCand = inCands.find((c) => c.stationGroupId === "st-5");
+    expect(st5InCand).toBeTruthy();
+    expect(st5InCand!.stopMarkerNodeId).toBeTruthy();
+    expect(st5InCand!.reasonLabel).toContain("停目折返");
+
+    // 同じ上り列車でも st-3（東側が長い→東に片渡り）は直接折返しできる
+    const st3InCand = inCands.find((c) => c.stationGroupId === "st-3");
+    expect(st3InCand).toBeTruthy();
+    expect(st3InCand!.stopMarkerNodeId).toBeUndefined();
+
+    // 下り本線列車（st-1→st-8）は逆に st-5 で直接折返し、st-3 で停目折返し候補が出る
+    const outboundFull = sim.trains.find(
+      (t) =>
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.direction === "outbound" &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-5") &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-3"),
+    );
+    expect(outboundFull).toBeTruthy();
+    if (outboundFull) {
+      const outCands = getTrainTurnbackStopCandidates(graph, outboundFull);
+      const st5OutCand = outCands.find((c) => c.stationGroupId === "st-5");
+      const st3OutCand = outCands.find((c) => c.stationGroupId === "st-3");
+      expect(st5OutCand).toBeTruthy();
+      expect(st5OutCand!.stopMarkerNodeId).toBeUndefined();
+      expect(st3OutCand).toBeTruthy();
+      expect(st3OutCand!.stopMarkerNodeId).toBeTruthy();
+    }
+
+    // 停止目標からの引継候補・行先候補が取得でき、st-5 自体は行先から除外されること
+    const smId = st5InCand!.stopMarkerNodeId!;
+    const dests = getTurnbackDestinationCandidates(graph, smId, "inbound", "st-5");
+    expect(dests.length).toBeGreaterThan(0);
+    expect(dests.some((d) => d.groupId === "st-5")).toBe(false);
+    expect(dests[0].isReverseDirection).toBe(true);
+
+    const takeovers = getTurnbackTakeoverCandidates(sim, graph, inboundFull.trainId, smId, "st-5");
+    expect(takeovers.length).toBeGreaterThan(0);
+
+    // 停目折返し＋新規折返し列車作成を実行し、停止目標への引上げ→反転→st-5→東方面出発までワープ無しで完了すること
+    const prevCount = sim.trains.length;
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: inboundFull.trainId,
+      stopIndex: st5InCand!.stopIndex,
+      turnbackNodeId: st5InCand!.turnbackNodeId,
+      stopMarkerNodeId: smId,
+      assignment: {
+        mode: "create_new",
+        destinationNodeId: dests[0].nodeId,
+        departureSec: st5InCand!.arrivalSec + 240,
+        trainClass: "local",
+      },
+    });
+    expect(sim.trains.length).toBe(prevCount + 1);
+    const updatedIn = sim.trains.find((t) => t.trainId === inboundFull.trainId)!;
+    const createdReturn = sim.trains[sim.trains.length - 1];
+    expect(updatedIn.shortTurnNodeId).toBe(smId);
+    expect(createdReturn.effectiveStops[0].nodeId).toBe(smId);
+    expect(createdReturn.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-5")).toBe(true);
+
+    // 停止目標到着→折返し列車発車→st-5発車まで進めてワープ・スタックが無いことを検証
+    const simEnd = st5InCand!.arrivalSec + 720;
+    while (sim.timeSec < simEnd) {
+      sim = stepSimulation(sim, graph, 15);
+      const retNow = sim.trains.find((t) => t.trainId === createdReturn.trainId)!;
+      expect(retNow.limitReason).not.toContain("ワープ");
+      expect(retNow.limitReason).not.toContain("番線不一致");
+      if (retNow.currentStopIndex >= 2) break;
+    }
+    const finalIn = sim.trains.find((t) => t.trainId === inboundFull.trainId)!;
+    const finalRet = sim.trains.find((t) => t.trainId === createdReturn.trainId)!;
+    expect(finalIn.status).toBe("returned");
+    expect(finalIn.arrivedPlatformEdgeId).toBeTruthy();
+    expect(finalRet.status).not.toBe("scheduled");
+    expect(finalRet.currentStopIndex).toBeGreaterThanOrEqual(1);
+  });
+
+  it("v1.10.1: prevents phantom consist warp and home-signal false clear when turning back on 2-platform-3-track platform 2 with future takeover departure", () => {
+    const dm = generateProceduralDemandMap(20261230);
+    const graph = autoGenerateTrackNetwork(dm);
+    const tt = autoGenerateTimetable(dm, graph);
+    let sim = createInitialSimulationState(dm, graph, tt, 20261230);
+
+    // st-6-p2 を終着（2番線折返し）にできる下り全線列車（元次運用あり）を探す
+    const outboundTr = sim.trains.find(
+      (t) =>
+        !t.cancelled &&
+        !t.isDeadhead &&
+        t.direction === "outbound" &&
+        Boolean(t.nextTrainId) &&
+        Boolean(t.trainsetId) &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-6") &&
+        t.effectiveStops.some((s) => getNodeGroupId(graph, s.nodeId) === "st-8"),
+    );
+    expect(outboundTr).toBeTruthy();
+    if (!outboundTr) return;
+
+    const oldNextId = outboundTr.nextTrainId!;
+    const st6Idx = outboundTr.effectiveStops.findIndex((s) => getNodeGroupId(graph, s.nodeId) === "st-6");
+    const st6ArrSec = outboundTr.effectiveStops[st6Idx].arrivalSec;
+
+    // 到着時刻より十分未来に st-6 を発車する「別運用」の既存上り列車を引き継ぎ先に選ぶ
+    const takeCands = getTurnbackTakeoverCandidates(sim, graph, outboundTr.trainId, "st-6-p2");
+    const futureTakeover = takeCands.find(
+      (c) => c.trainId !== oldNextId && c.direction === "inbound" && c.departureSec >= st6ArrSec + 300,
+    );
+    expect(futureTakeover).toBeTruthy();
+    if (!futureTakeover) return;
+
+    // st-6-p2 で山切り＋未来発車の既存運用を引継
+    sim = applyDispatchAction(sim, graph, {
+      type: "SHORT_TURN",
+      trainId: outboundTr.trainId,
+      stopIndex: st6Idx,
+      turnbackNodeId: "st-6-p2",
+      assignment: {
+        mode: "takeover",
+        targetTrainId: futureTakeover.trainId,
+        overrideDeparturePlatform: true,
+      },
+    });
+
+    // 切り離された旧次列車は編成未割当（awaitingTrainset）となり、抑止解除も拒否されること
+    const oldNextAfter = sim.trains.find((t) => t.trainId === oldNextId)!;
+    expect(oldNextAfter.awaitingTrainset).toBe(true);
+    expect(oldNextAfter.heldByUser).toBe(true);
+    expect(oldNextAfter.trainsetId).toBeUndefined();
+    sim = applyDispatchAction(sim, graph, { type: "RELEASE_HOLD", trainId: oldNextId });
+    expect(sim.trains.find((t) => t.trainId === oldNextId)!.heldByUser).toBe(true);
+
+    // 別の下り列車が st-6-p2 へ入線待ち、さらにその後方に st-6-p1 行きの後続列車がいる状況でも
+    // 場内信号が誤って青にならず、st-6-p2 待機編成が消滅（ワープ）しないことを検証
+    const trainsetId = outboundTr.trainsetId!;
+    const oldNextDepSec = oldNextAfter.effectiveStops[0]?.departureSec ?? st6ArrSec + 600;
+    const waitUntilSec = Math.max(futureTakeover.departureSec + 180, oldNextDepSec + 180);
+
+    let sawParkedAtSt6P2 = false;
+    let sawTakeoverDeparted = false;
+    const stepSize = 5;
+    while (sim.timeSec < waitUntilSec) {
+      sim = stepSimulation(sim, graph, stepSize);
+      const ob = sim.trains.find((t) => t.trainId === outboundTr.trainId)!;
+      const tk = sim.trains.find((t) => t.trainId === futureTakeover.trainId)!;
+      const oldN = sim.trains.find((t) => t.trainId === oldNextId)!;
+
+      // 切り離された旧次列車は絶対に線路上へ幽霊出庫しない
+      expect(oldN.status).toBe("scheduled");
+      expect(oldN.edgeId).toBeNull();
+
+      // 同一編成が2本の稼働列車へ同時出現（ワープ複製）しないこと
+      const activeSameSet = sim.trains.filter(
+        (t) => !t.cancelled && t.status !== "scheduled" && t.status !== "returned" && t.trainsetId === trainsetId,
+      );
+      expect(activeSameSet.length).toBeLessThanOrEqual(1);
+
+      // ob 到着〜tk 発車前の待機期間中、編成は必ず st-6-p2 に留置され続け、消滅しないこと
+      if (ob.status === "returned" && tk.status === "scheduled") {
+        const parkedHere = sim.parkedTrainsets?.find((p) => p.trainsetId === trainsetId);
+        expect(parkedHere).toBeTruthy();
+        expect(parkedHere!.nodeId).toBe("st-6-p2");
+        sawParkedAtSt6P2 = true;
+
+        // st-6-p2 が占有されている間、他列車が逆向き出発信号手前（st-6-thw-out-1 / st-6-epw2）へ誤進入しないこと
+        const intruder = sim.trains.find(
+          (t) =>
+            !t.cancelled &&
+            t.status !== "scheduled" &&
+            t.status !== "returned" &&
+            t.direction === "outbound" &&
+            (t.edgeId === "st-6-thw-out-1" || t.edgeId === "st-6-epw2"),
+        );
+        expect(intruder).toBeUndefined();
+      }
+
+      if (tk.status === "running") {
+        expect(tk.limitReason).not.toContain("番線不一致");
+        expect(tk.limitReason).not.toContain("ワープ");
+        sawTakeoverDeparted = true;
+      }
+    }
+
+    expect(sawParkedAtSt6P2).toBe(true);
+    expect(sawTakeoverDeparted).toBe(true);
   });
 });

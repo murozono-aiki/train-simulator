@@ -760,4 +760,60 @@ test.describe("スジミア（Sujimia）v0.4 E2E 検証", () => {
     expect(tbOpts.length).toBeGreaterThan(0);
     expect(tbOpts.some((t) => t.includes("番線"))).toBe(true);
   });
+
+  test("v1.10.0: スジ図左駅名固定・待機/留置編成の選択と手動起動＆客扱い・操作時スクロール維持", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.goto("/");
+
+    // 1) スジ図で右へスクロールしても左の駅名軸 (#diagram-axis-svg) が左端に固定表示され続けること
+    await page.getByRole("tab", { name: "スジ図" }).click();
+    await expect(page.locator("#diagram-axis-svg")).toBeVisible();
+    const axisCheck = await page.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>(".diagram-wrap")!;
+      const axis = document.getElementById("diagram-axis-svg")!;
+      const wrapBefore = wrap.getBoundingClientRect();
+      const axisBefore = axis.getBoundingClientRect();
+      wrap.scrollLeft = 600;
+      const axisAfter = axis.getBoundingClientRect();
+      return {
+        scrolledLeft: wrap.scrollLeft,
+        beforeDelta: Math.abs(axisBefore.left - wrapBefore.left),
+        afterDelta: Math.abs(axisAfter.left - wrapBefore.left),
+      };
+    });
+    expect(axisCheck.scrolledLeft).toBeGreaterThan(200);
+    expect(axisCheck.afterDelta).toBeLessThanOrEqual(axisCheck.beforeDelta + 3);
+
+    // 2) 運行整理で待機・留置編成を選択でき、手動運転で起動→自動停車/客扱い/運用割当UIが表示されること
+    await page.getByRole("tab", { name: "運行整理" }).click();
+    const parkedBtn = page.locator("[data-pick-parked]").first();
+    await expect(parkedBtn).toBeVisible();
+    await parkedBtn.click();
+    await expect(page.locator("#btn-parked-start-manual")).toBeVisible();
+    await expect(page.locator("#btn-parked-assign-duty")).toBeVisible();
+
+    await page.locator("#btn-parked-start-manual").click();
+    await expect(page.locator("#chk-manual-auto-dock")).toBeVisible();
+    await expect(page.locator("#btn-manual-park-train")).toBeVisible();
+    await expect(page.locator("#btn-dispatch-assign-duty")).toBeVisible();
+
+    // 3) 時刻表の列車一覧でスクロール後に列車を選択してもスクロール位置がリセットされないこと
+    await page.getByRole("tab", { name: "時刻表・運用" }).click();
+    const scrollResult = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[data-scroll-key="train-list"]')!;
+      const maxS = box.scrollHeight - box.clientHeight;
+      if (maxS <= 30) return { maxS, before: 0 };
+      box.scrollTop = Math.min(180, maxS);
+      return { maxS, before: box.scrollTop };
+    });
+    if (scrollResult.maxS > 30) {
+      const pickRows = page.locator("[data-pick-train]");
+      await pickRows.nth(Math.min(5, (await pickRows.count()) - 1)).click();
+      await page.waitForTimeout(150);
+      const afterTop = await page.evaluate(
+        () => document.querySelector<HTMLElement>('[data-scroll-key="train-list"]')!.scrollTop,
+      );
+      expect(afterTop).toBeGreaterThan(20);
+    }
+  });
 });

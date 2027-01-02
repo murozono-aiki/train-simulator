@@ -1128,32 +1128,38 @@ export function computeSignalAspects(
           if (!sInfo) continue;
           const sIdx = sInfo.sigIndex;
 
-          if (sInfo.branches.length > 1 && leg && leg.length > 0) {
+          const prevPrio = approachPriorityByIdx[sIdx];
+          const isCloser =
+            !prevPrio ||
+            distM < prevPrio.distM ||
+            (Math.abs(distM - prevPrio.distM) < 10 && curRank > prevPrio.classRank);
+
+          if (!prevPrio) {
+            approachPriorityByIdx[sIdx] = { distM, classRank: curRank };
+            approachedIndices.push(sIdx);
+          } else if (isCloser) {
+            prevPrio.distM = distM;
+            prevPrio.classRank = curRank;
+          }
+
+          // 分岐先進路フィルタは「その信号に最も近い先頭接近列車」の経路のみを使用する
+          // （後続別番線列車の経路を合成すると、先頭列車の予定番線が占有中でも別番線空きで青現示になるバグを防ぐ）
+          if (isCloser && sInfo.branches.length > 1 && leg && leg.length > 0) {
             if (!futureEdgeIds) {
               futureEdgeIds = new Set<string>();
               const endK = Math.min(leg.length, idx + 6);
               for (let k = idx; k < endK; k++) {
                 futureEdgeIds.add(leg[k].edgeId);
               }
+              const nextStop = tr.effectiveStops[tr.currentStopIndex + 1];
+              if (nextStop?.pass && tr.legPaths?.[tr.currentStopIndex + 1]) {
+                const nextLeg = tr.legPaths[tr.currentStopIndex + 1];
+                for (let k = 0; k < Math.min(4, nextLeg.length); k++) {
+                  futureEdgeIds.add(nextLeg[k].edgeId);
+                }
+              }
             }
-            const prevSet = approachingRouteEdgesByIdx.get(sIdx);
-            if (prevSet) {
-              for (const eid of futureEdgeIds) prevSet.add(eid);
-            } else {
-              approachingRouteEdgesByIdx.set(sIdx, new Set(futureEdgeIds));
-            }
-          }
-
-          const prevPrio = approachPriorityByIdx[sIdx];
-          if (!prevPrio) {
-            approachPriorityByIdx[sIdx] = { distM, classRank: curRank };
-            approachedIndices.push(sIdx);
-          } else if (
-            distM < prevPrio.distM ||
-            (Math.abs(distM - prevPrio.distM) < 10 && curRank > prevPrio.classRank)
-          ) {
-            prevPrio.distM = distM;
-            prevPrio.classRank = curRank;
+            approachingRouteEdgesByIdx.set(sIdx, new Set(futureEdgeIds));
           }
         }
       };
@@ -1762,6 +1768,115 @@ export interface AuthorityEvaluation {
   nextSignalId?: string;
 }
 
+export interface ControlEvalContext {
+  activeTrainsByEdge: Map<string, TrainRuntimeState[]>;
+  occupiedPlatformOwners: Map<string, string[]>;
+  suspendedEdgeIds: Set<string>;
+  edgeSlowLimitKmh: Map<string, number>;
+  emergencyGlobal: boolean;
+  emergencyEdgeIds: Set<string>;
+  faultedTrainIds: Set<string>;
+}
+
+/**
+ * サブステップ内で複数列車の evaluateControlAuthority から共有する高速空間・支障索引を 1 回だけ構築する。
+ * O(T_active × T_all × K) の多重走査を O(T_active × K) へ削減し、支障・遅延連鎖時の高負荷を解消する。
+ */
+export function buildControlEvalContext(
+  graph: TrackGraph,
+  activeTrains: TrainRuntimeState[],
+  incidents: Incident[],
+  parkedTrainsets?: ParkedTrainset[],
+): ControlEvalContext {
+  const cache = getSignalTopologyCache(graph);
+  const activeTrainsByEdge = new Map<string, TrainRuntimeState[]>();
+  const occupiedPlatformOwners = new Map<string, string[]>();
+
+  const addPlatformOwner = (pk: string, ownerKey: string) => {
+    const list = occupiedPlatformOwners.get(pk);
+    if (list) list.push(ownerKey);
+    else occupiedPlatformOwners.set(pk, [ownerKey]);
+  };
+
+  for (let i = 0; i < activeTrains.length; i++) {
+    const t = activeTrains[i];
+    if (!t.edgeId) continue;
+    const edgeList = activeTrainsByEdge.get(t.edgeId);
+    if (edgeList) edgeList.push(t);
+    else activeTrainsByEdge.set(t.edgeId, [t]);
+
+    const pk = cache.platformKeyByEdge.get(t.edgeId);
+    if (pk) addPlatformOwner(pk, `T:${t.trainId}`);
+    const tEdge = cache.edgeById.get(t.edgeId);
+    if (tEdge && t.traveledEdges && t.traveledEdges.length > 0) {
+      const oLen = computeTrainLengthM(t.cars);
+      const oHeadProg = t.edgeReversed ? tEdge.lengthM - t.distanceOnEdgeM : t.distanceOnEdgeM;
+      let remTail = oLen - oHeadProg;
+      for (let ti = 0; ti < t.traveledEdges.length && remTail > 0; ti++) {
+        const pe = cache.edgeById.get(t.traveledEdges[ti].edgeId);
+        if (!pe) break;
+        const pkPrev = cache.platformKeyByEdge.get(pe.id);
+        if (pkPrev) addPlatformOwner(pkPrev, `T:${t.trainId}`);
+        remTail -= pe.lengthM;
+      }
+    }
+  }
+
+  if (parkedTrainsets && parkedTrainsets.length > 0) {
+    for (let i = 0; i < parkedTrainsets.length; i++) {
+      const p = parkedTrainsets[i];
+      if (p.depotGroupId) continue;
+      const nd = cache.nodeById.get(p.nodeId);
+      if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
+        addPlatformOwner(`${nd.stationGroupId}:${nd.platformNumber}`, `P:${p.trainsetId}`);
+      }
+    }
+  }
+
+  const suspendedEdgeIds = new Set<string>();
+  const edgeSlowLimitKmh = new Map<string, number>();
+  let emergencyGlobal = false;
+  const emergencyEdgeIds = new Set<string>();
+  const faultedTrainIds = new Set<string>();
+
+  const setEdgeSlow = (eid: string, limit: number) => {
+    const prev = edgeSlowLimitKmh.get(eid);
+    if (prev === undefined || limit < prev) edgeSlowLimitKmh.set(eid, limit);
+  };
+
+  for (let i = 0; i < incidents.length; i++) {
+    const inc = incidents[i];
+    if (inc.resolved) continue;
+    const eids = getIncidentAffectedEdgeIds(inc);
+    if (inc.type === "EMERGENCY_STOP") {
+      if (eids.length === 0) emergencyGlobal = true;
+      else for (let k = 0; k < eids.length; k++) emergencyEdgeIds.add(eids[k]);
+    } else if (inc.type === "LINE_SUSPENSION") {
+      const slow = inc.slowLimitKmh ?? 0;
+      for (let k = 0; k < eids.length; k++) {
+        const eid = eids[k];
+        if (slow === 0) suspendedEdgeIds.add(eid);
+        setEdgeSlow(eid, slow);
+      }
+    } else if (inc.type === "SIGNAL_POINT_FAULT") {
+      const slow = inc.slowLimitKmh ?? 25;
+      for (let k = 0; k < eids.length; k++) setEdgeSlow(eids[k], slow);
+    } else if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId) {
+      faultedTrainIds.add(inc.targetTrainId);
+    }
+  }
+
+  return {
+    activeTrainsByEdge,
+    occupiedPlatformOwners,
+    suspendedEdgeIds,
+    edgeSlowLimitKmh,
+    emergencyGlobal,
+    emergencyEdgeIds,
+    faultedTrainIds,
+  };
+}
+
 /**
  * 対象列車の前方閉塞・先行列車・配置済み信号機（マルチエッジ先読み）・有効インシデントを総合し、
  * 安全運転許容速度と赤信号停止距離を返す。
@@ -1776,30 +1891,46 @@ export function evaluateControlAuthority(
   upcomingEdgeId?: string,
   upcomingLegSteps?: Array<{ edgeId: string; reversed: boolean }>,
   parkedTrainsets?: ParkedTrainset[],
+  evalCtx?: ControlEvalContext,
 ): AuthorityEvaluation {
   let incidentSlowKmh: number | undefined;
   let blockedByIncident = false;
 
-  const suspendedEdgeIdsForAuth = new Set<string>();
-  for (const inc of incidents) {
-    if (inc.resolved) continue;
-    const eids = getIncidentAffectedEdgeIds(inc);
-    if (inc.type === "EMERGENCY_STOP" && (eids.length === 0 || eids.includes(edge.id))) {
+  let suspendedEdgeIdsForAuth: Set<string>;
+  if (evalCtx) {
+    suspendedEdgeIdsForAuth = evalCtx.suspendedEdgeIds;
+    if (evalCtx.emergencyGlobal || evalCtx.emergencyEdgeIds.has(edge.id) || evalCtx.faultedTrainIds.has(train.trainId)) {
       incidentSlowKmh = 0;
       blockedByIncident = true;
-    } else if (inc.type === "LINE_SUSPENSION") {
-      if ((inc.slowLimitKmh ?? 0) === 0) {
-        for (const eid of eids) suspendedEdgeIdsForAuth.add(eid);
+    } else {
+      const slow = evalCtx.edgeSlowLimitKmh.get(edge.id);
+      if (slow !== undefined) {
+        incidentSlowKmh = slow;
+        if (slow === 0) blockedByIncident = true;
       }
-      if (eids.includes(edge.id)) {
-        incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 0);
-        if ((inc.slowLimitKmh ?? 0) === 0) blockedByIncident = true;
+    }
+  } else {
+    suspendedEdgeIdsForAuth = new Set<string>();
+    for (const inc of incidents) {
+      if (inc.resolved) continue;
+      const eids = getIncidentAffectedEdgeIds(inc);
+      if (inc.type === "EMERGENCY_STOP" && (eids.length === 0 || eids.includes(edge.id))) {
+        incidentSlowKmh = 0;
+        blockedByIncident = true;
+      } else if (inc.type === "LINE_SUSPENSION") {
+        if ((inc.slowLimitKmh ?? 0) === 0) {
+          for (const eid of eids) suspendedEdgeIdsForAuth.add(eid);
+        }
+        if (eids.includes(edge.id)) {
+          incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 0);
+          if ((inc.slowLimitKmh ?? 0) === 0) blockedByIncident = true;
+        }
+      } else if (inc.type === "SIGNAL_POINT_FAULT" && eids.includes(edge.id)) {
+        incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 25);
+      } else if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId === train.trainId) {
+        incidentSlowKmh = 0;
+        blockedByIncident = true;
       }
-    } else if (inc.type === "SIGNAL_POINT_FAULT" && eids.includes(edge.id)) {
-      incidentSlowKmh = Math.min(incidentSlowKmh ?? Number.POSITIVE_INFINITY, inc.slowLimitKmh ?? 25);
-    } else if (inc.type === "VEHICLE_FAULT" && inc.targetTrainId === train.trainId) {
-      incidentSlowKmh = 0;
-      blockedByIncident = true;
     }
   }
 
@@ -1808,10 +1939,14 @@ export function evaluateControlAuthority(
   const movingForwardOnEdge = !train.edgeReversed;
   let nearestAheadM = Number.POSITIVE_INFINITY;
 
-  for (const other of allTrains) {
+  const sameEdgeCandidates = evalCtx ? (evalCtx.activeTrainsByEdge.get(edge.id) ?? []) : allTrains;
+  for (let i = 0; i < sameEdgeCandidates.length; i++) {
+    const other = sameEdgeCandidates[i];
     if (other.trainId === train.trainId) continue;
-    if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
-    if (other.edgeId !== edge.id) continue;
+    if (!evalCtx) {
+      if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+      if (other.edgeId !== edge.id) continue;
+    }
 
     if (edge.tracks >= 2 && trainLaneDirection(edge, other) !== myLane) continue;
 
@@ -1837,10 +1972,14 @@ export function evaluateControlAuthority(
       const remHere = movingForwardOnEdge
         ? Math.max(0, edge.lengthM - train.distanceOnEdgeM)
         : train.distanceOnEdgeM;
-      for (const other of allTrains) {
+      const nextEdgeCandidates = evalCtx ? (evalCtx.activeTrainsByEdge.get(nextEdge.id) ?? []) : allTrains;
+      for (let i = 0; i < nextEdgeCandidates.length; i++) {
+        const other = nextEdgeCandidates[i];
         if (other.trainId === train.trainId) continue;
-        if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
-        if (other.edgeId !== nextEdge.id) continue;
+        if (!evalCtx) {
+          if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+          if (other.edgeId !== nextEdge.id) continue;
+        }
         const otherHeadProg = other.edgeReversed
           ? nextEdge.lengthM - other.distanceOnEdgeM
           : other.distanceOnEdgeM;
@@ -1904,43 +2043,55 @@ export function evaluateControlAuthority(
 
     if (!hasSignalAheadOnEdge(edge, myDir, curStartProgM)) {
       let occPlatformSet: Set<string> | null = null;
-      const getOccPlatformSet = (): Set<string> => {
-        if (occPlatformSet) return occPlatformSet;
-        occPlatformSet = new Set<string>();
-        for (let oi = 0; oi < allTrains.length; oi++) {
-          const o = allTrains[oi];
-          if (o.trainId === train.trainId || o.cancelled || o.status === "scheduled" || o.status === "returned") {
-            continue;
+      const myTrainOwnerKey = `T:${train.trainId}`;
+      const mySetOwnerKey = `P:${train.trainsetId ?? train.trainId}`;
+      const isPlatformOccupiedByOther = (pk: string): boolean => {
+        if (evalCtx) {
+          const owners = evalCtx.occupiedPlatformOwners.get(pk);
+          if (!owners || owners.length === 0) return false;
+          for (let i = 0; i < owners.length; i++) {
+            const ow = owners[i];
+            if (ow !== myTrainOwnerKey && ow !== mySetOwnerKey) return true;
           }
-          if (o.edgeId) {
-            const pk = cache.platformKeyByEdge.get(o.edgeId);
-            if (pk) occPlatformSet.add(pk);
-            const oEdge = cache.edgeById.get(o.edgeId);
-            if (oEdge && o.traveledEdges && o.traveledEdges.length > 0) {
-              const oLen = computeTrainLengthM(o.cars);
-              const oHeadProg = o.edgeReversed ? oEdge.lengthM - o.distanceOnEdgeM : o.distanceOnEdgeM;
-              let remTail = oLen - oHeadProg;
-              for (let ti = 0; ti < o.traveledEdges.length && remTail > 0; ti++) {
-                const pe = cache.edgeById.get(o.traveledEdges[ti].edgeId);
-                if (!pe) break;
-                const pkPrev = cache.platformKeyByEdge.get(pe.id);
-                if (pkPrev) occPlatformSet.add(pkPrev);
-                remTail -= pe.lengthM;
+          return false;
+        }
+        if (!occPlatformSet) {
+          occPlatformSet = new Set<string>();
+          for (let oi = 0; oi < allTrains.length; oi++) {
+            const o = allTrains[oi];
+            if (o.trainId === train.trainId || o.cancelled || o.status === "scheduled" || o.status === "returned") {
+              continue;
+            }
+            if (o.edgeId) {
+              const pkO = cache.platformKeyByEdge.get(o.edgeId);
+              if (pkO) occPlatformSet.add(pkO);
+              const oEdge = cache.edgeById.get(o.edgeId);
+              if (oEdge && o.traveledEdges && o.traveledEdges.length > 0) {
+                const oLen = computeTrainLengthM(o.cars);
+                const oHeadProg = o.edgeReversed ? oEdge.lengthM - o.distanceOnEdgeM : o.distanceOnEdgeM;
+                let remTail = oLen - oHeadProg;
+                for (let ti = 0; ti < o.traveledEdges.length && remTail > 0; ti++) {
+                  const pe = cache.edgeById.get(o.traveledEdges[ti].edgeId);
+                  if (!pe) break;
+                  const pkPrev = cache.platformKeyByEdge.get(pe.id);
+                  if (pkPrev) occPlatformSet.add(pkPrev);
+                  remTail -= pe.lengthM;
+                }
+              }
+            }
+          }
+          if (parkedTrainsets) {
+            for (let pi = 0; pi < parkedTrainsets.length; pi++) {
+              const p = parkedTrainsets[pi];
+              if (p.depotGroupId || p.trainsetId === (train.trainsetId ?? train.trainId)) continue;
+              const nd = cache.nodeById.get(p.nodeId);
+              if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
+                occPlatformSet.add(`${nd.stationGroupId}:${nd.platformNumber}`);
               }
             }
           }
         }
-        if (parkedTrainsets) {
-          for (let pi = 0; pi < parkedTrainsets.length; pi++) {
-            const p = parkedTrainsets[pi];
-            if (p.depotGroupId || p.trainsetId === (train.trainsetId ?? train.trainId)) continue;
-            const nd = cache.nodeById.get(p.nodeId);
-            if (nd?.kind === "station" && nd.stationGroupId && nd.platformNumber !== undefined) {
-              occPlatformSet.add(`${nd.stationGroupId}:${nd.platformNumber}`);
-            }
-          }
-        }
-        return occPlatformSet;
+        return occPlatformSet.has(pk);
       };
 
       let prevScEdge: TrackEdge = edge;
@@ -1994,12 +2145,14 @@ export function evaluateControlAuthority(
         }
 
         // 他列車が同エッジに在線していれば手前停止
-        for (let oi = 0; oi < allTrains.length; oi++) {
-          const other = allTrains[oi];
-          if (other.trainId === train.trainId || other.cancelled || other.status === "scheduled" || other.status === "returned") {
-            continue;
+        const scEdgeTrains = evalCtx ? (evalCtx.activeTrainsByEdge.get(scEdge.id) ?? []) : allTrains;
+        for (let oi = 0; oi < scEdgeTrains.length; oi++) {
+          const other = scEdgeTrains[oi];
+          if (other.trainId === train.trainId) continue;
+          if (!evalCtx) {
+            if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+            if (other.edgeId !== scEdge.id) continue;
           }
-          if (other.edgeId !== scEdge.id) continue;
           const oHead = st.reversed ? scEdge.lengthM - other.distanceOnEdgeM : other.distanceOnEdgeM;
           const oTail = other.edgeReversed === st.reversed ? Math.max(0, oHead - computeTrainLengthM(other.cars)) : oHead;
           const stopD = Math.max(0, scOffset + oTail - 20);
@@ -2017,7 +2170,7 @@ export function evaluateControlAuthority(
         // 同番線占有チェック（自分の現在ホームは除外・必要時のみ遅延構築）
         const pk = cache.platformKeyByEdge.get(scEdge.id);
         if (
-          (pk && pk !== myPlatformKey && getOccPlatformSet().has(pk)) ||
+          (pk && pk !== myPlatformKey && isPlatformOccupiedByOther(pk)) ||
           suspendedEdgeIdsForAuth.has(scEdge.id)
         ) {
           const stopD = Math.max(0, scOffset - 12);
@@ -2078,10 +2231,14 @@ export function evaluateControlAuthority(
         if (distToCross > 1500) continue;
         const otherEdge = cache.edgeById.get(x.otherEdgeId);
         if (!otherEdge) continue;
-        for (const other of allTrains) {
+        const otherEdgeTrains = evalCtx ? (evalCtx.activeTrainsByEdge.get(otherEdge.id) ?? []) : allTrains;
+        for (let oi = 0; oi < otherEdgeTrains.length; oi++) {
+          const other = otherEdgeTrains[oi];
           if (other.trainId === train.trainId) continue;
-          if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
-          if (other.edgeId !== otherEdge.id) continue;
+          if (!evalCtx) {
+            if (other.cancelled || other.status === "scheduled" || other.status === "returned") continue;
+            if (other.edgeId !== otherEdge.id) continue;
+          }
           const oLen = computeTrainLengthM(other.cars);
           const oHeadP = other.edgeReversed ? otherEdge.lengthM - other.distanceOnEdgeM : other.distanceOnEdgeM;
           const oMin = other.edgeReversed ? otherEdge.lengthM - oHeadP : Math.max(0, oHeadP - oLen);

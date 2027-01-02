@@ -6,6 +6,8 @@ import {
   getTurnbackTakeoverCandidates,
   getUpcomingSignalsForTrain,
   getUpcomingSwitchesForTrain,
+  resolveManualTrainStationOrDepotNode,
+  type ParkedConsistDetail,
 } from "../../core/simulation";
 import { formatNodeDisplayName, getStationDisplayGroups } from "../../core/topology";
 import type {
@@ -34,13 +36,23 @@ export function buildDispatchCommandCardHtml(
   passingGroups: StationDisplayGroup[],
   nodeById: Map<string, TrackNode>,
   formatStatusCell: (t: TrainRuntimeState) => string,
+  parkedConsists: ParkedConsistDetail[] = [],
 ): DispatchCardBuildResult {
-  const trainSelectOpts = sim.trains
+  const trainOpts = sim.trains
     .map(
       (t) =>
         `<option value="${escapeHtml(t.trainId)}" ${t.trainId === tr.trainId ? "selected" : ""}>${escapeHtml(t.number)}${t.dutyNumber ? ` [${escapeHtml(t.dutyNumber)}]` : ""} ${trainClassLabel(t.trainClass)}（${statusLabel(t.status)}）</option>`,
     )
     .join("");
+  const parkedOpts = parkedConsists
+    .map(
+      (p) =>
+        `<option value="parked:${escapeHtml(p.trainsetId)}">${escapeHtml(p.label)}（${escapeHtml(p.kindLabel)}）</option>`,
+    )
+    .join("");
+  const trainSelectOpts = parkedOpts
+    ? `<optgroup label="列車ダイヤ">${trainOpts}</optgroup><optgroup label="待機・留置編成（無番号 / 折返し待機 / 車庫）">${parkedOpts}</optgroup>`
+    : trainOpts;
 
   const formatStopShortLabel = (nodeId: string) => formatNodeDisplayName(host.trackGraph, nodeId);
 
@@ -92,7 +104,7 @@ export function buildDispatchCommandCardHtml(
   const tbStopOptHtml = tbStopCandidates.length
     ? tbStopCandidates
         .map((c) => {
-          const val = `${c.stopIndex}|${c.turnbackNodeId}`;
+          const val = `${c.stopIndex}|${c.turnbackNodeId}|${c.stopMarkerNodeId ?? ""}`;
           const isSel = activeTbCand?.stopIndex === c.stopIndex;
           const platStr = `${c.turnbackPlatform}番線`;
           return `<option value="${escapeHtml(val)}" ${isSel ? "selected" : ""}>${escapeHtml(c.stationName)} ${platStr} [${escapeHtml(c.reasonLabel)}]（${formatHm(c.arrivalSec)}着）</option>`;
@@ -101,13 +113,21 @@ export function buildDispatchCommandCardHtml(
     : `<option value="">折返可能な駅なし</option>`;
 
   const selectedTbStop = activeTbCand ? tr.effectiveStops[activeTbCand.stopIndex] : undefined;
+  const liveManualLoc =
+    tr.manualMode && tr.speedKmh <= 0.5 ? resolveManualTrainStationOrDepotNode(host.trackGraph, tr) : null;
   const dutyAnchorNodeId =
+    liveManualLoc?.node.id ??
     tr.manualArrivedNodeId ??
+    activeTbCand?.stopMarkerNodeId ??
     activeTbCand?.turnbackNodeId ??
     tr.effectiveStops[tr.effectiveStops.length - 1]?.nodeId ??
     "";
+  const dutyAnchorGroupId =
+    !liveManualLoc && !tr.manualArrivedNodeId && activeTbCand?.stopMarkerNodeId
+      ? activeTbCand.stationGroupId
+      : undefined;
   const takeoverCandidates = dutyAnchorNodeId
-    ? getTurnbackTakeoverCandidates(sim, host.trackGraph, tr.trainId, dutyAnchorNodeId)
+    ? getTurnbackTakeoverCandidates(sim, host.trackGraph, tr.trainId, dutyAnchorNodeId, dutyAnchorGroupId)
     : [];
   if (
     host.dispatchTurnbackMode === "takeover" &&
@@ -126,7 +146,7 @@ export function buildDispatchCommandCardHtml(
     : `<option value="">充当可能な既存列車なし</option>`;
 
   const destCandidates = dutyAnchorNodeId
-    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId, tr.direction)
+    ? getTurnbackDestinationCandidates(host.trackGraph, dutyAnchorNodeId, tr.direction, dutyAnchorGroupId)
     : [];
   if (destCandidates.length > 0 && !destCandidates.some((d) => d.nodeId === host.dispatchTurnbackDestNodeId)) {
     host.dispatchTurnbackDestNodeId = destCandidates[0].nodeId;
@@ -142,16 +162,26 @@ export function buildDispatchCommandCardHtml(
         .join("")
     : `<option value="">到達可能な行先なし</option>`;
 
-  const defaultDepSec = tr.manualArrivedNodeId
-    ? Math.ceil((sim.timeSec + 90) / 60) * 60
-    : Math.ceil(((selectedTbStop?.arrivalSec ?? sim.timeSec) + 120) / 60) * 60;
+  const defaultDepSec =
+    liveManualLoc || tr.manualArrivedNodeId
+      ? Math.ceil((sim.timeSec + 60) / 60) * 60
+      : Math.ceil(((selectedTbStop?.arrivalSec ?? sim.timeSec) + 120) / 60) * 60;
   const depHmVal = host.dispatchTurnbackDepHm || formatHm(defaultDepSec);
 
+  const isActiveTrain = !tr.cancelled && tr.status !== "returned";
   const canDirectAssignAtStation =
-    !tr.cancelled &&
-    tr.status !== "returned" &&
-    (Boolean(tr.manualArrivedNodeId) ||
+    isActiveTrain &&
+    (Boolean(liveManualLoc) ||
+      Boolean(tr.manualArrivedNodeId) ||
       (tr.status === "stopped" && tr.currentStopIndex >= tr.effectiveStops.length - 1));
+  const doorsOpen = tr.manualDoorState === "open";
+  const canOpenManualDoors =
+    Boolean(tr.manualMode) &&
+    isActiveTrain &&
+    !doorsOpen &&
+    tr.speedKmh <= 0.5 &&
+    Boolean(liveManualLoc?.isStationPlatform);
+  const canParkManual = Boolean(tr.manualMode) && isActiveTrain && tr.speedKmh <= 0.5 && Boolean(liveManualLoc);
 
   // ③ 現在の進路上で前方に通過する分岐器・信号機（通過順・進行方向から見た左右表記）
   const upcomingSwitches = getUpcomingSwitchesForTrain(host.trackGraph, tr, sim.manualSwitchOverrides, 6);
@@ -197,9 +227,8 @@ export function buildDispatchCommandCardHtml(
     : `<span style="color:var(--ink-muted)">前方の進路上に信号機なし</span>`;
 
   const delayMin = Math.floor(tr.delaySec / 60);
-  const canReverseNow = tr.speedKmh <= 0.5 && !tr.cancelled && tr.status !== "returned";
+  const canReverseNow = tr.speedKmh <= 0.5 && isActiveTrain;
   const modeInfo = host.formatModeBadgeText(tr, sim.timeSec);
-  const isActiveTrain = !tr.cancelled && tr.status !== "returned";
   const nonBlockSpeedOk = tr.speedKmh <= 25.5;
 
   // ② 停車・通過系（次駅以降の途中駅候補）
@@ -350,10 +379,23 @@ export function buildDispatchCommandCardHtml(
           <div class="btn-row">
             <button type="button" id="btn-dispatch-manual-mode" class="${tr.manualMode ? "active" : ""}" title="自由操縦（退行・個別発停）のON/OFF">${tr.manualMode ? "自由操縦解除" : "自由操縦ON"}</button>
             <button type="button" id="btn-dispatch-manual-reverse" ${!canReverseNow ? `disabled title="停車中（0.5km/h以下）のみ進行方向を反転できます"` : ""} class="${tr.manualReverse ? "active" : ""}">${tr.manualReverse ? "前進へ復帰" : "進行方向反転(退行25k)"}</button>
-            <button type="button" id="btn-dispatch-manual-drive" ${!isActiveTrain ? "disabled" : ""} class="${tr.manualCommand === "proceed" ? "primary" : ""}">手動発車</button>
+            <button type="button" id="btn-dispatch-manual-drive" ${!isActiveTrain || doorsOpen ? "disabled" : ""} class="${tr.manualCommand === "proceed" ? "primary" : ""}">手動発車</button>
             <button type="button" id="btn-dispatch-manual-stop" ${!isActiveTrain ? "disabled" : ""}>手動停止</button>
             <button type="button" id="btn-dispatch-signal-override" ${!isActiveTrain ? "disabled" : ""} class="${tr.manualSignalOverride ? "danger" : ""}" title="自由操縦時の信号無視許可トグル">${tr.manualSignalOverride ? "信号無視ON" : "信号無視(自由)"}</button>
           </div>
+          ${
+            tr.manualMode && isActiveTrain
+              ? `<div class="btn-row" style="margin-top:2px">
+                  <label class="tool-label" title="手動走行中に駅ホームへ進入した際、停止目標で自動減速停車します"><input type="checkbox" id="chk-manual-auto-dock" ${tr.manualAutoDockNextStation ? "checked" : ""}/>次駅ホーム自動停車</label>
+                  ${
+                    doorsOpen
+                      ? `<button type="button" id="btn-manual-door-close" class="primary">ドア閉（客扱い中 残${Math.max(0, Math.ceil(tr.dwellRemainingSec))}秒）</button>`
+                      : `<button type="button" id="btn-manual-door-open" ${!canOpenManualDoors ? `disabled title="駅ホーム上に停車中（0.5km/h以下）のみ客扱いできます"` : "class=\"primary\""}>駅で客扱い（ドア開）</button>`
+                  }
+                  <button type="button" id="btn-manual-park-train" ${!canParkManual ? `disabled title="駅ホームまたは車庫留置線上で停車中のみ留置へ戻せます"` : ""}>留置へ戻す</button>
+                </div>`
+              : ""
+          }
           <div class="dispatch-manual-grid">
             <div>
               <div style="font-size:0.7rem;color:var(--ink-muted);margin-bottom:2px">前方の分岐器（通過順・進行方向基準）</div>
@@ -369,7 +411,13 @@ export function buildDispatchCommandCardHtml(
         <div class="dispatch-subbox" data-dispatch-block="schedule-ops">
           <div class="dispatch-subbox-title">
             <span>④ ダイヤ変更・山切り・運用整理</span>
-            ${tr.manualArrivedNodeId ? `<span class="status-tag ok">退行到着: ${escapeHtml(formatNodeDisplayName(host.trackGraph, tr.manualArrivedNodeId))}</span>` : ""}
+            ${
+              liveManualLoc
+                ? `<span class="status-tag ok">手動停車: ${escapeHtml(formatNodeDisplayName(host.trackGraph, liveManualLoc.node.id))}</span>`
+                : tr.manualArrivedNodeId
+                  ? `<span class="status-tag ok">停車位置: ${escapeHtml(formatNodeDisplayName(host.trackGraph, tr.manualArrivedNodeId))}</span>`
+                  : ""
+            }
           </div>
           <div class="btn-row">
             <select id="sel-dispatch-tb-stop" aria-label="山切り折り返し駅" style="flex:1">${tbStopOptHtml}</select>
@@ -399,7 +447,7 @@ export function buildDispatchCommandCardHtml(
             <button type="button" class="primary" id="btn-dispatch-short-turn" ${tbStopCandidates.length === 0 || !isActiveTrain ? "disabled" : ""}>指定駅で山切り実行</button>
             ${
               canDirectAssignAtStation
-                ? `<button type="button" id="btn-dispatch-assign-duty" ${host.dispatchTurnbackMode === "none" ? "disabled title='引継または新規作成を選択してください'" : ""}>現在駅から折返し運用を割当</button>`
+                ? `<button type="button" id="btn-dispatch-assign-duty" class="${host.dispatchTurnbackMode !== "none" ? "primary" : ""}" ${host.dispatchTurnbackMode === "none" ? "disabled title='引継または新規作成を選択してください'" : ""}>現在駅から運用を割当</button>`
                 : ""
             }
           </div>
@@ -450,7 +498,13 @@ export function bindDispatchCommandCardEvents(
   el.querySelector("#sel-dispatch-train")?.addEventListener("change", (e) => {
     const nextId = (e.target as HTMLSelectElement).value;
     if (!nextId) return;
-    host.selectedTrainId = nextId;
+    if (nextId.startsWith("parked:")) {
+      host.selectedParkedTrainsetId = nextId.slice("parked:".length);
+      host.selectedTrainId = null;
+    } else {
+      host.selectedParkedTrainsetId = null;
+      host.selectedTrainId = nextId;
+    }
     host.dispatchHoldStopIdx = null;
     host.dispatchStopModIdx = null;
     host.dispatchTurnbackStopIdx = null;
@@ -459,7 +513,7 @@ export function bindDispatchCommandCardEvents(
     host.refreshSelectedHighlightOnly();
     if (host.isViewVisible("map")) host.renderCanvas();
     host.renderDispatchPane();
-    host.scrollDispatchToTrain(nextId);
+    if (!nextId.startsWith("parked:")) host.scrollDispatchToTrain(nextId);
   });
 
   el.querySelector("#btn-dispatch-quick-auto")?.addEventListener("click", () => {
@@ -704,7 +758,7 @@ export function bindDispatchCommandCardEvents(
 
   el.querySelector("#btn-dispatch-short-turn")?.addEventListener("click", () => {
     const raw = (el.querySelector("#sel-dispatch-tb-stop") as HTMLSelectElement | null)?.value ?? "";
-    const [idxPart, nodePart] = raw.split("|");
+    const [idxPart, nodePart, markerPart] = raw.split("|");
     const idx = Number(idxPart);
     const stop = Number.isFinite(idx) ? selectedTrain.effectiveStops[idx] : undefined;
     if (!stop) return;
@@ -713,6 +767,7 @@ export function bindDispatchCommandCardEvents(
       trainId: selectedTrain.trainId,
       stopIndex: idx,
       turnbackNodeId: nodePart || stop.nodeId,
+      stopMarkerNodeId: markerPart || undefined,
       assignment: buildTurnbackAssignment(),
     });
   });
@@ -748,6 +803,37 @@ export function bindDispatchCommandCardEvents(
       trainId: selectedTrain.trainId,
       enabled: !selectedTrain.manualSignalOverride,
     });
+  });
+  el.querySelector("#chk-manual-auto-dock")?.addEventListener("change", (e) => {
+    host.applyAction({
+      type: "TOGGLE_MANUAL_AUTO_DOCK",
+      trainId: selectedTrain.trainId,
+      enabled: (e.target as HTMLInputElement).checked,
+    });
+  });
+  el.querySelector("#btn-manual-door-open")?.addEventListener("click", () => {
+    host.applyAction({
+      type: "MANUAL_PASSENGER_SERVICE",
+      trainId: selectedTrain.trainId,
+      action: "open",
+    });
+  });
+  el.querySelector("#btn-manual-door-close")?.addEventListener("click", () => {
+    host.applyAction({
+      type: "MANUAL_PASSENGER_SERVICE",
+      trainId: selectedTrain.trainId,
+      action: "close",
+    });
+  });
+  el.querySelector("#btn-manual-park-train")?.addEventListener("click", () => {
+    const tsId = selectedTrain.trainsetId;
+    host.applyAction({ type: "PARK_MANUAL_TRAIN", trainId: selectedTrain.trainId });
+    if (tsId && host.simState?.parkedTrainsets?.some((p) => p.trainsetId === tsId)) {
+      host.selectedParkedTrainsetId = tsId;
+      host.selectedTrainId = null;
+      host.renderDispatchPane();
+      if (host.isViewVisible("map")) host.renderCanvas();
+    }
   });
 
   el.querySelectorAll<HTMLSelectElement>("[data-manual-switch-node]").forEach((sel) => {

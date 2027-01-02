@@ -79,12 +79,16 @@ describe("Phase 5: custom demand, 30-station dense autogen, and parametric .tnet
       expect(computeRoutePathWithWaypoints(graph, ep.id, eastPrevIn.id, [], { allowSwitchback: false })).toBeTruthy();
     }
 
-    // v1.7.0: 途中駅に折返し中線（2面3線）および途中駅渡り線（シーサス）が生成されること
+    // v1.7.0 / v1.10.1: 途中駅に折返し中線（2面3線）および途中駅片渡り線＋停止位置目標が生成されること
     const midMainStations = mainStations.slice(1, -1);
     const midTurnbackStations = midMainStations.filter((s) => s.trackCount === 3);
     expect(midTurnbackStations.length).toBeGreaterThanOrEqual(2);
     const crossoverEdges = graph.edges.filter((e) => e.edgeRole === "crossover");
-    expect(crossoverEdges.length).toBeGreaterThanOrEqual(10);
+    expect(crossoverEdges.length).toBeGreaterThanOrEqual(7);
+    const singleCrossovers = (graph.crossovers ?? []).filter((c) => c.kind === "single");
+    expect(singleCrossovers.length).toBeGreaterThanOrEqual(3);
+    const turnbackStopMarkers = graph.nodes.filter((n) => n.kind === "stop_marker" && n.canTurnback !== false);
+    expect(turnbackStopMarkers.length).toBeGreaterThanOrEqual(3);
 
     const tt = autoGenerateTimetable(dm, graph, { density: "urban-dense", daytimeHeadwayMin: 8 });
     // v1.7.0: 途中駅折返し中線を通常運行（区間普通）で実際に使用していること

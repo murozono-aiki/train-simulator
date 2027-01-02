@@ -135,7 +135,7 @@ export function renderPatternSubPane(host: ViewHost, el: HTMLElement, subtabHtml
       </div>
       <div class="panel-section">
         <h3>登録済みパターングループ（${patMap.size}件）</h3>
-        <div class="panel-scroll-box">
+        <div data-scroll-key="pattern-group-list" class="panel-scroll-box">
           <table class="ledger-table">
             <thead><tr><th>ID</th><th>名前（種別）</th><th>本数</th><th>時間帯</th><th>操作</th></tr></thead>
             <tbody>${patRows || `<tr><td colspan="5">まだパターンダイヤは展開されていません。</td></tr>`}</tbody>

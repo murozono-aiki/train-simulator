@@ -58,7 +58,7 @@ graph TD
       Topology["topology.ts (物理1線駅/車庫/並設・自動渡り線・経由地探索・運用整合検出)"]
       Demand["demand.ts / autogen{Track,Timeline,Timetable}.ts (42×26km〜大都市圏需要・自動生成)"]
       Control["control.ts (逆向き現示連鎖R/YY/Y/YG/G・SPAD防止・ATS/ATC/CBTC)"]
-      Sim["timetable.ts / simulation.ts + sim{Helpers,Routing,Manual,Dispatch}.ts"]
+      Sim["timetable.ts / simulation.ts + sim{Helpers,Routing,Manual,ParkedOps,Turnback,Dispatch}.ts"]
       Tnet["tnet.ts (.tnet gzip/JSON 入出力) / oudia.ts / crew.ts"]
       Lifecycle["lifecycle.ts (10件・1年・90日判定)"]
     end

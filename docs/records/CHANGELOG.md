@@ -8,6 +8,68 @@
 
 ---
 
+## [1.10.1] - 2027-01-02
+
+### 変更内容
+- **途中主要駅の片渡り線（線路が長く続く側）＋折返し停止目標の自動配置と、停止目標経由の折返し候補対応**:
+  - `src/core/autogenTrack.ts`: 両端ターミナルは従来どおり両渡りシーサスクロッシングを維持しつつ、途中主要駅（標準8駅の `st-3` 東側・`st-5` 西側、大都市圏マップの4〜5番線途中駅）は **線路が長く続く側** へ片渡り線（`kind: "single"`）を配置するよう変更。反対方向からの折返しにも対応できるよう、渡り線外側の本線手前（最大 360m 引上げ余長）に双方向フリーな **停止位置目標（`stop_marker` / `〇〇折返停目`）** を自動設置し、閉塞・場内信号は停止目標より外側のみに配置。
+  - `src/core/simSwitchAdvisor.ts`: `getTrainTurnbackStopCandidates` を拡張し、直接折返しができない駅であっても、近傍の停止位置目標（自動生成・手動設置ともに対応）へ到着方向そのまま引き上げて反転し、片渡り線・信号条件を満たしながら元来た方面へ戻れる場合は `stopMarkerNodeId` 付き候補（`停目折返`）として提示するよう対応。
+  - `src/core/simRouting.ts`・`src/core/simTurnback.ts`（`simDispatch.ts` から責務分離）・`src/core/simDispatch.ts`・`src/core/simulation.ts`: `SHORT_TURN`・`getTurnbackTakeoverCandidates`・`getTurnbackDestinationCandidates`・`applyTurnbackAssignment`・終着時位置記録（`arrivedPlatformEdgeId`）を `stop_marker` 折返しに対応させ、`dispatchCommandCard.ts`・`dispatchView.ts` から停止目標経由の山切り・既存運用引継・新規折返し列車作成をシームレスに実行可能化。
+- **2面3線（2番線）折返し＋既存運用引継（未来発車）時の信号誤現示・編成消滅（ワープ）不具合の根本修正**:
+  - `src/core/control.ts` (`computeSignalAspects`): 複数番線へ分岐する場内信号（`2場` 等）で、前方 2,500m 以内の後続列車全員の予定経路を合算していた不具合を修正（最接近の先頭列車1本のみの予定経路で判定）。2番線入線待ちの先頭列車がいる状態で後続の1番線行き列車により場内信号が誤って青になり、先頭列車が逆向き出発信号（`出2W`）手前へ誤進入してしまう問題を解消。
+  - `src/core/types.ts`・`src/core/simParkedOps.ts`・`src/core/simTurnback.ts`・`src/core/simDispatch.ts`・`src/core/simHelpers.ts`: 運用振替・山切り時に切り離された旧次運用チェーンを `detachDownstreamScheduledChain` で一括切り離し（`trainsetId = undefined`・`awaitingTrainset = true`・`heldByUser = true`）、`RELEASE_HOLD` による無編成解除を禁止。さらに `takeover` 時は下流運用チェーンへ編成ID・運用番号・両数を `propagateTrainsetDownstreamChain` で整合伝播。
+  - `src/core/simulation.ts`: `scheduled` 列車の発車判定に厳格な物理編成保存ガード（`heldByUser` / `faulted` / `awaitingTrainset` の出庫禁止、同一 `trainsetId` が他列車で稼働中のワープ防止待機、発車成立時の同一サブステップ内 `controlEvalCtx`・`signalDirty` 即時更新）を追加し、旧次運用の幽霊出庫による待機編成の消滅（ワープ）と占有空白を根絶。
+
+### 設計決定 (ADR)
+
+#### ADR-037: 途中駅の片渡り線＋停止目標折返し構造と、編成所有権・場内信号フィルタの厳格化
+- **背景**:
+  - 従来の自動生成は途中駅へ両渡りシーサスを短い側（例: `st-5` 東側）に配置していたため折返し運用に使いづらく、また停止目標を使った反対方向折返しが運行整理の候補に表示されなかった。
+  - さらに、2面3線（`st-6` 2番線）で山切り＋未来発車の既存運用を引継いだ際、①切り離された旧次列車が `trainsetId` を保持したまま `heldByUser` 状態で定刻に線路上へ幽霊出庫してしまい、2番線待機中の編成が別地点へ奪われて消滅（ワープ）する不具合、②場内信号が後続列車の別番線進路を合算して青現示となり待機列車がスロートへ誤進入する不具合が複合発生していた。
+- **決定**:
+  - 途中駅は現実の鉄道配線に倣い「線路が長く続く側への片渡り線＋反対方向用の停止目標（双方向フリー引上げ区間）」へ統一し、自動生成・手動設置を問わず物理グラフ到達性ベースで停止目標折返し候補を自動検出する。
+  - 編成の物理保存則（同一 `trainsetId` は同時に高々1本の稼働列車または1箇所の留置のみに存在、`awaitingTrainset` 列車は編成再割当まで絶対に出庫不可）を `simParkedOps.ts`・`simTurnback.ts`・`simulation.ts` の全経路で強制し、場内信号の進路フィルタは最接近列車1本に限定する。
+- **影響・利点**:
+  - 途中駅での折返し運転が上下両方向で実用的かつ直感的に行えるようになり、既存運用引継・山切り・場内信号制御におけるワープおよび誤進入を構造的に防止できる。また `applyTurnbackAssignment` を `src/core/simTurnback.ts` へ分離したことで `simDispatch.ts` の保守性も向上した。
+
+---
+
+## [1.10.0] - 2027-01-02
+
+### 変更内容
+- **トラブル発生・遅延連鎖時のパフォーマンス最適化（空間索引＋優先度付き段階計算）**:
+  - `src/core/control.ts` にサブステップ共有の空間・支障索引 `buildControlEvalContext` を追加し、`evaluateControlAuthority` 内の全列車多重走査（$O(T_{\text{active}} \times T_{\text{all}} \times K)$）をエッジ別・番線別の $O(1)$ 参照へ置換。
+  - `src/core/simulation.ts` にて追抜き待ち照合 `findPendingScheduledOvertaker` の駅グループ遅延索引化、完全停止・状態不変サブステップでの `computeSignalAspects` 再利用、支障継続中の不要な全列車 KPI 再集計スキップを実装（1秒×600回と10分一括の完全一致を維持）。
+  - `src/core/simSwitchAdvisor.ts` の駅グループ・ノード・エッジ辞書をグラフ単位の `WeakMap` へキャッシュし、運行整理一覧描画コストを削減。
+  - `src/client/controllers/framePriorityScheduler.ts`（新規）を導入し、再生ループを **優先度 1（毎フレーム: 物理更新・マップ・時刻線）→ 優先度 2（運行整理セル更新）→ 優先度 3（スジ図動的層）** へフレーム分散・負荷適応スケジュール化。`src/client/canvas/diagramSvg.ts` の幾何コンテキスト `WeakMap` キャッシュおよび予測スジの時間窓早期カリング・差分ハッシュスキップと合わせ、支障発生時のフレーム落ちを大幅に軽減。
+- **未割当・折返し待機・車庫留置編成の選択と、手動運転での駅客扱い・運用割当対応**:
+  - `src/core/simParkedOps.ts`（新規）および `src/client/views/dispatchParkedCard.ts`（新規）を追加し、列車番号が割り当てられていない編成（折返しホーム待機・車庫留置・未割当予備編成）をマップクリックおよび `運行整理`（待機・留置編成ストリップ／対象セレクト）から選択可能化。
+  - 選択した待機・留置編成を物理位置のままワープなしで手動運転起動（`START_MANUAL_FOR_PARKED_TRAINSET`）または直接の運用割当（`ASSIGN_PARKED_TRAINSET_DUTY`: 既存引継／新規臨時・回送作成）を実行可能化。
+  - 手動運転中に駅ホームへ進入した際の **「次駅ホーム自動停車」**（`TOGGLE_MANUAL_AUTO_DOCK`）、停車中ホームでの **「駅で客扱い（ドア開・乗降・乗車率/実績反映・ドア閉安全インターロック・自動閉扉）」**（`MANUAL_PASSENGER_SERVICE`）、手動停車駅／車庫からの **「現在駅から運用を割当」**（前進・退行・無番号編成すべて対応）、および **「留置へ戻す」**（`PARK_MANUAL_TRAIN`）を実装。
+- **スジ図左端の駅名・キロ程軸の固定表示（Sticky Axis）**:
+  - `src/client/canvas/diagramSvg.ts` に `#diagram-svg` と同一 Y 座標系・高さを共有する `renderDiagramStickyAxisSvg` を追加し、`src/client/views/diagramView.ts`・`src/client/styles/main.css` で `.diagram-axis-sticky`（`position: sticky; left: 0`）をオーバーレイ配置。右へ横スクロールしても駅名・キロ程・分岐見出しが常時左端に固定表示されるよう改善。
+- **マップ信号機のズームアウト時縮小と列車名称の前面レイヤー化**:
+  - `src/client/canvas/mapCanvas.ts` に `computeSignalDrawMetrics` を実装。拡大時は従来通りの固定サイズ（`scale = 1.0`）を維持しつつ、縮小時は複線間隔（`TRACK_SPACING_M * zoom`）に応じて信号半径・ハロー・矢印を滑らかに縮小し、平行線路と重ならないよう調整。
+  - `drawTrainLabelsOverlay` を `drawSignalsOverlay` の後に分離描画し、列車名称・選択留置編成ラベル・手動前方在線警告が常に信号機の上に重なって視認できるよう改善。
+- **各種操作時のスクロール位置リセット解消**:
+  - `src/client/main.ts` の `syncWorkspaceLayout()` で既に同一スロットへマウント済みのパネルへ `appendChild` を再実行してスクロール量を毎回リセットしていた根本原因を解消（移動時のみ実行＋前後スナップショット復元）。
+  - `src/client/controllers/panelDomHelpers.ts` にパネル単位の永続スクロールストア（`WeakMap`）を導入し、大量列車時の「読み込み中…」プレースホルダー、チャンク描画（`train-list`）、および全サブタブ（`box-duty-unassigned` / `pattern-group-list` / `station-tt-wrap` / `reach-matrix-wrap` / `reach-svg-wrap` 等）を跨いでもスクロール位置を保持するよう統一。`applyAction` 時のスジ図更新も `refreshDiagramSvgOnly()` へ軽量化。
+
+### 設計決定 (ADR)
+
+#### ADR-036: 空間索引＋優先度付きフレーム分散による支障時最適化、待機編成の一次対象化、および DOM 永続スクロール保持
+- **背景**:
+  - 支障発生・遅延連鎖時に複数列車が同時在線・停車すると、`evaluateControlAuthority` の $O(T^2)$ 走査・追抜き待ち全走査・同一フレームでの運行整理再構築＋スジ図予測線再描画が重なり動作が重くなっていた。
+  - また、折返し待機・車庫留置・無番号編成は `TrainRuntimeState` に紐付かないため運行整理から選択・手動出庫できず、手動運転時の駅客扱い・運用割当導線も不足していた。さらに `syncWorkspaceLayout()` の無条件 `appendChild` や「読み込み中…」プレースホルダー上書きにより、操作のたびに各パネルのスクロール位置が先頭へ戻る問題があった。
+- **決定**:
+  - 物理シミュレーションは 1 秒刻みの決定論・安全不変条件を維持したままサブステップ共有の空間索引・遅延駅索引・不変信号キャッシュで高速化し、UI 側は `FramePriorityScheduler` で Tier 1/2/3 を別フレームへ段階分散する。
+  - 待機・留置編成は `ParkedTrainset` を単一ソースのまま `simParkedOps.ts` / `dispatchParkedCard.ts` で直接選択・手動起動・運用割当可能とし、手動運転中の客扱い（ドアインターロック付き）も `TrainRuntimeState` 上で一貫管理する。
+  - DOM 再配置は親一致チェックで無用なデタッチを排除し、スクロール位置は `WeakMap` 永続ストアでプレースホルダーやチャンク描画を跨いで復元する。
+- **影響・利点**:
+  - トラブル発生時でも操作応答性と描画滑らかさが維持され、無番号・待機編成を含む柔軟な運行整理、横スクロール時のスジ図判読性、縮小マップでの信号・列車視認性、スクロール維持 UX が一貫して向上する。
+
+---
+
 ## [1.9.1] - 2027-01-02
 
 ### 変更内容

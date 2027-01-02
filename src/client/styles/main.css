@@ -617,13 +617,29 @@ button.active {
   overflow-x: auto;
   border: 1px solid var(--border);
   background: var(--surface);
+  position: relative;
+}
+
+.diagram-canvas-inner {
+  display: flex;
+  align-items: flex-start;
+  width: max-content;
+  position: relative;
+}
+
+.diagram-axis-sticky {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  flex: 0 0 auto;
+  margin-right: -148px;
+  pointer-events: none;
+  display: block;
 }
 
 #diagram-svg {
   display: block;
-  min-width: 780px;
-  width: 100%;
-  height: auto;
+  flex: 0 0 auto;
 }
 
 /* テーブル（台帳スタイル） */
@@ -877,6 +893,38 @@ table.ledger-table tr.row-cancelled {
   border-color: var(--danger);
   background: var(--danger-bg);
   color: var(--danger);
+}
+
+.dispatch-parked-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px 6px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  background: #f7f7f3;
+}
+
+.dispatch-parked-btn {
+  flex: 0 0 auto;
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.dispatch-parked-btn.warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.dispatch-parked-btn.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
 }
 
 #panel-dispatch > * {

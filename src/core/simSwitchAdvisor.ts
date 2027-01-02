@@ -44,6 +44,9 @@ export interface TrainTurnbackStopCandidate {
   stationName: string;
   turnbackNodeId: string;
   turnbackPlatform: number;
+  /** 片渡り線＋停止位置目標で反対方向へ折り返す場合の引上げ先停止目標ノードID */
+  stopMarkerNodeId?: string;
+  stopMarkerName?: string;
   requiresPlatformChange: boolean;
   arrivalSec: number;
   pass: boolean;
@@ -53,6 +56,13 @@ export interface TrainTurnbackStopCandidate {
 interface GraphReachCache {
   nodeToGroup: Map<string, boolean>;
   nodeToNode: Map<string, boolean>;
+  nodeById: Map<string, TrackNode>;
+  edgeById: Map<string, TrackEdge>;
+  groups: ReturnType<typeof getStationDisplayGroups>;
+  groupById: Map<string, ReturnType<typeof getStationDisplayGroups>[number]>;
+  nodesByGroupId: Map<string, TrackNode[]>;
+  stopMarkers: TrackNode[];
+  edgesByNode: Map<string, TrackEdge[]>;
 }
 
 const graphReachCacheMap = new WeakMap<TrackGraph, GraphReachCache>();
@@ -60,7 +70,39 @@ const graphReachCacheMap = new WeakMap<TrackGraph, GraphReachCache>();
 function getGraphReachCache(graph: TrackGraph): GraphReachCache {
   let cache = graphReachCacheMap.get(graph);
   if (!cache) {
-    cache = { nodeToGroup: new Map(), nodeToNode: new Map() };
+    const nodeById = new Map<string, TrackNode>();
+    for (const n of graph.nodes) nodeById.set(n.id, n);
+    const edgeById = new Map<string, TrackEdge>();
+    for (const e of graph.edges) edgeById.set(e.id, e);
+    const groups = getStationDisplayGroups(graph);
+    const groupById = new Map(groups.map((g) => [g.id, g]));
+    const nodesByGroupId = new Map<string, TrackNode[]>();
+    const stopMarkers: TrackNode[] = [];
+    for (const n of graph.nodes) {
+      if (n.kind === "stop_marker" && n.canTurnback !== false) {
+        stopMarkers.push(n);
+        continue;
+      }
+      if (n.kind !== "station" && n.kind !== "depot") continue;
+      const gId = getNodeGroupId(graph, n.id);
+      const list = nodesByGroupId.get(gId);
+      if (list) list.push(n);
+      else nodesByGroupId.set(gId, [n]);
+    }
+    for (const list of nodesByGroupId.values()) {
+      list.sort((a, b) => (a.platformNumber ?? a.stablingSlot ?? 0) - (b.platformNumber ?? b.stablingSlot ?? 0));
+    }
+    cache = {
+      nodeToGroup: new Map(),
+      nodeToNode: new Map(),
+      nodeById,
+      edgeById,
+      groups,
+      groupById,
+      nodesByGroupId,
+      stopMarkers,
+      edgesByNode: buildEdgesByNode(graph),
+    };
     graphReachCacheMap.set(graph, cache);
   }
   return cache;
@@ -613,21 +655,7 @@ export function getTrainTurnbackStopCandidates(
 
   if (minTbIdx >= train.effectiveStops.length) return [];
 
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-  const edgeById = new Map(graph.edges.map((e) => [e.id, e]));
-  const groups = getStationDisplayGroups(graph);
-  const groupById = new Map(groups.map((g) => [g.id, g]));
-  const nodesByGroupId = new Map<string, TrackNode[]>();
-  for (const n of graph.nodes) {
-    if (n.kind !== "station" && n.kind !== "depot") continue;
-    const gId = getNodeGroupId(graph, n.id);
-    const list = nodesByGroupId.get(gId);
-    if (list) list.push(n);
-    else nodesByGroupId.set(gId, [n]);
-  }
-  for (const list of nodesByGroupId.values()) {
-    list.sort((a, b) => (a.platformNumber ?? a.stablingSlot ?? 0) - (b.platformNumber ?? b.stablingSlot ?? 0));
-  }
+  const { nodeById, edgeById, groupById, nodesByGroupId, stopMarkers } = getGraphReachCache(graph);
 
   const curEdge = train.edgeId ? edgeById.get(train.edgeId) : undefined;
   const curProg =
@@ -679,6 +707,7 @@ export function getTrainTurnbackStopCandidates(
     const prevStopNodeId = train.effectiveStops[idx - 1]?.nodeId;
 
     let pickedNode: TrackNode | null = null;
+    let pickedStopMarker: TrackNode | null = null;
     for (const candNode of orderedPlatforms) {
       // 配線エディタで明示的に折返し不可と設定された駅は除外
       if (candNode.canTurnback === false) continue;
@@ -722,16 +751,117 @@ export function getTrainTurnbackStopCandidates(
       }
     }
 
+    // 直接折返しができない場合、近傍の停止位置目標（stop_marker）へ引き上げて
+    // 片渡り線・信号条件を満たしながら元来た方面へ折り返せるかを検証する
+    if (!pickedNode && stopMarkers.length > 0) {
+      for (const candNode of orderedPlatforms) {
+        if (candNode.canTurnback === false) continue;
+
+        let arrTanAtCand: Point2D | null = null;
+        if (isStoppedHere) {
+          arrTanAtCand = null;
+        } else if (isImmediateNextWhileMoving && curEdge) {
+          const activeLeg = findForwardContinuationPath(
+            graph,
+            curEdge,
+            train.edgeReversed,
+            candNode.id,
+            true,
+          );
+          if (!activeLeg || activeLeg.length === 0) continue;
+          if (
+            activeLeg.length === 1 &&
+            activeLeg[0].stopAtProgressM !== undefined &&
+            curProg > activeLeg[0].stopAtProgressM + 10
+          ) {
+            continue;
+          }
+          const arrStepToCand = activeLeg.find((s) => s.toNodeId === candNode.id);
+          if (arrStepToCand) {
+            const arrEdge = edgeById.get(arrStepToCand.edgeId);
+            if (arrEdge) arrTanAtCand = unitTangentAtNode(arrEdge, candNode.id, true);
+          } else if (activeLeg[0].fromNodeId === candNode.id) {
+            const arrEdge = edgeById.get(activeLeg[0].edgeId);
+            if (arrEdge) arrTanAtCand = unitTangentAtNode(arrEdge, candNode.id, false);
+          }
+        } else if (prevStopNodeId) {
+          const arrPath = computeRoutePathWithWaypoints(graph, prevStopNodeId, candNode.id, [], {
+            allowSwitchback: false,
+          });
+          if (!arrPath || arrPath.length === 0) continue;
+          arrTanAtCand = unitTangentAtNode(arrPath[arrPath.length - 1].edge, candNode.id, true);
+        } else {
+          continue;
+        }
+
+        const nearbyMarkers = stopMarkers
+          .map((sm) => ({
+            sm,
+            dist: Math.hypot(sm.position.x - candNode.position.x, sm.position.y - candNode.position.y),
+          }))
+          .filter((x) => x.dist <= 3200)
+          .sort((a, b) => a.dist - b.dist);
+
+        for (const { sm } of nearbyMarkers) {
+          if (isStoppedHere && curEdge) {
+            const cont = findForwardContinuationPath(graph, curEdge, train.edgeReversed, sm.id, false);
+            if (!cont || cont.length === 0) continue;
+          }
+          const pullPath = computeRoutePathWithWaypoints(graph, candNode.id, sm.id, [], {
+            allowSwitchback: false,
+          });
+          if (!pullPath || pullPath.length === 0) continue;
+          const pullLen = pullPath.reduce((sum, step) => sum + step.edge.lengthM, 0);
+          if (pullLen > 3200) continue;
+
+          const crossesOtherStation = pullPath.some((step) => {
+            const nd = nodeById.get(step.toNodeId);
+            return Boolean(nd && nd.kind === "station" && getNodeGroupId(graph, nd.id) !== groupId);
+          });
+          if (crossesOtherStation) continue;
+
+          if (arrTanAtCand) {
+            const pullOutTan = unitTangentAtNode(pullPath[0].edge, candNode.id, false);
+            if (arrTanAtCand.x * pullOutTan.x + arrTanAtCand.y * pullOutTan.y < -0.15) continue;
+          }
+
+          const pullInTanAtSm = unitTangentAtNode(pullPath[pullPath.length - 1].edge, sm.id, true);
+          let canReturnViaSm = false;
+          for (const tn of prevRefNodes) {
+            const retPath = computeRoutePathWithWaypoints(graph, sm.id, tn.id, [], {
+              allowSwitchback: false,
+            });
+            if (!retPath || retPath.length === 0) continue;
+            const retOutTanAtSm = unitTangentAtNode(retPath[0].edge, sm.id, false);
+            if (pullInTanAtSm.x * retOutTanAtSm.x + pullInTanAtSm.y * retOutTanAtSm.y < -0.2) {
+              canReturnViaSm = true;
+              break;
+            }
+          }
+          if (!canReturnViaSm) continue;
+
+          pickedNode = candNode;
+          pickedStopMarker = sm;
+          break;
+        }
+        if (pickedNode) break;
+      }
+    }
+
     if (!pickedNode) continue;
 
     const requiresPlatformChange = pickedNode.id !== schedNode.id;
     const platNum = pickedNode.platformNumber ?? pickedNode.stablingSlot ?? st.platform ?? 1;
     const stationName = group?.name ?? pickedNode.name;
-    const reasonLabel = requiresPlatformChange
-      ? `${platNum}番線へ進入し折返`
-      : idx === train.effectiveStops.length - 1
-        ? "終着折返"
-        : "折返設備";
+    const reasonLabel = pickedStopMarker
+      ? requiresPlatformChange
+        ? `${platNum}番→停目折返`
+        : `停目折返(${pickedStopMarker.name})`
+      : requiresPlatformChange
+        ? `${platNum}番線へ進入し折返`
+        : idx === train.effectiveStops.length - 1
+          ? "終着折返"
+          : "折返設備";
 
     candidates.push({
       stopIndex: idx,
@@ -739,6 +869,8 @@ export function getTrainTurnbackStopCandidates(
       stationName,
       turnbackNodeId: pickedNode.id,
       turnbackPlatform: platNum,
+      stopMarkerNodeId: pickedStopMarker?.id,
+      stopMarkerName: pickedStopMarker?.name,
       requiresPlatformChange,
       arrivalSec: st.arrivalSec,
       pass: Boolean(st.pass),

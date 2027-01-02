@@ -11,8 +11,17 @@ import {
   extractDiagramLines,
   renderDiagramDragGhostHtml,
   renderDiagramDynamicLayerHtml,
+  renderDiagramStickyAxisSvg,
   renderDiagramSvg,
+  type DiagramRenderParams,
 } from "../canvas/diagramSvg";
+
+function buildDiagramStickyMarkup(params: DiagramRenderParams): string {
+  const axisSvg = renderDiagramStickyAxisSvg(params);
+  const mainSvg = renderDiagramSvg(params);
+  if (!axisSvg) return mainSvg;
+  return `<div class="diagram-canvas-inner">${axisSvg}${mainSvg}</div>`;
+}
 import { escapeHtml, formatHm, trainClassLabel } from "../format";
 import type { DiagramSnapMode, DiagramTimePreset, ViewHost } from "./viewHost";
 
@@ -63,7 +72,7 @@ export function refreshDiagramDynamicView(host: ViewHost) {
     return;
   }
   const evalRes = host.getEval();
-  dynLayer.innerHTML = renderDiagramDynamicLayerHtml({
+  const nextHtml = renderDiagramDynamicLayerHtml({
     graph: host.trackGraph,
     timetable: host.simState?.timetable ?? host.timetable,
     sim: host.simState,
@@ -72,6 +81,10 @@ export function refreshDiagramDynamicView(host: ViewHost) {
     lineMode: host.diagramLineMode,
     viewRange: getDiagramViewRange(host.diagramTimePreset),
   });
+  if (dynLayer.dataset.lastDynHtml !== nextHtml) {
+    dynLayer.innerHTML = nextHtml;
+    dynLayer.dataset.lastDynHtml = nextHtml;
+  }
   updateDiagramCursorLineInPanel(host);
 }
 
@@ -94,7 +107,7 @@ export function refreshDiagramSvgView(host: ViewHost) {
     ? detectOvertakeAndConnectionCandidates(host.trackGraph, activeTt, viewRange)
     : [];
   host.lastOvertakeCandidates = overtakeCandidates;
-  wrap.innerHTML = renderDiagramSvg({
+  wrap.innerHTML = buildDiagramStickyMarkup({
     graph: host.trackGraph,
     timetable: activeTt,
     sim: host.simState,
@@ -209,7 +222,7 @@ export function renderDiagramView(host: ViewHost) {
         </div>
       </div>
       ${proposalBarHtml}
-      <div class="diagram-wrap" data-scroll-key="diagram-wrap">${renderDiagramSvg({
+      <div class="diagram-wrap" data-scroll-key="diagram-wrap">${buildDiagramStickyMarkup({
         graph: host.trackGraph,
         timetable: activeTt,
         sim: host.simState,

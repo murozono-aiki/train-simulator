@@ -118,7 +118,7 @@ export function renderBoxDutySubPane(host: ViewHost, el: HTMLElement, subtabHtml
     </div>
     <div class="panel-section">
       <h3>未割当スジ（${unassigned.length}本）</h3>
-      <div class="panel-scroll-box" style="max-height:150px">
+      <div data-scroll-key="box-duty-unassigned" class="panel-scroll-box" style="max-height:150px">
         <table class="ledger-table">
           <thead><tr><th>列番</th><th>種別</th><th>始発</th><th>操作</th></tr></thead>
           <tbody>${unassignedRows || `<tr><td colspan="4">未割当スジはありません。</td></tr>`}</tbody>
